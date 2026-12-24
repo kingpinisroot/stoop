@@ -1,3 +1,5 @@
+<p align="center"><img src="https://raw.githubusercontent.com/kingpinisroot/stoop/main/ui/assets/stoop-falcon.jpg" alt="A falcon made of glass in a steep dive, the name Stoop below it" width="440"></p>
+
 # stoop
 
 **Open-source computer-use agent for GNOME Wayland. Don't freefall — stoop.**
