@@ -37,7 +37,7 @@ function secret(name: string): string {
 }
 
 function rpm(): number {
-  const limit = Number(process.env.STOOP_RPM || FREE_RPM);
+  const limit = Number(process.env.STOOP_RPM?.trim() || FREE_RPM);
   if (!Number.isInteger(limit) || limit < 0) throw new Error("STOOP_RPM must be the number of requests per minute, or 0 for no limit.");
   return limit;
 }

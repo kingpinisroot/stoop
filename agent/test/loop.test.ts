@@ -443,7 +443,8 @@ suite("Aktionen, während die Antwort noch ankommt", () => {
     const { log, outcome } = start(fake, model);
     assert.deepEqual(await outcome, { done: true, text: "fertig" });
     assert.equal(fake.inputs().length, 2);
-    assert.deepEqual(log.length, 1);
+    // Auch im Protokoll steht, was lief.
+    assert.deepEqual(log.map(({ step, actions }) => [step, actions.length]), [[1, 2], [1, 0]]);
     assert.match((model.seen[0][0] as { text: string }).text, /broke off.*\nPress a: Done\.\nPress b: Done\.\nLook at the new screenshot/s);
     // Danach ohne Streaming, denn mit dieser Verbindung stimmt etwas nicht.
     assert.deepEqual(model.listened, [true, false]);
@@ -494,5 +495,62 @@ suite("Aktionen, während die Antwort noch ankommt", () => {
     await start(fake, model).outcome;
     assert.equal(fake.inputs().length, 1);
     assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. The arguments are not a valid JSON object/);
+  });
+
+  test("eine Pause fällt auch auf, wenn sie schon vorbei ist, und verschiebt keine Antworten", async (t) => {
+    const pause = new Pause(), fake = await daemon(t);
+    const model = streaming([press("a"), press("b"), press("c"), press("d")], async (i) => {
+      await sleep(30);
+      if (i === 0) pause.begin();
+      if (i === 1) pause.end();
+    });
+    const { log, outcome } = start(fake, model, { pause });
+    await outcome;
+    assert.deepEqual(fake.calls.filter(({ method }) => method === "input.key").map(({ params }) => params.keys), ["a"]);
+    assert.deepEqual(log[0].actions.map(({ result }) => result === "Done."), [true, false, false, false]);
+  });
+
+  test("während einer Pause geht keine Rückfrage auf", async (t) => {
+    const pause = new Pause(), fake = await daemon(t);
+    const model = streaming([press("a"), press("Delete")], async (i) => { await sleep(30); if (i === 1) pause.begin(); });
+    await start(fake, model, { pause, phase: (phase) => { if (phase === "paused") setTimeout(() => pause.end(), 20); } }).outcome;
+    assert.ok(!fake.calls.some(({ method }) => method === "safety.confirm"));
+    assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. .*paused/);
+  });
+
+  /** Mehrere Aufrufe in einer Antwort, Stück für Stück gemeldet. */
+  const mixed = (calls: Call[], pieces: [string, string, string][]) => {
+    const model = script({ ...reply("a"), calls }, reply("fertig"));
+    let first = true;
+    const provider: Provider = {
+      next: async (request, signal, listen) => {
+        if (first) for (const piece of pieces) (listen?.(...piece), await sleep(20));
+        first = false;
+        return model.provider.next(request, signal);
+      },
+    };
+    return { ...model, provider };
+  };
+
+  test("ein direkter Aufruf davor bringt die Reihenfolge nicht durcheinander", async (t) => {
+    const fake = await daemon(t), list = { actions: [press("b"), press("c")] };
+    const model = mixed(
+      [{ id: "1", name: "key", args: { keys: "a", critical: false } }, { id: "2", name: "act", args: list }],
+      [["1", "key", '{"keys": "a", "critical": false}'], ["2", "act", JSON.stringify(list)]],
+    );
+    await start(fake, model).outcome;
+    assert.deepEqual(fake.calls.filter(({ method }) => method === "input.key").map(({ params }) => params.keys), ["a", "b", "c"]);
+    assert.deepEqual(model.seen[1].flatMap((turn) => (turn.role === "tool" ? [turn.id] : [])), ["1", "2"]);
+  });
+
+  test("steht am Ende etwas anderes da, als schon lief, läuft nichts weiter", async (t) => {
+    const fake = await daemon(t), [a, b] = [press("a"), press("b")];
+    // Ein doppelter Schlüssel: Beim Mitlesen zählt der erste, im fertigen JSON der letzte.
+    const text = `{"actions": [${JSON.stringify(a)}], "actions": [${JSON.stringify(b)}, ${JSON.stringify(b)}]}`;
+    const model = mixed([{ id: "1", name: "act", args: JSON.parse(text) }, { id: "2", name: "act", args: { actions: [b] } }], [["1", "act", text.slice(0, text.indexOf(', "actions"', 5))]]);
+    await start(fake, model).outcome;
+    assert.deepEqual(fake.calls.filter(({ method }) => method === "input.key").map(({ params }) => params.keys), ["a"]);
+    // Trotzdem bekommt jeder Aufruf sein Ergebnis.
+    assert.equal(results(model.seen[1]).length, 2);
   });
 });

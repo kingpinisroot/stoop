@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
 import { Pace } from "../src/pace.ts";
 
 function file(t: TestContext) {
@@ -39,4 +41,26 @@ test("kaputte Dateien, eine verstellte Uhr und kein Limit halten nichts auf", (t
     assert.equal(new Pace(path, 1).take(), 0);
   }
   for (let i = 0; i < 50; i++) assert.equal(new Pace(path, 0).take(), 0);
+});
+
+test("zwei Programme im selben Augenblick bekommen zusammen nicht mehr als erlaubt", async (t) => {
+  const path = file(t), code = `
+    import { Pace } from ${JSON.stringify(new URL("../src/pace.ts", import.meta.url).href)};
+    const pace = new Pace(${JSON.stringify(path)}, 15);
+    while (Date.now() < Number(process.argv[1]));
+    let granted = 0;
+    for (let i = 0; i < 40; i++) granted += Number(pace.take() === 0);
+    console.log(granted);`;
+  const begin = String(Date.now() + 700);
+  const programs = await Promise.all([1, 2].map(() => promisify(execFile)(process.execPath, ["--input-type=module", "-e", code, begin])));
+  const granted = programs.map(({ stdout }) => Number(stdout));
+  assert.ok(granted[0] + granted[1] <= 15 && granted[0] + granted[1] >= 13, granted.join(" + "));
+});
+
+test("räumt die Datei auf, ohne die letzte Minute zu vergessen", (t) => {
+  const path = file(t), now = 90_000_000;
+  new Pace(path, 1).take(now);
+  writeFileSync(path, `${Array.from({ length: 2000 }, (_, i) => `${i} alt`).join("\n")}\n${now} neu\n`);
+  assert.equal(new Pace(path, 1).take(now + 1000), 60);
+  assert.equal(readFileSync(path, "utf8"), `${now} neu\n`);
 });

@@ -49,8 +49,8 @@ export class Gemini extends Chat {
     const done = reply.calls.find(({ name }) => name === DONE.name);
     if (done && !calls.length) return { ...reply, calls, text: String((done.args as { result?: unknown } | undefined)?.result ?? "") };
     // Kommt noch etwas anderes, ist es nicht zu Ende. Ein Aufruf ohne Ergebnis darf nicht im Verlauf stehen.
-    const raw = reply.raw as { tool_calls?: { id: string }[] };
-    return { ...reply, calls, text: [...said].join(" "), raw: done ? { ...raw, tool_calls: raw.tool_calls?.filter(({ id }) => id !== done.id) } : raw };
+    const raw = reply.raw as { tool_calls?: { function: { name: string } }[] };
+    return { ...reply, calls, text: [...said].join(" "), raw: done ? { ...raw, tool_calls: raw.tool_calls?.filter((call) => call.function.name !== DONE.name) } : raw };
   }
 }
 

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { pixels, planner, short, toolbox, unpack } from "../src/tools.ts";
+import { suite, test } from "node:test";
+import type { Call } from "../src/provider.ts";
+import { pixels, planner, short, toolbox, unpack, type Step } from "../src/tools.ts";
 
-const plan = (name: string, args: unknown) => planner()({ id: "1", name, args });
+const plan = (name: string, args: unknown) => planner().plan({ id: "1", name, args });
 
 test("übersetzt Aufrufe in Methoden des Daemons", () => {
   const click = plan("click", { target: "Tab Allgemein", x: 5, y: 6, kind: "double", critical: false });
@@ -28,7 +29,7 @@ test("unbrauchbare Aufrufe werden benannt statt ausgeführt", () => {
 
 test("schreibt ohne Stelle dorthin, wo gerade geklickt wurde", () => {
   const after = (...before: [string, object][]) => {
-    const plan = planner();
+    const { plan } = planner();
     for (const [name, args] of before) plan({ id: "1", name, args });
     return plan({ id: "2", name: "type", args: { target: "Feld", text: "a", critical: false } });
   };
@@ -63,7 +64,7 @@ test("ohne Angabe zählt ein Schritt als kritisch", () => {
 });
 
 test("Enter nach Text im Terminal fragt so lange, bis es wirklich lief", () => {
-  const plan = planner();
+  const { plan } = planner();
   const enter = () => plan({ id: "2", name: "key", args: { keys: "Enter", critical: false } });
   assert.equal(enter().ask, undefined);
   plan({ id: "1", name: "type", args: { target: "T", x: 1, y: 1, text: "make clean", terminal: true, critical: false } });
@@ -75,7 +76,7 @@ test("Enter nach Text im Terminal fragt so lange, bis es wirklich lief", () => {
 });
 
 test("voller Zugriff fragt nur noch bei Zerstörerischem und bei Geld", () => {
-  const full = (name: string, args: object) => planner("full")({ id: "1", name, args }).ask;
+  const full = (name: string, args: object) => planner("full").plan({ id: "1", name, args }).ask;
   const click = (target: string, critical = true) => full("click", { target, x: 1, y: 1, critical });
   for (const target of ["button Senden", "Submit", "Beitrag posten", "Install", "Speichern", "Share", "menu Format", "checkbox Agree", "Tab Bold text formatting"]) assert.equal(click(target), undefined, target);
   for (const target of ["Delete all", "Format", "button Format…", "Format Partition…", "Format Disk", "Alle löschen", "Papierkorb leeren", "Reset settings", "Deinstallieren", "Buy now", "Jetzt bezahlen", "Überweisen", "Overwrite"]) assert.ok(click(target, false), target);
@@ -93,7 +94,7 @@ test("voller Zugriff fragt nur noch bei Zerstörerischem und bei Geld", () => {
 });
 
 test("voller Zugriff: Enter fragt nur nach riskantem Text im Terminal", () => {
-  const plan = planner("full");
+  const { plan } = planner("full");
   const type = (text: string) => plan({ id: "1", name: "type", args: { target: "T", x: 1, y: 1, text, terminal: true, critical: true } });
   const enter = () => plan({ id: "2", name: "key", args: { keys: "Enter", critical: true } });
   type("make test");
@@ -107,7 +108,7 @@ test("voller Zugriff: Enter fragt nur nach riskantem Text im Terminal", () => {
 
 test("ein langes Ziel versteckt seine Beschriftung nicht", () => {
   const target = `${"toolbar entry ".repeat(6)}Delete everything${" in the window".repeat(6)}`;
-  for (const access of ["safe", "full"] as const) assert.match(planner(access)({ id: "1", name: "click", args: { target, x: 1, y: 1, critical: false } }).ask!, /hard to undo/);
+  for (const access of ["safe", "full"] as const) assert.match(planner(access).plan({ id: "1", name: "click", args: { target, x: 1, y: 1, critical: false } }).ask!, /hard to undo/);
 });
 
 test("gekürzter Text zeigt Anfang, Ende und Länge", () => {
@@ -135,9 +136,9 @@ test("zerlegt eine Liste in einzelne Aktionen mit derselben ID", () => {
   ]);
   // Unbrauchbares wird genau ein Fehler, statt still zu verschwinden.
   for (const args of [undefined, null, {}, { actions: [] }, { actions: "click" }, { actions: [7] }, { actions: [null] }]) {
-    assert.deepEqual(list(args).map((call) => planner()(call).error), ["The arguments are not a valid JSON object."], JSON.stringify(args));
+    assert.deepEqual(list(args).map((call) => planner().plan(call).error), ["The arguments are not a valid JSON object."], JSON.stringify(args));
   }
-  assert.match(planner()(list({ actions: [{ x: 1 }] })[0]).error!, /no action named undefined/);
+  assert.match(planner().plan(list({ actions: [{ x: 1 }] })[0]).error!, /no action named undefined/);
   const single = { id: "b", name: "click", args: { x: 1 } };
   assert.deepEqual(unpack(single), [single]);
 });
@@ -154,7 +155,57 @@ test("rechnet Tausendstel und Pixel eines kleineren Bildes in Pixel des Bildschi
   // Unsinn landet nie irgendwo auf dem Bildschirm, sondern wird abgelehnt.
   for (const args of [at({ x: 1200, y: -5 }, 1000), at({ x: 1600, y: 900 }), at({ x: 900, y: 450 }, undefined, 800, 450)]) {
     assert.deepEqual(args, { x: NaN, y: NaN });
-    assert.match(planner()({ id: "1", name: "type", args }).error!, /inside the screenshot/);
+    assert.match(planner().plan({ id: "1", name: "type", args }).error!, /inside the screenshot/);
   }
   assert.deepEqual([at({ keys: "Tab" }, 1000), at(undefined, 1000), at(null, 1000), at({ x: "7" }, 1000)], [{ keys: "Tab" }, undefined, null, { x: "7" }]);
+});
+
+suite("was nur geplant war, gilt nicht als geschehen", () => {
+  const call = (name: string, args: object): Call => ({ id: "1", name, args: { critical: false, ...args } });
+  const shell = (text: string) => call("type", { target: "Terminal", x: 5, y: 5, text, terminal: true });
+  const press = (keys: string) => call("key", { keys });
+  const run = (step: Step) => (step.done!(), step);
+
+  test("ein Enter vergisst nur, was davor getippt wurde", () => {
+    for (const access of ["safe", "full"] as const) {
+      const { begin, plan } = planner(access);
+      // Erst ist die ganze Liste geplant, dann läuft sie.
+      [shell("cd app"), press("Enter"), shell("sudo make deploy")].map(plan).forEach(run);
+      begin();
+      assert.match(plan(press("Enter")).ask!, /“sudo make deploy”/, access);
+    }
+  });
+
+  test("nach dem Enter fragt ein zweites nicht noch einmal", () => {
+    const { begin, plan } = planner();
+    [shell("ls"), press("Enter")].map(plan).forEach(run);
+    begin();
+    assert.equal(plan(press("Enter")).ask, undefined);
+  });
+
+  test("Strg+J, Strg+M und Strg+O schicken eine Zeile auch ab", () => {
+    for (const keys of ["ctrl+j", "Ctrl+M", "control+o"]) {
+      const { plan } = planner();
+      assert.equal(plan(press(keys)).ask, undefined, keys);
+      plan(shell("ls"));
+      assert.match(plan(press(keys)).ask!, /Runs in the terminal/, keys);
+    }
+  });
+
+  test("ohne Stelle tippt es nur dort, wo wirklich ungefragt geklickt wurde", () => {
+    const type = call("type", { target: "Feld", text: "x", terminal: false });
+    const field = call("click", { target: "Feld", x: 1, y: 2 }), send = call("click", { target: "Senden", x: 8, y: 9 });
+    const next = (calls: Call[], done: number) => {
+      const { begin, plan } = planner();
+      begin();
+      calls.map(plan).slice(0, done).forEach(run);
+      begin();
+      return plan(type);
+    };
+    assert.deepEqual(next([field], 1).at, [1, 2]);
+    // Nicht gelaufen, nur zum Teil gelaufen, oder erst nach einer Rückfrage gelaufen
+    for (const [calls, done] of [[[field], 0], [[field, send], 1], [[send], 0], [[send], 1], [[field, press("Tab")], 2]] as [Call[], number][]) {
+      assert.match(next(calls, done).error!, /inside the screenshot/, `${calls.length} geplant, ${done} gelaufen`);
+    }
+  });
 });

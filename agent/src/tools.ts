@@ -88,11 +88,16 @@ function single(id: string, item: unknown): Call {
   return { id, name: String(action), args };
 }
 
-/** Wie `unpack`, aber für eine Antwort, die noch ankommt: liefert jede Aktion, sobald sie vollständig ist. */
+/**
+ * Wie `unpack`, aber für eine Antwort, die noch ankommt: liefert jede Aktion, sobald sie vollständig ist. Ruft das
+ * Modell etwas anderes auf als `act`, wartet ab da alles auf die ganze Antwort, damit die Reihenfolge stimmt.
+ */
 export function unpacker(): (...piece: Parameters<Listen>) => Call[] {
   const lists = new Map<string, Items>();
+  let foreign = false;
   return (id, name, piece) => {
-    if (name !== "act") return [];
+    foreign ||= name !== "act";
+    if (foreign) return [];
     if (!lists.has(id)) lists.set(id, new Items("actions"));
     return lists.get(id)!.push(piece).map((item) => single(id, item));
   };
@@ -152,23 +157,42 @@ export function pixels(call: Call, grid: number | undefined, shot: Pick<Shot, "w
   return { ...call, args };
 }
 
-/** Übersetzt Aufrufe in Schritte für den Daemon. Merkt sich, was in einem Terminal steht und noch nicht lief. */
-export function planner(access: Access = "safe"): (call: Call) => Step {
+/**
+ * Übersetzt Aufrufe in Schritte für den Daemon. Geplant wird eine ganze Liste, bevor der erste Schritt läuft. Was nur
+ * geplant war und dann ausfiel, darf hier deshalb nie als geschehen gelten.
+ */
+export function planner(access: Access = "safe") {
   const full = access === "full";
-  let command = "";
-  /** Dort wurde zuletzt geklickt, und seitdem kann der Fokus nicht gewandert sein. */
-  let focus: { x: number; y: number } | undefined;
+  /** Texte, die in einem Terminal stehen können, ohne dass ein Enter sie ausgeführt hat. */
+  let typed: { text: string }[] = [];
+  /** Dort liegt nach allem bisher Geplanten der Fokus, und dort lag er nach dem letzten Schritt, der wirklich lief. */
+  let focus: Step["at"], clicked: Step["at"];
+  let planned = 0, ran = 0;
 
-  return ({ name, args }) => {
+  return {
+    /** Eine neue Antwort des Modells beginnt. Lief die letzte nicht ganz durch, weiß niemand, wo der Fokus liegt. */
+    begin() {
+      focus = planned === ran ? clicked : undefined;
+      planned = ran = 0;
+    },
+    plan({ name, args }: Call): Step {
+      const step = describe(name, args), { done } = step;
+      // Wo erst jemand zustimmen musste, wird nicht noch einmal geklickt, nur weil das Modell die Stelle weglässt.
+      const at = focus = step.ask ? undefined : step.at;
+      planned++;
+      return { ...step, done: () => (done?.(), ran++, clicked = at) };
+    },
+  };
+
+  function describe(name: string, args: unknown): Step {
     if (typeof args !== "object" || args === null) return { label: name, error: "The arguments are not a valid JSON object." };
     const a = { ...args } as Record<string, any>;
     // Nach einem Klick ins Feld lässt das Modell die Stelle beim Schreiben gern weg.
-    if (name === "type" && a.x === undefined && a.y === undefined) Object.assign(a, focus);
+    if (name === "type" && a.x === undefined && a.y === undefined && focus) [a.x, a.y] = focus;
     if (["click", "scroll", "type"].includes(name)) {
       if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { label: name, error: "x and y must both be numbers inside the screenshot. Say where on it this is." };
       a.x = Math.round(a.x), a.y = Math.round(a.y);
     }
-    focus = name === "click" || name === "type" ? { x: a.x, y: a.y } : undefined;
     // Fehlt die Angabe, zählt der Schritt als kritisch.
     const flagged = a.critical === false ? undefined : "The model marks this as critical.";
     // Ohne Beschriftung greifen die festen Regeln nicht, dann entscheidest du. Den Aufruf abzuweisen hilft nicht:
@@ -198,22 +222,26 @@ export function planner(access: Access = "safe"): (call: Call) => Step {
         const keys = String(a.keys).toLowerCase().split("+").map((key) => key.trim());
         const has = (...names: string[]) => names.some((key) => keys.includes(key));
         const enter = has("enter", "return", "kp_enter"), ctrl = has("ctrl", "control", "strg"), alt = has("alt", "option");
+        // Auch diese drei schicken in einer Shell die Zeile ab.
+        const runs = enter || ctrl && has("j", "m", "o");
+        const lines = [...typed], command = lines.map(({ text }) => text).join(" ");
         let rule: string | undefined;
         if (full) {
-          if (enter && COMMANDS.test(command)) rule = `Runs in the terminal: ${short(command, 200)}`;
+          if (runs && COMMANDS.test(command)) rule = `Runs in the terminal: ${short(command, 200)}`;
           else if (has("delete", "del", "kp_delete") && (flagged || has("shift"))) rule = "This often deletes something.";
-        } else if (enter && command) rule = `Runs in the terminal: ${short(command, 200)}`;
+        } else if (runs && command) rule = `Runs in the terminal: ${short(command, 200)}`;
         else if (has("delete", "del", "kp_delete")) rule = "This often deletes something.";
         else if (enter && ctrl) rule = "This often sends something.";
         else if (alt && has("f4") || ctrl && has("q")) rule = "This closes a program.";
         else if (alt && has("f2")) rule = "This opens a prompt that runs commands.";
-        // Erst nach dem Ausführen vergessen. Sonst käme ein abgelehntes Enter beim zweiten Versuch durch.
-        const done = enter ? () => { command = ""; } : undefined;
+        // Erst nach dem Ausführen vergessen, sonst käme ein abgelehntes Enter beim zweiten Versuch durch. Und nur, was
+        // davor getippt war: Der Text dahinter ist schon geplant, steht dann aber noch im Terminal.
+        const done = enter ? () => { typed = typed.filter((line) => !lines.includes(line)); } : undefined;
         return { label: `Press ${a.keys}`, ask: rule ?? (full ? undefined : flagged), run: [["input.key", { keys: a.keys }]], done };
       }
       case "type": {
         const { x, y } = a, text = String(a.text);
-        if (a.terminal) command += `${text} `;
+        if (a.terminal) typed.push({ text });
         let rule: string | undefined;
         if (COMMANDS.test(text)) rule = "The text contains a command that can change a lot.";
         else if (!full && a.terminal && text.includes("\n")) rule = "A line break can run the command in the terminal right away.";
@@ -229,7 +257,7 @@ export function planner(access: Access = "safe"): (call: Call) => Step {
       default:
         return { label: name, error: `There is no action named ${name}.` };
     }
-  };
+  }
 }
 
 /** Anfang und Ende in einer Zeile. Was fehlt, wird genannt, damit niemand etwas Ungesehenes erlaubt. */

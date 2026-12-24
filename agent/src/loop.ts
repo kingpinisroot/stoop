@@ -26,8 +26,11 @@ export type Phase = "looking" | "thinking" | "waiting" | "acting" | "asking" | "
 export class Pause {
   #events = new EventEmitter();
   on = false;
+  /** Wie oft schon pausiert wurde. So fällt auch eine Pause auf, die beim Nachsehen längst vorbei ist. */
+  count = 0;
 
   begin() {
+    if (!this.on) this.count++;
     this.on = true;
   }
 
@@ -105,7 +108,7 @@ const FAILED = "Not executed because an earlier action in this reply failed.";
 const PAUSED = "Not executed because the user paused you here. Now you may go on, but the user may have changed something. Look at the new screenshot first.";
 
 export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase = () => {}, max_steps = 50 }: Options): Promise<Outcome> {
-  const plan = planner(access);
+  const { begin: replan, plan } = planner(access);
   const { grid, picture } = provider, tools = toolbox(grid);
   const before = previous
     ? `For context, the previous task was ${JSON.stringify(previous.task)}. It ended like this: ${JSON.stringify(previous.outcome)}. Do not continue it unless the new task says so.\n\n`
@@ -118,7 +121,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   await daemon.call("session.start");
   try {
     for (let step = 1; step <= max_steps; step++) {
-      const { shot, reply, start, batch } = await think();
+      const { shot, reply, start, batch } = await think(step);
       const { results, ...acted } = await act(reply, batch);
       report({
         step, text: reply.text, ...acted,
@@ -146,19 +149,19 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   }
 
   /** Nach einer Pause oder wenn der Anbieter erst Luft holen muss, ist das Bild alt. Also von vorn, mit einem neuen. */
-  async function think() {
+  async function think(step: number) {
     for (let waited = 0; ; waited++) {
       if (pause.on) await rest();
-      const start = performance.now();
+      const start = performance.now(), pauses = pause.count;
       phase("looking");
       const shot = await look();
       show(shot);
       phase("thinking");
-      const batch = begin(shot);
+      const batch = begin(shot, pauses);
       try {
         const reply = await provider.next({ system: system(shot, grid), tools, turns }, batch.signal, eager ? batch.listen : undefined);
         await batch.settled();
-        if (pause.on && !batch.answers.length) {
+        if (batch.paused() && !batch.answers.length) {
           waited--;
           continue;
         }
@@ -171,9 +174,16 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
         } else if (batch.heard && !signal.aborted) {
           // Noch einmal dieselbe Frage hieße, dieselben Aktionen noch einmal auszuführen.
           eager = false;
-          const ran = batch.answers.map((answer, i) => `${batch.steps[i].label}: ${answer}`);
-          const turn = turns.at(-1)!;
-          if (ran.length && turn.role !== "assistant") turn.text += `\nYour reply to this broke off, but these actions of it were already carried out:\n${ran.join("\n")}\nLook at the new screenshot and go on from there.`;
+          const actions = batch.answers.map((result, i) => ({ label: batch.steps[i].label, result })), turn = turns.at(-1)!;
+          if (actions.length && turn.role !== "assistant") {
+            const list = actions.map(({ label, result }) => `${label}: ${result}`).join("\n");
+            turn.text += `\nYour reply to this broke off, but these actions of it were already carried out:\n${list}\nLook at the new screenshot and go on from there.`;
+            const ms = since(start);
+            report({
+              step, text: "The reply broke off.", actions, capture_ms: shot.capture_ms, encode_ms: shot.encode_ms, ttft_ms: 0, model_ms: ms,
+              input_ms: batch.input_ms, confirm_ms: 0, total_ms: ms, tokens: { input: 0, cached: 0, output: 0 },
+            });
+          }
         } else throw error;
       }
     }
@@ -183,10 +193,11 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
    * Die Aktionen einer Antwort. Was nicht kritisch ist, läuft schon, während der Rest noch ankommt. Ab der ersten
    * kritischen oder unbrauchbaren Aktion wartet alles auf die ganze Antwort, denn der Nutzer soll sie vollständig sehen.
    */
-  function begin(shot: Shot) {
+  function begin(shot: Shot, pauses: number) {
     const calls: Call[] = [], steps: Step[] = [], answers: string[] = [];
     const unpacked = unpacker(), broken = new AbortController();
     let running = Promise.resolve(), waiting = false, thrown: { error: unknown } | undefined;
+    replan();
     const batch = {
       steps, answers, heard: false, input_ms: 0,
       signal: AbortSignal.any([signal, broken.signal]),
@@ -200,10 +211,14 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
         await running;
         if (thrown) throw thrown.error;
       },
-      /** Ergänzt, was die fertige Antwort noch enthält. Ist sie kaputt, passt schon der Anfang nicht, und genau das steht dann da. */
+      /** Ob es seit dem Bild eine Pause gab. Der Nutzer kann darin alles verändert haben. */
+      paused: () => pause.count !== pauses,
+      /** Ergänzt, was die fertige Antwort noch enthält. */
       complete: (all: Call[]) => {
-        const same = calls.findIndex((call, i) => JSON.stringify(call) !== JSON.stringify(all[i]));
-        all.slice(same < 0 ? calls.length : same).forEach(take);
+        const early = [...calls], ids = new Set(early.map(({ id }) => id));
+        if (early.every((call, i) => JSON.stringify(call) === JSON.stringify(all[i]))) return all.slice(early.length).forEach(take);
+        // Am Ende steht dort etwas anderes, als schon lief, etwa weil die Antwort abgeschnitten ist. Dann läuft nichts weiter.
+        [{ ...early.at(-1)!, args: undefined }, ...all.filter(({ id }) => !ids.has(id))].forEach(take);
       },
       ids: () => calls.map(({ id }) => id),
     };
@@ -222,7 +237,8 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       const step = take(call);
       if (step.error || step.ask) return void (waiting = true);
       running = running.then(async () => {
-        if (thrown || pause.on || answers.length && answers.at(-1) !== DONE) return;
+        // Wer hier einmal aussetzt, setzt immer aus: Weder ein Fehler noch eine Pause verschwinden wieder.
+        if (thrown || batch.paused() || answers.length && answers.at(-1) !== DONE) return;
         phase("acting");
         const start = performance.now();
         try {
@@ -273,13 +289,14 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     const { steps, answers } = batch, open = steps.slice(answers.length), ids = batch.ids();
     let start = performance.now(), skip = "";
     if (answers.some((answer) => answer !== DONE)) skip = FAILED;
+    else if (batch.paused()) skip = PAUSED;
     else if (open.some((step) => step.error)) skip = "Not executed because another action in this reply is invalid.";
     else skip = await ask(open, reply.text);
     const confirm_ms = since(start);
     if (open.length) phase("acting");
     start = performance.now();
     for (const step of open) {
-      if (pause.on) skip ||= PAUSED;
+      if (batch.paused()) skip ||= PAUSED;
       const problem = step.error ?? (skip || await execute(step));
       if (problem) skip ||= FAILED;
       answers.push(problem || DONE);
