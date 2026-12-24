@@ -34,7 +34,7 @@ use tokio::{
 use session::Daemon;
 
 #[cfg(feature = "atspi")]
-compile_error!("The feature `atspi` is reserved and not implemented yet.");
+compile_error!("The feature `atspi` is not implemented. On Wayland the positions were wrong and slow to read, see the README.");
 #[cfg(feature = "overlay")]
 compile_error!("The feature `overlay` is reserved and not implemented yet.");
 #[cfg(not(any(feature = "capture", feature = "input")))]

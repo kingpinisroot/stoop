@@ -24,7 +24,9 @@ const RULE = "You can only reply with tool calls. Put the sentence that starts a
 export class Gemini extends Chat {
   // Auch wenn man nach Pixeln fragt, antwortet Gemini in Tausendsteln.
   override readonly grid = 1000;
-  override readonly picture = { max_pixels: 1280 * 720, quality: 78 };
+  // Google berechnet jedes Bild gleich, ein kleineres spart also nur etwas Zeit beim Hochladen. Mit 1280x720 zielte das
+  // Modell in einem Formular aber bis zu 23 Pixel daneben (20 von 24 Treffern), damit traf es 24 von 24.
+  override readonly picture = { max_pixels: 1920 * 1080, quality: 80 };
 
   constructor(key: string, more: Connection = {}) {
     super({

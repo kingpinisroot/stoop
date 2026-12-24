@@ -14,7 +14,7 @@ Or open the control center and just say it, in English or German:
 
 It runs without root and without a GNOME Shell extension. Everything goes through the official desktop portals, so GNOME shows its sharing icon the whole time and you can end it there.
 
-> **Early release (v0.2.0).** Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor. Code comments and the output of the test scripts are in German.
+> **Early release (v0.3.0).** Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor. Code comments and the output of the test scripts are in German.
 
 ## Architecture
 
@@ -39,7 +39,7 @@ A small window next to your work. It never stays on top and draws nothing while 
 
 - **Talk:** hold the orb or `Space`, speak once it says "Listening", let go. The microphone needs a moment to wake up, and nobody hears what you say before that.
 - **Hands-free** is off by default. Switch it on and start every command with the name: **"Stoop, open the calculator."** You can also say just "Stoop", wait for "Listening" and then speak. Everything that does not start with the name is ignored, so you can talk to others, dictate into another app or think aloud. Small pauses are fine, and after an "and" or a comma stoop waits a little longer.
-- **Stop:** "Stop", "cancel" and the like end a run at once, with or without the name, and whatever you say after that is dropped. A single word on its own that makes no sense stops the run as well, because it is often a misheard "stop".
+- **Stop:** "Stop", "cancel" and the like end a run at once, with or without the name, and whatever you say after that is dropped. That also works at the end of a sentence ("That's wrong, stop") and in the middle of a list of actions. A single word on its own that makes no sense stops the run as well, because it is often a misheard "stop".
 - **Pause:** "Pause" lets the agent rest and closes the screen recording, "continue" or "Stoop" goes on. There is a button for it too. While you talk to stoop, the agent waits.
 - **A new command replaces the run.** Nothing waits in a queue.
 - **The window steps aside.** If it has the focus when a run starts, it minimizes itself, so that the agent works in the window below. The result arrives as a notification, and a click on it brings the window back (after `stoop-ui install`).
@@ -67,11 +67,20 @@ The badge next to the model says where your voice goes. **Local** means it stays
 
 Variables go into `~/.config/stoop/.env`. Models live in `~/.local/share/stoop/models` (or `STOOP_MODELS`). If you already have one of the files, link it there. The built-in models run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), and Silero VAD decides on the CPU whether anybody is speaking. The microphone is only open while you hold the button or while hands-free is on.
 
+## Speed
+
+Almost all the time goes into waiting for the model. So stoop asks it less often and starts sooner:
+
+- **Several actions per reply.** When the model already knows the next steps, it sends them as one list, for example click, type, `Enter`. stoop carries them out one after the other and takes only one new screenshot at the end. If a step fails, or you pause or stop, the rest of the list is dropped. If one step needs your approval, everything after it waits too.
+- **It starts while the reply still arrives.** Finished actions of a list run before the model has written the last one. Anything critical waits for the whole reply. This saves about 0.1 s per reply with DeepSeek and nothing with Gemini, which sends a list in one piece. If a reply breaks off, stoop goes on without this for the rest of the run.
+- **Pictures in the size the model reads best:** at most 1600×900 pixels for DeepSeek and 1280×720 for Gemini, as JPEG. stoop converts the coordinates back to your real screen. DeepSeek also hits far more reliably this way, see [Measured](#measured).
+- **Turbo**, see [Quickstart](#quickstart), uses the fastest model and keeps to its limit of requests.
+
 ## Zero glitch by design
 
 Desktop agents can make Electron apps flicker or slow down, for example by switching on accessibility or by keeping a screen recording open. stoop does neither:
 
-- **Accessibility stays off.** stoop never touches AT-SPI. Apps started with `ACCESSIBILITY_ENABLED=0` stay that way.
+- **Accessibility stays off.** stoop never touches AT-SPI. Apps started with `ACCESSIBILITY_ENABLED=0` stay that way. For version 0.3 we tried it as a source of exact button positions and dropped it: on Wayland, GTK 4 apps cannot say where their window is, positions inside the window were up to 12 pixels off, reading one window took between 90 ms (terminal) and 300 ms (Brave), and Brave only answers if you start it with a special option.
 - **The PipeWire stream lives only as long as a run**, at no more than 30 frames per second.
 - **Idle means idle:** 0 streams, 0 accessibility listeners, 0 overlays, no measurable CPU use. The control center draws no frames then.
 
@@ -201,7 +210,7 @@ target/release/stoop-ui
 | --- | --- |
 | `cargo test`, `npm test`, `npm run check` | building blocks, hard guard, interrupts, agent rules, types |
 | `npm run bench` | speed and accuracy of the model |
-| `npm run bench:agent` | seven tasks with the real model in a hidden browser |
+| `npm run bench:agent` | ten tasks with the real model in a hidden browser |
 | `npm run bench:agent -- --full` | the same with Full Access |
 | `npm run bench:agent -- --desktop Formular` | one task on your real desktop, you answer the prompts |
 | `scripts/selftest.py` | every daemon function in GNOME, keep your hands off the mouse |
