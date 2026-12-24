@@ -161,19 +161,21 @@ You need GNOME on Wayland, [Rust](https://rustup.rs) 1.89+, [Node.js](https://no
 
 ```bash
 sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libclang-dev libxkbcommon-dev
-cargo install stoopd
-npm install -g stoop-cli
+cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.0 stoopd
+npm install -g https://github.com/kingpinisroot/stoop/releases/download/v0.3.0/stoop-cli-0.3.0.tgz
 ```
 
 For the control center:
 
 ```bash
 sudo apt install cmake
-cargo install stoop-ui
+cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.0 stoop-ui
 stoop-ui install      # adds it to your app grid
 ```
 
-With a graphics card, speech recognition is about ten times faster. Install `glslc spirv-headers libvulkan-dev` and use `cargo install stoop-ui --features vulkan`. If the window does not draw correctly, start it with `ICED_BACKEND=tiny-skia`.
+Version 0.3 is only on GitHub so far. crates.io and npm still have 0.1.0, without the control center.
+
+With a graphics card, speech recognition is about ten times faster. Install `glslc spirv-headers libvulkan-dev` and add `--features vulkan` to the `cargo install` line of `stoop-ui`. If the window does not draw correctly, start it with `ICED_BACKEND=tiny-skia`.
 
 Add your key to `~/.config/stoop/.env` as `DEEPSEEK_API_KEY=...`:
 
