@@ -36,7 +36,24 @@ pub enum Mood {
     Locked,
 }
 
+/// The floating cloud and its X11 input mask share these logical coordinates.
+pub const STOP_X: f32 = 41.0;
+pub const STOP_Y: f32 = 52.0;
+pub const STOP_RADIUS: f32 = 13.0;
+
 impl Mood {
+    pub fn activity(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Listening => "Listening",
+            Self::Acting => "Working",
+            Self::Thinking => "Thinking",
+            Self::Speaking => "Speaking",
+            Self::Asking => "Confirm",
+            Self::Paused => "Paused",
+            _ => return None,
+        })
+    }
+
     fn color(self) -> (Color, Color) {
         match self {
             Self::Offline => (MUTED, HOVER),
@@ -159,15 +176,77 @@ impl Orb {
         self.cache.clear();
     }
 
-    pub fn view<'a, Message: Clone + 'a>(&'a self, on_press: Option<Message>, height: f32, scale: f32) -> Element<'a, Message> {
-        Canvas::new(View { orb: self, on_press, scale }).width(Length::Fill).height(height).into()
+    pub fn view<'a, Message: Clone + 'a>(&'a self, on_press: Option<Message>, height: f32, floating: bool) -> Element<'a, Message> {
+        Canvas::new(View { orb: self, on_press, floating }).width(Length::Fill).height(height).into()
     }
 
-    fn draw(&self, frame: &mut Frame, scale: f32) {
+    fn cloud(&self, frame: &mut Frame) {
+        let c = frame.center();
+        let ink = Color::from_rgb8(25, 43, 74);
+        let pulse = if self.is_waving() { 1.4 * (self.time * 3.0).sin() + 3.0 * self.voice() } else { 0.0 };
+        // Six rounded lobes, with a soft glass rim around the blue core.
+        let cloud = |center: Point, radius: f32| {
+            Path::new(|p| {
+                let at = |i: usize| {
+                    let t = TAU * i as f32 / 96.0;
+                    let wave = (6.0 * (t - 0.16)).cos();
+                    let r = radius * (1.0 + 0.064 * wave - 0.014 * (2.0 * wave * wave - 1.0));
+                    center + Vector::new(t.cos(), t.sin()) * r
+                };
+                p.move_to(at(0));
+                for i in 1..96 {
+                    p.line_to(at(i));
+                }
+                p.close();
+            })
+        };
+        let radius = 32.0 + pulse;
+        for i in 0..10 {
+            frame.fill(&cloud(c + Vector::new(0.0, 3.0), radius + i as f32), ink.scale_alpha(0.025));
+        }
+        let (top, bottom) = match self.mood {
+            Mood::Locked => (Color::from_rgb8(255, 215, 210), Color::from_rgb8(240, 118, 128)),
+            Mood::Offline => (Color::from_rgb8(232, 237, 245), Color::from_rgb8(162, 175, 196)),
+            _ => (Color::from_rgb8(193, 232, 255), Color::from_rgb8(126, 157, 221)),
+        };
+        let body = Linear::new(c - Vector::new(7.0, 30.0), c + Vector::new(7.0, 30.0)).add_stop(0.0, top).add_stop(1.0, bottom);
+        frame.fill(&cloud(c, radius), canvas::Gradient::Linear(body));
+        for i in 0..10 {
+            frame.stroke(&cloud(c, radius - i as f32 * 0.53), line(Color::WHITE.scale_alpha(0.085 - i as f32 * 0.007), 2.0 + i as f32));
+        }
+        frame.stroke(&cloud(c, radius), line(Color::WHITE.scale_alpha(0.9), 1.5));
+        let icon = match self.mood {
+            Mood::Idle | Mood::Listening => Icon::Pointer,
+            m => m.icon(),
+        };
+        icon.draw(frame, c, 25.0, ink, self.time);
+
+        if let Some(label) = self.mood.activity() {
+            let pill = c + Vector::new(0.0, STOP_Y);
+            let shape = |y| Path::rounded_rectangle(pill + Vector::new(-59.0, y - 18.0), Size::new(118.0, 36.0), 18.0.into());
+            for i in 1..7 {
+                frame.fill(&shape(i as f32), ink.scale_alpha(0.035));
+            }
+            frame.fill(&shape(0.0), Color::WHITE);
+            frame.stroke(&shape(0.0), line(ink.scale_alpha(0.12), 1.0));
+            frame.fill_text(canvas::Text {
+                content: label.into(),
+                position: pill - Vector::new(14.0, 0.0),
+                color: ink,
+                size: 14.0.into(),
+                font: crate::theme::FONT,
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+            let stop = pill + Vector::new(STOP_X, 0.0);
+            frame.fill(&Path::circle(stop, STOP_RADIUS), Color::from_rgb8(13, 18, 29));
+            frame.fill(&Path::rounded_rectangle(stop - Vector::new(5.0, 5.0), Size::new(10.0, 10.0), 2.5.into()), Color::WHITE);
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame) {
         let center = frame.center();
-        frame.translate(Vector::new(center.x, center.y));
-        frame.scale(scale);
-        frame.translate(Vector::new(-center.x, -center.y));
         // Many almost transparent circles make a soft glow, even without a graphics card.
         let breath = if self.mood.moves() { 1.0 + 0.05 * (self.time * 2.2).sin() } else { 1.0 };
         let reach = RADIUS * (0.72 + 0.25 * self.level) * breath;
@@ -242,15 +321,13 @@ impl Orb {
 struct View<'a, Message> {
     orb: &'a Orb,
     on_press: Option<Message>,
-    scale: f32,
+    floating: bool,
 }
 
 impl<Message> View<'_, Message> {
     fn is_over(&self, bounds: Rectangle, cursor: Cursor) -> bool {
         self.on_press.is_some()
-            && cursor
-                .position_in(bounds)
-                .is_some_and(|at| at.distance(Point::new(bounds.width / 2.0, bounds.height / 2.0)) <= (RADIUS + 8.0) * self.scale)
+            && cursor.position_in(bounds).is_some_and(|at| at.distance(Point::new(bounds.width / 2.0, bounds.height / 2.0)) <= RADIUS + 8.0)
     }
 }
 
@@ -263,7 +340,7 @@ impl<Message: Clone> canvas::Program<Message> for View<'_, Message> {
     }
 
     fn draw(&self, (): &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
-        vec![self.orb.cache.draw(renderer, bounds.size(), |frame| self.orb.draw(frame, self.scale))]
+        vec![self.orb.cache.draw(renderer, bounds.size(), |frame| if self.floating { self.orb.cloud(frame) } else { self.orb.draw(frame) })]
     }
 
     fn mouse_interaction(&self, (): &(), bounds: Rectangle, cursor: Cursor) -> Interaction {

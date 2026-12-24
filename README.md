@@ -65,12 +65,13 @@ The orb starts visible and stays above application windows across workspaces, ev
 
 | | Does |
 | --- | --- |
-| hold it | start speaking when "Listening" appears beside the orb, then release to finish |
-| tap it | stops the run or the speech output |
+| hold it | start speaking when "Listening" appears below the cloud, then release to finish |
+| click the black stop button | cancel the current task, speech input or spoken reply |
+| tap the cloud | stop the run or spoken reply |
 | drag it | moves it, stoop remembers the place |
 | `Super+Alt+O` | hides it and brings it back, from any window |
 
-On GNOME 48 or newer, the Global Shortcuts portal asks whether stoop may use this shortcut. You can change the keys there or later in *Settings → Apps → stoop*. It needs the launcher from `stoop-ui install` and works while stoop is running. The *Orb* switch in the window works even if you decline the shortcut. stoop remembers whether the orb was visible when you closed it. Hiding the orb leaves hands-free mode and any running task unchanged.
+On GNOME 48 or newer, the Global Shortcuts portal asks whether stoop may use this shortcut. You can change the keys there or later in *Settings → Apps → stoop*. It needs the launcher from `stoop-ui install` and works while stoop is running. The *Orb On / Orb Off* switch in the window works even if you decline the shortcut. stoop remembers whether the orb was visible when you closed it. Hiding the orb leaves hands-free mode and any running task unchanged.
 
 **It stands still while an agent works.** Before every screenshot `stoopd` waits until nothing moves on the screen, so an animation would slow the agent down. It moves while it listens or speaks.
 

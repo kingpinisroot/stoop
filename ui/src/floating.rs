@@ -36,20 +36,18 @@ use x11rb::{
 };
 
 use crate::{
-    orb::{Mood, Orb},
+    orb::{Mood, Orb, STOP_RADIUS, STOP_X, STOP_Y},
     theme,
 };
 
 /// Width and height of the orb with its glow, even at the loudest
-const SIZE: f32 = 136.0;
-/// How big the orb is compared to the one in the window
-const SCALE: f32 = 0.68;
+const SIZE: f32 = 164.0;
 /// Room for the text on each side. The orb stays in the middle, so nothing jumps when the text changes sides.
 const TEXT: f32 = 250.0;
 /// Radius that reacts to the mouse. Clicks next to it go to the window below.
 const REACH: f32 = 34.0;
 /// Distance to the edge of the screen in the beginning
-const MARGIN: f32 = 72.0;
+const MARGIN: f32 = 88.0;
 /// Held for longer than this, the orb listens. Until then it may still be a tap or a move, and the microphone stays off.
 const HOLD: Duration = Duration::from_millis(250);
 /// Someone who moves the mouse this far wants to move the orb.
@@ -73,6 +71,7 @@ pub struct Look {
 #[serde(rename_all = "lowercase")]
 pub enum Event {
     Tap,
+    Stop,
     /// Held to speak. `Release` or `Drag` follows.
     Hold,
     Release,
@@ -161,6 +160,7 @@ enum Message {
 #[derive(Clone, Copy, Debug)]
 enum Mouse {
     Down(i32, i32),
+    Stop,
     Move(i32, i32),
     Up,
 }
@@ -248,7 +248,8 @@ impl Floating {
         match message {
             Message::Opened(id) => return window::raw_id::<Message>(id).map(move |raw| Message::Window(id, raw)),
             Message::Window(id, raw) => match Place::new(raw as u32, self.at) {
-                Ok(place) => {
+                Ok(mut place) => {
+                    place.set_stop(self.orb.mood().activity().is_some());
                     let mouse = Task::stream(place.mouse()).map(Message::Mouse);
                     self.place = Some(place);
                     return Task::batch([window::set_mode(id, window::Mode::Windowed), mouse]);
@@ -259,6 +260,9 @@ impl Floating {
                 }
             },
             Message::Look(look) => {
+                if let Some(place) = &mut self.place {
+                    place.set_stop(look.mood.activity().is_some());
+                }
                 self.orb.show(look.mood, look.still);
                 self.orb.hear(look.level);
                 if !self.orb.is_moving() {
@@ -305,6 +309,7 @@ impl Floating {
     fn mouse(&mut self, mouse: Mouse) -> Option<Event> {
         let place = self.place.as_mut()?;
         match mouse {
+            Mouse::Stop => Some(Event::Stop),
             Mouse::Down(x, y) => {
                 self.touch = Some(Touch { pointer: (x, y), center: place.center, kind: Kind::Press });
                 None
@@ -335,12 +340,12 @@ impl Floating {
     fn view(&self) -> Element<'_, Message> {
         let is_left = self.place.as_ref().is_some_and(Place::is_text_left);
         let side = |is_here: bool| {
-            let shown = is_here && !self.is_read && !self.text.is_empty();
+            let shown = is_here && !self.is_read && !self.text.is_empty() && self.orb.mood() != Mood::Listening;
             let bubble = shown.then(|| container(text(&self.text).size(13)).padding([7, 12]).style(theme::bubble));
             let side = container(bubble).width(TEXT).height(Length::Fill).align_y(iced::Alignment::Center);
             if is_left { side.align_x(iced::Alignment::End) } else { side }
         };
-        row![side(is_left), container(self.orb.view(None, SIZE, SCALE)).width(SIZE), side(!is_left)].into()
+        row![side(is_left), container(self.orb.view(None, SIZE, true)).width(SIZE), side(!is_left)].into()
     }
 }
 
@@ -359,6 +364,7 @@ struct Place {
     /// would jitter.
     handle: u32,
     reach: i32,
+    stop: bool,
     /// Pixels per unit of length
     scale: f32,
     monitors: Vec<Monitor>,
@@ -393,7 +399,7 @@ impl Place {
         // The window itself lets every click through to what is below.
         x11.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, window, 0, 0, &[])?.check()?;
         let reach = (REACH * scale) as i32;
-        let side = 2 * reach as u16 + 1;
+        let side = size.height;
         let look = x11.get_window_attributes(window)?.reply()?;
         let hand = x11rb::cursor::Handle::new(&x11, number, &x11rb::resource_manager::new_from_default(&x11)?)?.reply()?;
         let options = CreateWindowAux::new()
@@ -408,7 +414,7 @@ impl Place {
         x11.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, handle, 0, 0, &disc(reach))?.check()?;
 
         let size = (size.width.into(), size.height.into());
-        let mut place = Self { x11: Arc::new(x11), window, size, handle, reach, scale, monitors, center: corner };
+        let mut place = Self { x11: Arc::new(x11), window, size, handle, reach, stop: false, scale, monitors, center: corner };
         place.show_at(at.unwrap_or(corner));
         place.move_handle();
         place.x11.map_window(handle)?.check()?;
@@ -419,9 +425,11 @@ impl Place {
     fn mouse(&self) -> impl Stream<Item = Mouse> + use<> {
         let (out, stream) = iced::futures::channel::mpsc::unbounded();
         let x11 = self.x11.clone();
+        let bottom = 2 * self.reach;
         std::thread::spawn(move || {
             while let Ok(event) = x11.wait_for_event() {
                 let mouse = match event {
+                    X11::ButtonPress(at) if at.detail == 1 && i32::from(at.event_y) > bottom => Mouse::Stop,
                     X11::ButtonPress(at) if at.detail == 1 => Mouse::Down(at.root_x.into(), at.root_y.into()),
                     X11::MotionNotify(at) => Mouse::Move(at.root_x.into(), at.root_y.into()),
                     X11::ButtonRelease(at) if at.detail == 1 => Mouse::Up,
@@ -436,8 +444,18 @@ impl Place {
 
     /// Moves the orb, but never so far that you can no longer reach it.
     fn show_at(&mut self, center: (i32, i32)) {
-        self.center = within(&self.monitors, center, self.reach);
+        self.center = within(&self.monitors, center, (74.0 * self.scale).ceil() as i32);
         self.put(self.window, (self.size.0 / 2, self.size.1 / 2));
+    }
+
+    fn set_stop(&mut self, visible: bool) {
+        if self.stop == visible {
+            return;
+        }
+        self.stop = visible;
+        let rows = hit_area(self.reach, self.scale, visible);
+        let _ = self.x11.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.handle, 0, 0, &rows);
+        let _ = self.x11.flush();
     }
 
     fn move_handle(&self) {
@@ -468,6 +486,20 @@ impl Monitor {
 fn within(monitors: &[Monitor], at: (i32, i32), margin: i32) -> (i32, i32) {
     let way = |to: &(i32, i32)| i64::from(to.0 - at.0).pow(2) + i64::from(to.1 - at.1).pow(2);
     monitors.iter().map(|monitor| monitor.nearest(at, margin)).min_by_key(way).unwrap_or(at)
+}
+
+/// Keep the caption click-through. Only the cloud and the visible stop button take input.
+fn hit_area(reach: i32, scale: f32, stop: bool) -> Vec<Rectangle> {
+    let mut rows = disc(reach);
+    if stop {
+        let radius = (STOP_RADIUS * scale).round() as i32;
+        rows.extend(disc(radius).into_iter().map(|mut row| {
+            row.x += (reach - radius + (STOP_X * scale).round() as i32) as i16;
+            row.y += (reach - radius + (STOP_Y * scale).round() as i32) as i16;
+            row
+        }));
+    }
+    rows
 }
 
 /// A disc, one rectangle per row
@@ -513,8 +545,26 @@ mod tests {
     }
 
     #[test]
+    fn stop_target_matches_the_visible_button() {
+        for scale in [1.0, 1.25, 2.0] {
+            let reach = (REACH * scale) as i32;
+            let hits = |visible, x: f32, y: f32| {
+                let x = reach + (x * scale).round() as i32;
+                let y = reach + (y * scale).round() as i32;
+                hit_area(reach, scale, visible)
+                    .iter()
+                    .any(|r| i32::from(r.y) == y && (i32::from(r.x)..i32::from(r.x) + i32::from(r.width)).contains(&x))
+            };
+            assert!(hits(true, STOP_X, STOP_Y));
+            assert!(!hits(false, STOP_X, STOP_Y));
+            assert!(!hits(true, -12.0, STOP_Y));
+            assert!(hits(false, 0.0, 0.0));
+        }
+    }
+
+    #[test]
     fn both_sides_understand_each_other() {
-        for event in [Event::Tap, Event::Moved(-3, 40)] {
+        for event in [Event::Tap, Event::Stop, Event::Moved(-3, 40)] {
             assert_eq!(serde_json::from_str::<Event>(&serde_json::to_string(&event).unwrap()).unwrap(), event);
         }
         let look = Look { mood: Mood::Listening, still: false, level: 0.5, text: "Listening".into() };

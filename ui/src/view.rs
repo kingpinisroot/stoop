@@ -20,7 +20,7 @@ type View<'a> = Element<'a, Message>;
 
 pub fn view(app: &App) -> View<'_> {
     let body = column![
-        app.orb.view(app.is_talkable().then_some(Message::Talk(true)), 164.0, 1.0),
+        app.orb.view(app.is_talkable().then_some(Message::Talk(true)), 164.0, false),
         state(app),
         Space::new().height(14),
         mode(app),
@@ -88,7 +88,7 @@ fn mode(app: &App) -> View<'_> {
 }
 
 fn toggle<'a>(label: &'a str, on: bool, message: fn(bool) -> Message, enabled: bool) -> View<'a> {
-    let switch = toggler(on).label(label).size(20).text_size(SMALL).spacing(8).style(theme::switch);
+    let switch = toggler(on).label(label).size(17).text_size(12).spacing(6).style(theme::switch);
     switch.on_toggle_maybe(enabled.then_some(message)).into()
 }
 
@@ -124,7 +124,7 @@ fn voice(app: &App) -> View<'_> {
     // Hands-free can be turned off during a run too, but not on.
     let hands_free = toggle("Hands-free", app.hands_free, Message::HandsFree, free || app.hands_free);
     // Harmless at any time, just like the shortcut for it.
-    let orb = toggle("Orb", app.is_floating(), Message::Float, true);
+    let orb = toggle(if app.is_floating() { "Orb On" } else { "Orb Off" }, app.is_floating(), Message::Float, true);
     let speak = toggle("Read results", app.settings.speak_results && app.can_speak, Message::Speak, free && app.can_speak);
     let rows = column![
         row![picker, place, Space::new().width(Length::Fill), row(languages).spacing(2)].spacing(8).align_y(Alignment::Center),

@@ -920,6 +920,14 @@ impl App {
     fn touched(&mut self, event: floating::Event) -> Task<Message> {
         use floating::Event;
         match event {
+            Event::Stop if self.is_down() => {}
+            Event::Stop => {
+                self.release();
+                self.forget();
+                self.recording = false;
+                self.note = Some("Stopped.".into());
+                return self.cancel();
+            }
             Event::Tap if self.is_down() => self.note = Some("The kill switch is active. Unlock it in the stoop window.".into()),
             Event::Tap if self.is_busy() => {
                 self.forget();
@@ -1351,12 +1359,24 @@ mod tests {
     }
 
     #[test]
+    fn the_stop_button_cancels_the_run_and_discards_speech() {
+        let (mut app, mut daemon) = app();
+        let _ = app.float();
+        start(&mut app, "Open the calculator");
+        app.hearing = true;
+        touch(&mut app, floating::Event::Stop);
+        assert_eq!(daemon.method(), "safety.cancel");
+        assert!(!app.is_heard() && !app.is_busy());
+    }
+
+    #[test]
     fn a_tap_on_the_orb_does_not_unlock() {
         let (mut app, mut daemon) = app();
         let _ = app.float();
         state(&mut app, &mut daemon, "killed");
         app.unlockable = Instant::now();
         touch(&mut app, floating::Event::Tap);
+        touch(&mut app, floating::Event::Stop);
         assert!(app.is_down() && app.look().mood == Mood::Locked && daemon.is_silent());
     }
 
