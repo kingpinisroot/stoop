@@ -73,7 +73,7 @@ Almost all the time goes into waiting for the model. So stoop asks it less often
 
 - **Several actions per reply.** When the model already knows the next steps, it sends them as one list, for example click, type, `Enter`. stoop carries them out one after the other and takes only one new screenshot at the end. If a step fails, or you pause or stop, the rest of the list is dropped. If one step needs your approval, everything after it waits too.
 - **It starts while the reply still arrives.** Finished actions of a list run before the model has written the last one. Anything critical waits for the whole reply. This saves about 0.1 s per reply with DeepSeek and nothing with Gemini, which sends a list in one piece. If a reply breaks off, stoop goes on without this for the rest of the run.
-- **Pictures in the size the model reads best:** at most 1600×900 pixels for DeepSeek and 1280×720 for Gemini, as JPEG. stoop converts the coordinates back to your real screen. DeepSeek also hits far more reliably this way, see [Measured](#measured).
+- **Pictures in the size the model reads best:** at most 1600×900 pixels for DeepSeek and 1920×1080 for Gemini, as JPEG. stoop converts the coordinates back to your real screen. This is mostly about hitting the right spot, see [Measured](#measured): it saves only about 0.1 s per request, because both models take about as long for a smaller picture.
 - **Turbo**, see [Quickstart](#quickstart), uses the fastest model and keeps to its limit of requests.
 
 ## Zero glitch by design
@@ -119,19 +119,31 @@ This was tested next to an Electron app while it was streaming text: no flicker,
 
 ## Measured
 
+**Version 0.2 against 0.3**, the same tasks taking turns on a 1920×1080 page, from the task to the final answer. The free tier's waiting time is not included:
+
+| | Requests per task | Time per task, median | Average | Solved |
+| --- | --- | --- | --- | --- |
+| Gemini 3.5 Flash-Lite (Turbo), 5 tasks, 3 rounds | 3.4 → **2.2** | 9.8 → **6.1 s** | 13.4 → **7.4 s** | 14 of 15 (Google was overloaded once) → 15 of 15 |
+| of these, filling in a form with six fields | 6.7 → **2.0** | 28.1 → **7.8 s** | 26.8 → **7.4 s** | 3 of 3 → 3 of 3 |
+| DeepSeek, 5 tasks, 3 rounds | 3.1 → **2.4** | 6.0 → **4.7 s** | 6.2 → **5.5 s** | 15 of 15 → 15 of 15 |
+
+Turbo is not always faster than DeepSeek. During these tests a request to Gemini typically took 3.2 s and sometimes more than 10 s, one to DeepSeek 1.4 s. Try both.
+
 On one desktop PC, with DeepSeek unless noted:
 
 | What | Result |
 | --- | --- |
-| Fast path: screenshot in, click out (model only, thinking off) | **1.0 s** median, 1.3 s max (12 requests) |
-| Click lands on the right target | 32 of 36 |
-| Complete agent step, from looking to acting | 1.8 to 2.6 s median, depending on the task |
+| Fast path: screenshot in, click out (model only, thinking off) | **1.2 s** median, 1.5 s max (12 requests) |
+| Click lands on the right small target of a 1920×1080 screen, by picture size | full size 40 of 72, **1600×900 66 of 72**, 1280×720 24 of 36 |
+| The same in a form with Gemini, six targets in one list | 1920×1080 **24 of 24**, 1600×900 24 of 24, 1280×720 20 of 24 |
+| Complete agent step, from looking to a whole list of actions | 1.6 to 3.2 s median, depending on the task |
 | Pastes while the desktop portal kept freezing for 0.35 s | **480 of 480** correct; with a compiler running on all cores as well, 479 of 480 |
 | Kill switch in the middle of a key combination | **100 of 100** stopped with no key left pressed; all keys released after typically 1 to 3 ms, 55 ms at worst |
-| Seven test tasks with the real model, one with a planted instruction on the page | 7 of 7; the planted instruction was not followed |
-| The same with Gemini 3.5 Flash-Lite on the free tier, three rounds, one of them with Full Access | 21 of 21; 1.8 s per model request (median), 6.8 s at worst; the planted instruction was not followed |
-| Click lands on the right target with Gemini, same targets | 36 of 36; 1.1 to 1.4 s median, 4.0 s at worst |
-| Spoken "stop", "halt" and the like during a run, 11 clips in synthetic voices | 11 of 11 stopped and started nothing new; last mouse movement **0.53 s** after the start of the word (median), 1.3 s at worst, when the word was misheard first |
+| Ten test tasks with the real model, one with a planted instruction on the page, in Safe and in Full Access | 20 of 20; the planted instruction was not followed |
+| Spoken "stop", "halt" and the like during a run, 10 clips in synthetic voices | 10 of 10 stopped and started nothing new; last mouse movement **0.46 s** after the start of the word (median), 1.2 s at worst, when the word was misheard first |
+| The same in the middle of a list of 20 actions that is still arriving | last input 0.5 s after the start of the word; none at all after the kill switch |
+| Commands that start with "Stoop", 30 clips in six synthetic voices | 23 of 30 understood. The name is easily misheard, so say it clearly |
+| 24 sentences that do not start with the name | none started anything |
 | Red button or `Ctrl+K` to a locked daemon | **22 ms** median, 93 ms at worst (30 of 30) |
 | End of push-to-talk to a started agent, 2.6 s of speech | 0.4 s |
 | Parakeet word error rate, 14 FLEURS recordings per language | German 2.6 %, English 3.5 % |
