@@ -58,6 +58,8 @@ const PAUSE: usize = 6;
 const BRIEF: usize = 22;
 /// So lange darf ein Blick auf den Satz rechnen. Danach hält der Agent inne, ohne auf die Erkennung zu warten.
 const LATE: Duration = Duration::from_secs(1);
+/// Ein offenes Mikrofon liefert auch Stille. Kommt so lange gar nichts, ist es weg.
+const DEAF: Duration = Duration::from_secs(3);
 /// Danach gibt ein unbenutztes Modell seinen Speicher frei.
 const UNLOAD: Duration = Duration::from_secs(300);
 
@@ -324,7 +326,8 @@ impl Engine {
         loop {
             let wait = match (self.opened, &self.speech) {
                 (Some(at), _) => PATIENCE.saturating_sub(at.elapsed()),
-                (None, Some(_)) if !self.hands_free && self.talk.is_none() => UNLOAD,
+                _ if self.hands_free => DEAF,
+                (None, Some(_)) if self.talk.is_none() => UNLOAD,
                 _ => Duration::MAX,
             };
             // `recv_timeout` verträgt keine unendliche Dauer.
@@ -333,7 +336,8 @@ impl Engine {
             match input {
                 Ok(input) => self.take(input),
                 Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) if self.opened.take().is_some() => {
+                Err(RecvTimeoutError::Timeout) if self.opened.take().is_some() || self.hands_free => {
+                    self.hands_free = false;
                     self.tell(Event::Failed("There is no sound from the microphone".into()));
                 }
                 Err(RecvTimeoutError::Timeout) => (self.speech, self.ears) = (None, None),
@@ -391,7 +395,13 @@ impl Engine {
                 // Vielleicht hat die Oberfläche inzwischen gelesen, dass noch ein Text folgt.
                 self.tell(Event::TalkOver(false));
             }
-            Input::Busy(busy) => self.busy = busy,
+            Input::Busy(busy) => {
+                // Beginnt ein Agent mitten in einem Gespräch, muss ein „Stopp“ darin trotzdem zählen.
+                if self.busy == Busy::No && self.sentence == Sentence::Other {
+                    (self.sentence, self.obeyed) = (Sentence::Unknown, true);
+                }
+                self.busy = busy;
+            }
             Input::Use(backend, language) => {
                 self.language = language;
                 if self.backend != backend {
@@ -553,10 +563,11 @@ impl Engine {
             pcm.extend(talk.pcm);
             self.transcribe(&pcm)
         };
-        if let Some(text) = text
-            && !self.obey(after_name(&text).unwrap_or(&text))
-        {
-            self.tell(Event::NotUnderstood);
+        match text {
+            // Der Grund ist schon gemeldet.
+            None => self.tell(Event::TalkOver(false)),
+            Some(text) if self.obey(after_name(&text).unwrap_or(&text)) => {}
+            Some(_) => self.tell(Event::NotUnderstood),
         }
     }
 
@@ -643,18 +654,20 @@ impl Engine {
                 return self.overhear(&text, true);
             }
             if pcm.len() > WINDOW {
+                self.sure = words::is_clear_name(&text);
                 text = self.transcribe(&pcm).unwrap_or_default();
             }
         }
         let named = after_name(&text);
-        if named.is_none() && sentence == Sentence::Mine && !self.sure {
+        if named.is_none() && !self.sure {
             // „Stup…“ war doch der Anfang von „Stupide Idee“.
             self.attention(false);
             return self.overhear(&text, true);
         }
         if self.obey(named.unwrap_or(&text)) {
             self.attentive = 0;
-        } else if self.busy == Busy::Paused && named.is_some() {
+        } else if self.busy == Busy::Paused && words::is_clear_name(&text) {
+            // Ein verhörtes „Stopp“ soll niemanden wecken. Ein deutliches „Stoop“ allein heißt „Weiter“.
             self.tell(Event::Resume);
             self.attentive = 0;
         } else if named.is_some() || sentence == Sentence::Unknown {
@@ -670,6 +683,8 @@ impl Engine {
     fn obey(&mut self, text: &str) -> bool {
         let event = match meaning(text) {
             Meaning::Nothing => return false,
+            // Solange etwas läuft, startet aus „Das ist falsch, hör auf!“ kein neuer Auftrag.
+            _ if matches!(self.busy, Busy::Agent | Busy::Asking) && words::is_urgent(text) => Event::Interrupt(text.into()),
             _ if self.busy == Busy::Asking && words::is_answer(text) && !words::is_stop(text) => Event::OnlyClicks,
             Meaning::Approval => return false,
             Meaning::Stop => Event::Interrupt(text.into()),
@@ -694,7 +709,7 @@ impl Engine {
             _ if self.obeyed || !alone || self.busy == Busy::Speaking => return,
             Meaning::Pause if self.busy == Busy::Agent => Event::Pause,
             Meaning::Resume if self.busy == Busy::Paused && words::is_clear_resume(text) => Event::Resume,
-            _ if self.busy == Busy::Asking && words::is_answer(text) => Event::OnlyClicks,
+            _ if self.busy == Busy::Asking && words::is_answer(text) && !words::is_stop(text) => Event::OnlyClicks,
             Meaning::Stop if running && (words::is_only_stop(text) || ended && words::is_odd(text)) => Event::Interrupt(text.into()),
             _ => return,
         };
@@ -847,6 +862,8 @@ mod tests {
         assert_eq!(say(Busy::Paused, &["Stoop"], &[]), order(Event::Resume));
         assert_eq!(say(Busy::Paused, &["Stoop", "öffne", "Firefox"], &[]), order(Event::Heard("öffne Firefox".into())));
         assert_eq!(say(Busy::Paused, &["Shop"], &[]), []);
+        // Das kann auch ein verhörtes „Stopp“ sein.
+        assert!(!say(Busy::Paused, &["Stup"], &[]).contains(&Event::Resume));
         for talk in [&["Go", "on."][..], &["Und", "weiter?"], &["Keep", "going!"]] {
             assert_eq!(say(Busy::Paused, talk, &[]), [], "{talk:?}");
         }
@@ -877,9 +894,51 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_still_counts_after_a_pause_in_the_same_breath() {
-        let seen = say(Busy::Agent, &["Pause", "stopp"], &[0, 8]);
-        assert_eq!(seen, [Event::Pause, interrupt("Pause stopp")]);
+    fn a_stop_counts_after_any_pause_and_never_starts_something() {
+        for busy in [Busy::Agent, Busy::Asking] {
+            for first in ["Moment", "Pause", "Stoop", "Stup", "Shop", "Ja", "falsch.", "Montag.", "Weiter", "Tube"] {
+                for gap in 0..75 {
+                    let seen = say(busy, vec![first, "Stopp"].leak(), &[0, gap]);
+                    assert!(seen.iter().any(|event| matches!(event, Event::Interrupt(_))), "{busy:?} {first} {gap} {seen:?}");
+                    assert!(!seen.iter().any(|event| matches!(event, Event::Heard(_) | Event::Resume)), "{busy:?} {first} {gap} {seen:?}");
+                }
+            }
+        }
+        assert_eq!(say(Busy::Agent, &["Pause", "stopp"], &[0, 8]), [Event::Pause, interrupt("Pause stopp")]);
+    }
+
+    #[test]
+    fn a_named_stop_is_never_a_new_task() {
+        for words in [&["Stoop,", "das", "ist", "falsch,", "hör", "auf!"][..], &["Stoop,", "klick", "da", "nicht", "hin", "stopp"]] {
+            let seen = say(Busy::Agent, words, &[]);
+            assert!(matches!(&seen[..], [Event::Hearing(true), Event::Interrupt(_), Event::Hearing(false)]), "{seen:?}");
+        }
+        assert!(!say(Busy::Paused, &["Stoop,", "nicht", "weitermachen!"], &[]).contains(&Event::Resume));
+    }
+
+    #[test]
+    fn a_stop_counts_in_a_talk_that_began_before_the_agent() {
+        let (mut e, mut s) = engine(Busy::No, &["bla", "blub.", "Stopp!"]);
+        feed(&mut e, &mut s, 0, 40);
+        assert_eq!(feed(&mut e, &mut s, 1, 90), []);
+        e.take(Input::Busy(Busy::Agent));
+        let seen =
+            [feed(&mut e, &mut s, 2, 60), feed(&mut e, &mut s, 0, 8), feed(&mut e, &mut s, 3, 20), feed(&mut e, &mut s, 0, 40)].concat();
+        assert!(matches!(&seen[..], [Event::Interrupt(_)]), "{seen:?}");
+    }
+
+    #[test]
+    fn a_microphone_that_falls_silent_is_reported() {
+        let (events, mut stream) = unbounded();
+        let (mut engine, (inputs, receiver)) = (Engine::new(events, Arc::default(), Arc::default()), mpsc::channel());
+        engine.ears = Some(Box::new(|_: &[f32]| 0.0));
+        engine.hands_free = true;
+        let thread = thread::spawn(move || engine.run(&receiver));
+        inputs.send(Input::Audio(vec![0.0; FRAME])).unwrap();
+        thread::sleep(DEAF + Duration::from_millis(300));
+        assert!(matches!(stream.try_recv(), Ok(Event::Failed(_))) && stream.try_recv().is_err());
+        drop(inputs);
+        thread.join().unwrap();
     }
 
     #[test]
@@ -902,7 +961,13 @@ mod tests {
         assert_eq!(say(Busy::Asking, &["Yeah", "eleven"], &[]), [Event::OnlyClicks]);
         assert_eq!(say(Busy::Asking, &["Stoop", "ja", "mach", "das"], &[]), order(Event::OnlyClicks));
         assert_eq!(say(Busy::Asking, &["Nein"], &[]), [interrupt("Nein")]);
-        for (text, words) in [("Okay, stopp!", &["Okay,", "stopp!"]), ("Yes, cancel.", &["Yes,", "cancel."])] {
+        for (text, words) in [
+            ("Okay, stopp!", &["Okay,", "stopp!"]),
+            ("Yes, cancel.", &["Yes,", "cancel."]),
+            ("Okay, aufhören!", &["Okay,", "aufhören!"]),
+            ("Okay, nein.", &["Okay,", "nein."]),
+            ("Mach Schluss!", &["Mach", "Schluss!"]),
+        ] {
             assert_eq!(say(Busy::Asking, words, &[]), [interrupt(text)]);
             let (mut e, mut s) = engine(Busy::Asking, words);
             assert_eq!(talk(&mut e, &mut s, &[1, 2]), [Event::TalkOver(true), interrupt(text)]);

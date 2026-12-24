@@ -560,7 +560,6 @@ impl App {
             return Task::none();
         }
         self.runs += 1;
-        self.paused = false;
         // Die alte Meldung läge sonst im Bild des Agenten.
         self.notify("", "");
         let (id, task) = (self.runs, job.task.clone());
@@ -576,7 +575,7 @@ impl App {
     }
 
     fn pause(&mut self, on: bool) {
-        self.note = match (on, self.run.is_some() || self.hands_free) {
+        self.note = match (on, self.run.is_some() || self.pending.is_some() || self.hands_free) {
             (true, _) if self.foreign => Some("This agent was not started here, so it cannot be paused. It can be stopped.".into()),
             (true, false) => Some("There is nothing to pause.".into()),
             (false, _) if !self.paused => Some("There is nothing to go on with.".into()),
@@ -758,11 +757,11 @@ impl App {
                 self.voice.off();
                 // Wer sich auf ein gesprochenes „Stopp“ verlässt, soll keinen Agenten haben, der es nicht mehr hört.
                 let task = if self.hands_free { self.cancel() } else { Task::none() };
+                // Vielleicht war das Unverstandene ein „Stopp“. Und wen du ruhen lässt, der läuft deshalb nicht wieder los.
+                self.paused = (self.paused || self.is_heard()) && self.run.is_some();
                 (self.hands_free, self.pressed, self.recording) = (false, false, false);
                 (self.hearing, self.late, self.decoding) = (false, false, false);
-                // Ein Agent, den du ruhen lässt, läuft nicht wegen des Mikrofons wieder los.
-                self.paused &= self.run.is_some();
-                self.note = Some(why);
+                self.note = Some(if self.paused { format!("{}. The agent is paused.", why.trim_end_matches('.')) } else { why });
                 return task;
             }
             // Ab hier ist das Gesagte verstanden. Kill und Unlock gehen nur mit der Hand.
@@ -1065,6 +1064,20 @@ mod tests {
         assert!(app.paused && app.run.as_ref().unwrap().resting);
         let _ = app.update(Message::Pause(false));
         assert!(!app.run.as_ref().unwrap().resting);
+        // Mitten im Sprechen: Das könnte ein „Stopp“ gewesen sein.
+        voice(&mut app, voice::Event::TalkOver(true));
+        voice(&mut app, voice::Event::Failed("The speech recognition failed".into()));
+        assert!(app.paused && app.run.as_ref().unwrap().resting && app.note.as_ref().unwrap().contains("paused"));
+    }
+
+    #[test]
+    fn a_pause_reaches_the_task_that_is_about_to_start() {
+        let (mut app, _daemon) = app();
+        start(&mut app, "Open the calculator");
+        say(&mut app, "open Firefox");
+        voice(&mut app, voice::Event::Pause);
+        let _ = app.update(Message::Cancelled);
+        assert!(app.paused && app.run.as_ref().unwrap().resting);
     }
 
     #[test]

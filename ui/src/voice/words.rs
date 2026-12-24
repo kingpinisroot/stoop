@@ -106,6 +106,8 @@ const APPROVAL: [&str; 14] =
 const LAST: [&str; 7] = ["stop", "stopp", "halt", "abbrechen", "abbruch", "cancel", "abort"];
 /// Was nach dem „Stopp“ noch kommen darf.
 const AFTERWARDS: [&str; 12] = ["it", "that", "now", "please", "everything", "bitte", "jetzt", "sofort", "das", "alles", "mal", "doch"];
+/// Steht oft ohne Komma vor einem „Stopp“.
+const LEAD: [&str; 5] = ["nein", "nee", "no", "falsch", "wrong"];
 /// Nach diesen Wörtern ist „stop“ kein Befehl.
 const NO_STOP: [&str; 8] = ["bus", "tram", "train", "next", "nearest", "don't", "dont", "non"];
 /// Damit beginnen Wörter, nach denen „Stopp“ die Beschriftung eines Knopfs oder ein Text ist.
@@ -125,8 +127,8 @@ const ORDER: &str = "öffne schreib schreibe scroll scrolle klick klicke such su
     stelle schalte mach mache wähl wähle markier markiere open tell type write click search start close show go \
     play delete copy paste press switch read set turn find select launch run send download save create make look";
 /// So klebt der Name am nächsten Wort („Stubscroll weiter“), außer in [`NOT_NAME`].
-const GLUED: [&str; 4] = ["stoop", "stup", "stub", "zoop"];
-const NOT_NAME: [&str; 5] = ["stupid", "stubb", "stube", "stupor", "stupen"];
+const GLUED: [&str; 3] = ["stoop", "stup", "stub"];
+const NOT_NAME: [&str; 6] = ["stupid", "stubb", "stube", "stupor", "stupen", "stups"];
 /// Darf vor dem Namen stehen.
 const CALL: [&str; 9] = ["hey", "hi", "hallo", "hello", "okay", "ok", "ja", "yes", "so"];
 
@@ -176,7 +178,8 @@ fn only(words: &[String], needed: &[&str], allowed: &[&[&str]]) -> bool {
 
 /// „Hey Stoop“ wird manchmal ein Wort, bei deutschen Stimmen auch „Heißtube“.
 fn is_called(word: &str) -> bool {
-    word.ends_with("stoop") || word.starts_with('h') && ["toop", "tub", "tube", "tup"].iter().any(|end| word.ends_with(end))
+    let name = ["heiß", "high", "hey"].iter().find_map(|call| word.strip_prefix(call)).unwrap_or_default();
+    word.ends_with("stoop") || ["toop", "tub", "tube", "tup", "stub", "stube", "stup"].contains(&name)
 }
 
 /// Ob das ein Befehl ist und nicht irgendein Satz.
@@ -214,7 +217,7 @@ pub fn after_name(text: &str) -> Option<&str> {
 /// Ob der Name so deutlich fiel, dass ihn auch ein späteres Verhören nicht mehr infrage stellt. Aus einem „Stup“ mitten
 /// im Wort wird sonst am Ende „Stupide Idee“.
 pub fn is_clear_name(text: &str) -> bool {
-    words(text).iter().take(3).any(|word| NAME[..CLEAR].iter().any(|name| word.starts_with(name)) || is_called(word))
+    words(text).iter().take(3).any(|word| NAME[..CLEAR].contains(&word.as_str()) || word.starts_with("stoop") || is_called(word))
 }
 
 fn sentences(text: &str) -> impl DoubleEndedIterator<Item = Vec<String>> {
@@ -225,6 +228,23 @@ fn halts(sentence: &[String]) -> bool {
     let has = |list: &[&str]| sentence.iter().any(|word| list.contains(&word.as_str()));
     // „Mach das auf“ und „Mach den Shop auf“ sind Aufträge, „Mach Schluss“ nicht.
     only(sentence, &STOP, &PAUSE) && (!has(&["mach", "mache", "machen"]) || has(&LAST) || has(&["schluss", "ende", "aufhören", "genug"]))
+}
+
+/// „Nicht weitermachen“
+fn forbids(clause: &[String]) -> bool {
+    const NOT: [&str; 5] = ["nicht", "not", "don't", "never", "nie"];
+    clause.iter().any(|word| NOT.contains(&word.as_str())) && only(clause, RESUME[0], &[RESUME[1], &NOT, &["do", "mehr"]])
+}
+
+/// Ein Teilsatz, der nichts als ein klares „Stopp“ ist, auch „hör auf“ oder „brich ab“.
+fn is_firm(clause: &[String]) -> bool {
+    const FIRM: [&str; 6] = ["stoppe", "stoppen", "aufhören", "anhalten", "quit", "schluss"];
+    let count = |list: &[&str]| clause.iter().filter(|word| list.contains(&word.as_str())).count();
+    halts(clause) && (count(&LAST) + count(&FIRM) > 0 || count(&STOP) > 1) || forbids(clause)
+}
+
+fn clauses(text: &str) -> impl DoubleEndedIterator<Item = Vec<String>> {
+    text.split([',', '.', '!', '?', '…', ';', '–', '—']).map(words).filter(|clause| !clause.is_empty())
 }
 
 /// Ob nichts als Anhalten gemeint ist, auch mit schwachen Wörtern wie „nein“ oder „genug“.
@@ -243,21 +263,28 @@ pub fn is_unfinished(text: &str) -> bool {
 
 /// Ob der Text mit einem klaren „Stopp“ für sich beginnt. Was danach kommt, gilt nicht mehr.
 fn opens_with_stop(text: &str) -> bool {
-    let first = text.split([',', '.', '!', '?', '…']).map(words).find(|clause| !clause.is_empty()).unwrap_or_default();
-    halts(&first) && first.iter().any(|word| LAST.contains(&word.as_str()))
+    clauses(text).next().is_some_and(|clause| is_firm(&clause))
 }
 
 /// Ob der letzte Teilsatz ein klares „Stopp“ für sich ist: „Das ist falsch, stopp!“
 fn ends_with_stop(text: &str) -> bool {
-    let last = text.split([',', '.', '!', '?', '…']).map(words).rfind(|clause| !clause.is_empty()).unwrap_or_default();
-    halts(&last) && last.iter().any(|word| LAST.contains(&word.as_str()))
+    clauses(text).next_back().is_some_and(|clause| is_firm(&clause))
 }
 
-/// Ein klares „Stopp“, auch mitten im Lauf und ohne Namen davor. Einzelne Wörter wie „nein“ sagt man auch zu anderen.
+/// Ein klares „Stopp“, solange ein Agent läuft, auch ohne Namen davor. Dann zählt es an jeder Stelle, an der es für sich
+/// steht, denn einmal zu oft anzuhalten schadet nicht. Einzelne Wörter wie „nein“ sagt man auch zu anderen.
 pub fn is_urgent(text: &str) -> bool {
-    let last = sentences(text).next_back().unwrap_or_default();
-    let count = |list: &[&str]| last.iter().filter(|word| list.contains(&word.as_str())).count();
-    opens_with_stop(text) || ends_with_stop(text) || halts(&last) && (count(&LAST) > 0 || count(&STOP) > 1)
+    let words = words(text);
+    let is_word = |at: Option<usize>| at.is_some_and(|at| ["stop", "stopp"].contains(&words[at].as_str()));
+    // Satzzeichen fehlen oft: „Nein stopp das ist falsch“, „Das ist falsch stopp“
+    let first = words.iter().position(|word| ![&LEAD[..], &CALL[..], &TALK[..]].iter().any(|list| list.contains(&word.as_str())));
+    let last = words.iter().rposition(|word| !AFTERWARDS.contains(&word.as_str()));
+    let is_told = |at: usize| at > 0 && (words[at - 1] == "not" || NO_STOP.contains(&words[at - 1].as_str()));
+    clauses(text).any(|clause| is_firm(&clause))
+        || text.split(':').map(self::words).any(|part| is_firm(&part))
+        || sentences(text).next_back().is_some_and(|last| is_firm(&last))
+        || is_word(first)
+        || is_word(last) && !last.is_some_and(is_told)
 }
 
 /// Ob der Text anhalten will: Sein erster oder letzter Satz besteht nur daraus, oder er endet damit. Wer „Öffne den
@@ -283,7 +310,8 @@ pub fn is_clear_resume(text: &str) -> bool {
     meaning(text) == Meaning::Resume
         && !text.contains('?')
         && words.iter().any(|word| clear.contains(&word.as_str()))
-        && !["und", "and"].contains(&words[0].as_str())
+        // „Mach du mal weiter“ gilt meist jemandem im Raum.
+        && !words.iter().any(|word| ["und", "and", "du", "you"].contains(&word.as_str()))
 }
 
 pub fn meaning(text: &str) -> Meaning {
@@ -457,6 +485,25 @@ mod tests {
             "Ja, stopp!",
             "Das ist falsch, stopp!",
             "Falsches Fenster, abbrechen!",
+            "Falsches Fenster, brich ab!",
+            "Das ist falsch stopp",
+            "Das ist falsch – stopp!",
+            "Ich sagte stopp!",
+            "Das ist falsch, hör auf!",
+            "Das ist falsch. Aufhören!",
+            "That's wrong, quit!",
+            "Stop don't do that",
+            "Stopp das ist falsch",
+            "Oh nein stopp das ist das falsche Fenster",
+            "Nein, stopp, das ist das falsche Fenster!",
+            "Schreib Anna: hör auf!",
+            "Nicht weitermachen!",
+            "Mach das nicht weiter.",
+            "Don't go on.",
+            "Ja Stopp",
+            "Klick da nicht hin stopp",
+            // Schon beim ersten Wort hätte ein Blick während des Sprechens angehalten.
+            "Stopp mal den Film",
         ] {
             assert!(is_urgent(text), "{text}");
         }
@@ -468,8 +515,11 @@ mod tests {
             "Stell dir vor",
             "The bus did not stop",
             "Er hat nicht gehalten.",
-            "Stopp mal den Film",
             "Ich komme später, nein",
+            "The bus just did not stop",
+            "Where is the next stop?",
+            "I am not done with it",
+            "Mach nicht so weiter wie gestern",
             "",
         ] {
             assert!(!is_urgent(text), "{text}");
@@ -529,6 +579,9 @@ mod tests {
             "The tube is closed.",
             "Hast du den Browser auf?",
             "Heute geht das nicht.",
+            "Zoopark ist heute geschlossen.",
+            "Stupsnasen sind süß.",
+            "Heimatstube Müller hat offen.",
         ] {
             assert_eq!(after_name(text), None, "{text}");
         }
@@ -538,14 +591,26 @@ mod tests {
     fn a_half_heard_name_is_not_a_clear_one() {
         assert!(is_clear_name("Stoop") && is_clear_name("Hey Stoop, open") && is_clear_name("HeStoop macht") && is_clear_name("Zoop"));
         assert!(!is_clear_name("Stup") && !is_clear_name("Stub") && !is_clear_name("Soup") && !is_clear_name(""));
+        assert!(!is_clear_name("Zoopark") && !is_clear_name("Stubschreib Anna") && is_clear_name("Stoopöffne den Browser"));
     }
 
     #[test]
     fn only_a_clear_resume_needs_no_name() {
-        for text in ["Weiter.", "Mach weiter!", "Okay, weiter geht's.", "Continue please.", "Du kannst weitermachen."] {
+        for text in ["Weiter.", "Mach weiter!", "Okay, weiter geht's.", "Continue please.", "Bitte weitermachen."] {
             assert!(is_clear_resume(text), "{text}");
         }
-        for text in ["Und weiter?", "Weiter?", "Go on.", "Keep going!", "Carry on", "Scroll weiter nach unten.", ""] {
+        for text in [
+            "Und weiter?",
+            "Weiter?",
+            "Go on.",
+            "Keep going!",
+            "Carry on",
+            "Okay und weiter",
+            "Mach du mal weiter.",
+            "Kannst du weitermachen",
+            "Nicht weitermachen.",
+            "",
+        ] {
             assert!(!is_clear_resume(text), "{text}");
         }
     }

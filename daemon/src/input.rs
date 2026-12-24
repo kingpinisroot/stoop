@@ -462,7 +462,8 @@ fn symbol(name: &str) -> Option<xkb::Keysym> {
     }
     let name = name.to_lowercase();
     // xkb liest auch `0xff0d` und `U000D`. Dahinter erkennt aber niemand mehr das Enter.
-    if name.strip_prefix("0x").or(name.strip_prefix('u')).is_some_and(|code| code.len() > 1 && code.chars().all(|c| c.is_ascii_hexdigit())) {
+    if name.strip_prefix("0x").or(name.strip_prefix('u')).is_some_and(|code| code.len() > 1 && code.chars().all(|c| c.is_ascii_hexdigit()))
+    {
         return None;
     }
     let name = match name.as_str() {
@@ -502,6 +503,10 @@ mod tests {
         const CTRL: u32 = 29;
         const SHIFT: u32 = 42;
         assert_eq!(codes("ctrl+v").unwrap(), [CTRL, 47]);
+        assert!(codes("Up").is_ok() && codes("udiaeresis").is_ok());
+        for code in ["0xff0d", "U000D", "ctrl+0x6a"] {
+            assert!(codes(code).is_err(), "{code}");
+        }
         assert_eq!(codes("Ctrl+V").unwrap(), [CTRL, 47]);
         assert_eq!(codes("ctrl+shift+v").unwrap(), [CTRL, SHIFT, 47]);
         // Kernel-Code 21 heißt KEY_Y, trägt auf einer deutschen Tastatur aber das Z.
