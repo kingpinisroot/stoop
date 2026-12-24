@@ -162,7 +162,8 @@ You need GNOME on Wayland, [Rust](https://rustup.rs) 1.89+, [Node.js](https://no
 ```bash
 sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libclang-dev libxkbcommon-dev
 cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.0 stoopd
-npm install -g https://github.com/kingpinisroot/stoop/releases/download/v0.3.0/stoop-cli-0.3.0.tgz
+curl -LO https://github.com/kingpinisroot/stoop/releases/download/v0.3.0/stoop-cli-0.3.0.tgz
+npm install -g ./stoop-cli-0.3.0.tgz
 ```
 
 For the control center:
