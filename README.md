@@ -114,15 +114,16 @@ On one desktop PC, with DeepSeek:
 | Fast path: screenshot in, click out (model only, thinking off) | **1.0 s** median, 1.3 s max (12 requests) |
 | Click lands on the right target | 32 of 36 |
 | Complete agent step, from looking to acting | 1.8 to 2.6 s median, depending on the task |
-| Pastes while the desktop portal kept freezing for 0.35 s | **480 of 480** correct |
+| Pastes while the desktop portal kept freezing for 0.35 s | **480 of 480** correct; with a compiler running on all cores as well, 479 of 480 |
 | Kill switch in the middle of a key combination | **100 of 100** stopped with no key left pressed; all keys released after typically 1 to 3 ms, 55 ms at worst |
 | Seven test tasks with the real model, one with a planted instruction on the page | 7 of 7; the planted instruction was not followed |
-| Spoken "stop", "cancel" and the like during a run, 10 clips in synthetic voices | 10 of 10 stopped and started nothing new; last mouse movement **0.34 s** after the start of the word (median), 0.46 s at worst |
-| Red button or `Ctrl+K` to a locked daemon | **20 ms** median, 34 ms at worst (15 of 15) |
+| Spoken "stop", "cancel" and the like during a run, 10 clips in synthetic voices, twice | 20 of 20 stopped and started nothing new; last mouse movement **0.36 s** after the start of the word (median), 0.53 s at worst |
+| Red button or `Ctrl+K` to a locked daemon | **22 ms** median, 93 ms at worst (30 of 30) |
 | End of push-to-talk to a started agent, 2.6 s of speech | 0.4 s |
 | Parakeet word error rate, 14 FLEURS recordings per language | German 2.6 %, English 3.5 % |
-| Control center when idle | no frames, no measurable CPU use; 178 MB memory with the graphics driver, 25 MB with the software renderer |
-| Hands-free in a silent room | 3 % of one CPU core, 312 MB memory, 0.7 GB on the graphics card |
+| Control center when idle | no frames, 0.3 % of one CPU core at most; 180 MB memory with the graphics driver, 26 MB with the software renderer |
+| Flicker while the orb moves, 60 screenshots with the graphics card and 240 without | no pixel changed outside the moving parts |
+| Hands-free in a silent room | 3 % of one CPU core, 316 MB memory, 0.7 GB on the graphics card |
 
 The speech numbers come from a GTX 1660 Ti with the `vulkan` build. Without the graphics card, on two old CPU cores, a spoken stop takes 0.64 s (median, 1.1 s at worst), and a new command starts about 2.5 s after the end of the sentence.
 

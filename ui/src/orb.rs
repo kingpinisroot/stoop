@@ -353,8 +353,13 @@ impl<Message> canvas::Program<Message> for Drawn {
 
     fn draw(&self, (): &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let center = frame.center();
-        self.icon.draw(&mut frame, center, bounds.width.min(bounds.height), self.color, 0.0);
+        let size = bounds.width.min(bounds.height);
+        // Die Kanten von „Stop“ liegen auf ganzen Punkten. Halb durchsichtige Kanten malt tiny-skia beim Neuzeichnen der
+        // Umgebung manchmal doppelt, das wäre ein kurzes Aufhellen.
+        let half = size / 4.0;
+        let snap = |start: f32, center: f32| (start + center - half).round() + half - start;
+        let center = Point::new(snap(bounds.x, bounds.width / 2.0), snap(bounds.y, bounds.height / 2.0));
+        self.icon.draw(&mut frame, center, size, self.color, 0.0);
         vec![frame.into_geometry()]
     }
 }
