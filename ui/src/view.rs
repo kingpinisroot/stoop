@@ -190,7 +190,8 @@ fn kill(app: &App) -> View<'_> {
         button(container(content).center_x(Length::Fill)).width(Length::Fill).padding(14).style(theme::fill(normal, hovered, color, 14.0))
     };
     if app.is_down() {
-        return big(Icon::Lock, "Unlock", RAISED, HOVER, TEXT).on_press(Message::Unlock).into();
+        let (label, hovered, color) = if app.can_unlock() { ("Unlock", HOVER, TEXT) } else { ("Locked", RAISED, MUTED) };
+        return big(Icon::Lock, label, RAISED, hovered, color).on_press(Message::Unlock).into();
     }
     big(Icon::Stop, "Stop everything", DANGER, Color::from_rgb8(0xB5, 0x2B, 0x31), Color::WHITE).on_press(Message::Kill).into()
 }

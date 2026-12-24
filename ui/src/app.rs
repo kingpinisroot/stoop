@@ -38,6 +38,9 @@ pub const WIDTH: f32 = 400.0;
 pub const HEIGHT: f32 = 700.0;
 /// So lange kann sich ein neuer Auftrag noch auf den vorigen beziehen.
 const CONTEXT: Duration = Duration::from_secs(600);
+/// So lange nach dem letzten Druck auf den Not-Aus zählt ein Klick auf dieselbe Stelle noch nicht als „Unlock“.
+/// Wer in Panik mehrmals klickt, darf nicht aus Versehen entsperren.
+const HOLD: Duration = Duration::from_millis(1500);
 /// So viele Zeilen behält der Ticker.
 const LINES: usize = 12;
 
@@ -58,6 +61,7 @@ pub enum Message {
     Cancel,
     Kill,
     Unlock,
+    Unlockable,
     Access(Access),
     HandsFree(bool),
     Speak(bool),
@@ -129,6 +133,8 @@ pub struct App {
     status: Status,
     /// Not-Aus gedrückt, aber noch nicht bestätigt
     killing: bool,
+    /// Ab dann geht „Unlock“.
+    unlockable: Instant,
     /// Ein Abbruch ist unterwegs. Bis zu seiner Bestätigung wartet der nächste Auftrag.
     cancelling: bool,
     pending: Option<Job>,
@@ -212,6 +218,7 @@ impl App {
             stoopd: None,
             status: Status { state: "idle".into(), killed_by: None },
             killing: false,
+            unlockable: Instant::now(),
             cancelling: false,
             pending: None,
             foreign: false,
@@ -287,7 +294,7 @@ impl App {
                 self.killing = false;
                 eprintln!("Kill switch confirmed after {:.1} ms", took.as_secs_f64() * 1000.0);
             }
-            Message::Answered(Ok(())) => {}
+            Message::Answered(Ok(())) | Message::Unlockable => {}
             Message::Answered(Err(why)) => self.note = Some(why),
             Message::Spoken => self.speaking = None,
             Message::Talk(true) => return self.press(),
@@ -297,6 +304,7 @@ impl App {
                 return self.cancel();
             }
             Message::Kill => return self.kill(),
+            Message::Unlock if !self.can_unlock() => return self.hold(),
             Message::Unlock => {
                 if let Some(stoopd) = &self.stoopd {
                     return Task::perform(stoopd.call("daemon.reset", json!({})), |answer| Message::Answered(answer.map(drop)));
@@ -344,7 +352,6 @@ impl App {
             Message::Drag => return window::latest().and_then(window::drag),
             Message::Minimize => return window::latest().and_then(|id| window::minimize(id, true)),
             Message::Close => {
-                self.voice.off();
                 self.hush();
                 // Danach endet auch der Agent, denn mit dem Griff schließt sich seine Eingabe.
                 let _ = self.cancel();
@@ -352,6 +359,7 @@ impl App {
                 if let Some(stoopd) = self.stoopd.take() {
                     stoopd.close();
                 }
+                self.voice.close();
                 return iced::exit();
             }
         }
@@ -361,15 +369,27 @@ impl App {
     // Daemon
 
     fn changed(&mut self, status: Status) -> Task<Message> {
-        let was_active = self.status.state == "active";
+        let (was_active, was_down) = (self.status.state == "active", self.is_down());
         self.status = status;
         let active = self.status.state == "active";
         // Nach dem eigenen Lauf bleibt die Sitzung noch einen Moment offen, das ist kein fremder.
         self.foreign = active && (self.foreign || !was_active && self.run.is_none() && !self.cancelling);
         if self.is_killed() {
             self.stop_everything();
+            if !was_down {
+                return Task::batch([self.watch(), self.hold()]);
+            }
         }
         self.watch()
+    }
+
+    fn hold(&mut self) -> Task<Message> {
+        self.unlockable = Instant::now() + HOLD;
+        Task::perform(async { tokio::time::sleep(HOLD).await }, |()| Message::Unlockable)
+    }
+
+    pub fn can_unlock(&self) -> bool {
+        self.is_killed() && Instant::now() >= self.unlockable
     }
 
     fn watch(&self) -> Task<Message> {
@@ -411,7 +431,7 @@ impl App {
         };
         self.killing = true;
         self.note = None;
-        Task::perform(killed, Message::KillDone)
+        Task::batch([Task::perform(killed, Message::KillDone), self.hold()])
     }
 
     fn stop_everything(&mut self) {
@@ -480,8 +500,11 @@ impl App {
     fn progressed(&mut self, event: agent::Event) -> Task<Message> {
         match event {
             agent::Event::Phase { phase } => {
-                if let Some(run) = &mut self.run {
+                if let Some(run) = &mut self.run
+                    && run.phase != phase
+                {
                     run.phase = phase;
+                    self.note = None;
                 }
             }
             agent::Event::Step { actions, .. } => {
@@ -491,6 +514,7 @@ impl App {
                 }
             }
             agent::Event::End { result, text } => {
+                self.note = None;
                 if let Some(run) = self.run.take() {
                     self.remember(run.task, &text);
                 }
@@ -809,6 +833,10 @@ mod tests {
         say(&mut app, "öffne bitte Firefox");
         start(&mut app, "Open Firefox");
         assert!(app.run.is_none() && app.mood() == Mood::Locked);
+        // Ein zweiter Klick auf dieselbe Stelle entsperrt nicht gleich wieder.
+        let _ = app.update(Message::Unlock);
+        assert!(daemon.is_silent());
+        app.unlockable = Instant::now();
         let _ = app.update(Message::Unlock);
         assert_eq!(daemon.method(), "daemon.reset");
         state(&mut app, &mut daemon, "idle");

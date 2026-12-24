@@ -58,6 +58,12 @@ pub fn meaning(text: &str) -> Meaning {
     }
 }
 
+/// Ob das nach der Antwort auf eine Rückfrage klingt, auch halb verhört („Ja, erlauben“ als „Yeah, eleven“).
+pub fn is_answer(text: &str) -> bool {
+    let words = words(text);
+    meaning(text) == Meaning::Approval || words.len() <= 3 && words.first().is_some_and(|word| APPROVAL.contains(&word.as_str()))
+}
+
 /// Ob ein Ergebnis deutsch vorgelesen werden soll.
 pub fn is_german(text: &str) -> bool {
     const GERMAN: [&str; 24] = [
@@ -95,6 +101,8 @@ mod tests {
             assert_eq!(meaning(text), Meaning::Approval, "{text}");
         }
         assert_eq!(meaning(" … "), Meaning::Nothing);
+        assert!(is_answer("Yeah, eleven.") && is_answer("Ja, mach das bitte."));
+        assert!(!is_answer("Nein") && !is_answer("Öffne Firefox") && !is_answer("Okay, öffne stattdessen Firefox") && !is_answer(""));
     }
 
     #[test]

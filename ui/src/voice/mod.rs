@@ -15,7 +15,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -80,6 +80,7 @@ enum Input {
     HandsFree(bool),
     Busy(Busy),
     Use(Option<Backend>, Language),
+    Quit,
 }
 
 /// Der Griff für die Oberfläche. Das Mikrofon hängt direkt daran, damit es sofort aufgeht, auch wenn die
@@ -92,6 +93,7 @@ pub struct Voice {
     meter: Arc<AtomicBool>,
     pressed: bool,
     hands_free: bool,
+    engine: Option<JoinHandle<()>>,
 }
 
 impl Voice {
@@ -100,10 +102,9 @@ impl Voice {
         let (events, stream) = unbounded();
         let meter = Arc::new(AtomicBool::new(false));
         let engine = Engine::new(events.clone(), meter.clone());
-        if let Err(e) = thread::Builder::new().name("voice".into()).spawn(move || engine.run(&receiver)) {
-            eprintln!("No thread for the speech recognition: {e}");
-        }
-        (Self { inputs, events, mic: None, meter, pressed: false, hands_free: false }, stream)
+        let engine = thread::Builder::new().name("voice".into()).spawn(move || engine.run(&receiver));
+        let engine = engine.inspect_err(|e| eprintln!("No thread for the speech recognition: {e}")).ok();
+        (Self { inputs, events, mic: None, meter, pressed: false, hands_free: false, engine }, stream)
     }
 
     pub fn select(&self, backend: Option<Backend>, language: Language) {
@@ -146,8 +147,17 @@ impl Voice {
         self.send(Input::HandsFree(false));
     }
 
-    pub fn is_open(&self) -> bool {
-        self.mic.is_some()
+    /// Wartet, bis beide Threads fertig sind. Rechnet beim Ende des Programms noch einer auf der Grafikkarte,
+    /// räumt der Treiber ihm die Daten weg, und das Programm stürzt ab.
+    pub fn close(&mut self) {
+        let microphone = self.mic.take().and_then(|mut mic| mic.thread.take());
+        self.send(Input::Quit);
+        let start = Instant::now();
+        for thread in [microphone, self.engine.take()].into_iter().flatten() {
+            while !thread.is_finished() && start.elapsed() < Duration::from_secs(4) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     fn close_unused(&mut self) {
@@ -252,6 +262,7 @@ impl Engine {
             // `recv_timeout` verträgt keine unendliche Dauer.
             let input = if wait == Duration::MAX { inputs.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { inputs.recv_timeout(wait) };
             match input {
+                Ok(Input::Quit) => return,
                 Ok(input) => self.take(input),
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) if self.opened.take().is_some() => {
@@ -261,6 +272,9 @@ impl Engine {
             }
             // Erst aufholen, dann rechnen.
             while let Ok(input) = inputs.try_recv() {
+                if matches!(input, Input::Quit) {
+                    return;
+                }
                 self.take(input);
             }
             self.glance();
@@ -299,6 +313,7 @@ impl Engine {
                 }
             }
             Input::Busy(busy) => self.busy = busy,
+            Input::Quit => {}
             Input::Use(backend, language) => {
                 self.language = language;
                 if self.backend != backend {
@@ -421,6 +436,9 @@ impl Engine {
         self.glanced = length;
         let pcm = self.segmenter.speech.clone();
         let Some(text) = self.transcribe(&pcm) else { return };
+        if self.busy == Busy::Asking && words::is_answer(&text) {
+            return;
+        }
         let stop = words::is_stop(&text);
         let meaning = meaning(&text);
         // Ein einzelnes anderes Wort kann noch der Anfang von allem sein, deshalb zählt es erst nach einer kleinen Pause.
@@ -450,7 +468,7 @@ impl Engine {
                     interrupt(&text, true);
                 }
             }
-            (Busy::Asking, Meaning::Approval) => self.tell(Event::OnlyClicks),
+            (Busy::Asking, _) if words::is_answer(&text) => self.tell(Event::OnlyClicks),
             (_, Meaning::Command) => {
                 interrupt(&text, false);
                 self.tell(Event::Heard { text, pushed: false, took: start.elapsed() });
@@ -554,6 +572,8 @@ mod tests {
     fn a_yes_does_not_answer_the_question() {
         let (mut e, mut s) = engine(Busy::Asking, &["Ja"]);
         assert_eq!(say(&mut e, &mut s, 1).last().unwrap().1, Event::OnlyClicks);
+        let (mut e, mut s) = engine(Busy::Asking, &["Yeah", "eleven"]);
+        assert_eq!(say(&mut e, &mut s, 2), [(41, Event::OnlyClicks)]);
         let (mut e, mut s) = engine(Busy::Asking, &["Nein"]);
         assert_eq!(say(&mut e, &mut s, 1).last().unwrap().1, interrupt("Nein", true));
     }
