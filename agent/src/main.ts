@@ -10,24 +10,12 @@ import { join } from "node:path";
 import { createInterface as readLines } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { CANCELLED, KILLED, RpcError, openDaemon, type Status } from "./daemon.ts";
-import { DeepSeek } from "./deepseek.ts";
 import { run, type Options, type StepLog } from "./loop.ts";
-import type { Provider } from "./provider.ts";
+import { SECRETS, choose } from "./providers.ts";
 import type { Access } from "./tools.ts";
 
 const HOME = homedir();
-const SECRETS = join(process.env.XDG_CONFIG_HOME || join(HOME, ".config"), "stoop/.env");
 const LOGS = join(process.env.XDG_STATE_HOME || join(HOME, ".local/state"), "stoop");
-
-const PROVIDERS: Record<string, () => Provider> = {
-  deepseek: () => new DeepSeek(secret("DEEPSEEK_API_KEY")),
-};
-
-function secret(name: string): string {
-  const value = process.env[name];
-  if (!value) throw new Error(`${name} is missing. Add it to ${SECRETS}.`);
-  return value;
-}
 
 type Job = { task: string; access: Access; previous?: Options["previous"] };
 
@@ -83,9 +71,7 @@ async function main(): Promise<number> {
 function prepare() {
   // Was schon in der Umgebung steht, hat Vorrang.
   if (existsSync(SECRETS)) process.loadEnvFile(SECRETS);
-  const choice = process.env.STOOP_PROVIDER ?? "deepseek";
-  if (!PROVIDERS[choice]) throw new Error(`Unknown provider ${choice}. Available: ${Object.keys(PROVIDERS).join(", ")}`);
-  const provider = PROVIDERS[choice]();
+  const { choice, provider } = choose();
   mkdirSync(LOGS, { recursive: true, mode: 0o700 });
   const log = join(LOGS, `agent-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
   const write = (entry: object) => appendFileSync(log, `${JSON.stringify(entry)}\n`, { mode: 0o600 });

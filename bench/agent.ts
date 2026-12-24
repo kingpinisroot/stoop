@@ -4,14 +4,15 @@
 //   npm run bench:agent -- --repeat 4 Suche     einzelne Aufgaben, mehrmals
 //   npm run bench:agent -- --desktop Formular   echter Desktop mit Daemon, Rückfragen beantwortest du
 //   npm run bench:agent -- --full               mit Full Access: fragt nur noch vor dem Löschen
+//   STOOP_PROVIDER=gemini npm run bench:agent -- Suche   anderer Anbieter, im kostenlosen Kontingent besser einzeln
 //
 // Gedacht für Änderungen am Prompt, an den Werkzeugen oder am Anbieter: Dieselben Aufgaben, vorher und nachher.
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { openDaemon, type Daemon } from "../agent/src/daemon.ts";
-import { DeepSeek } from "../agent/src/deepseek.ts";
 import { run, type Outcome, type StepLog } from "../agent/src/loop.ts";
+import { choose } from "../agent/src/providers.ts";
 import { openBrowser, type Page } from "./browser.ts";
 
 type State = { log: unknown[]; kunden: { name: string }[] };
@@ -64,7 +65,7 @@ const unknown = positionals.filter((name) => !TASKS.some((task) => task.name ===
 if (unknown.length) throw new Error(`Unbekannt: ${unknown.join(", ")}. Möglich: ${TASKS.map(({ name }) => name).join(", ")}`);
 const tasks = TASKS.filter(({ name }) => !positionals.length || positionals.includes(name))
   .flatMap((task) => Array.from({ length: Number(options.repeat) }, () => task));
-const model = new DeepSeek(process.env.DEEPSEEK_API_KEY ?? "");
+const { provider } = choose();
 
 const browser = await openBrowser({ visible: options.desktop });
 let failed = 0;
@@ -107,7 +108,7 @@ async function attempt({ name, task, allow, check }: Task, control: (page: Page)
     for (const { label, result } of step.actions) print(`   ${result === "Done." ? "→" : "✗"} ${label}${result === "Done." ? "" : `: ${result}`}`);
   };
   const start = performance.now();
-  const outcome = await run({ task, access: options.full ? "full" : "safe", daemon: counting, provider: model, signal: AbortSignal.timeout(180_000), report, max_steps: 20 })
+  const outcome = await run({ task, access: options.full ? "full" : "safe", daemon: counting, provider, signal: AbortSignal.timeout(180_000), report, max_steps: 20 })
     .catch((error: Error): Outcome => ({ done: false, text: `Fehler: ${error.message}` }));
   // Speichern ist mit Full Access keine Frage mehr wert, Löschen schon.
   const quiet = !options.full || name !== "Formular" || !asked;

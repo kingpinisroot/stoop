@@ -1,8 +1,8 @@
 // Der Ablauf: Bild holen, Modell fragen, Eingaben ausführen, von vorn.
 import { setTimeout as sleep } from "node:timers/promises";
 import { BLOCKED, CANCELLED, KILLED, NO_SESSION, RpcError, type Daemon, type Shot } from "./daemon.ts";
-import type { Image, Provider, Reply, Turn } from "./provider.ts";
-import { TOOLS, planner, short, type Access, type Step } from "./tools.ts";
+import { Busy, type Image, type Provider, type Reply, type Turn } from "./provider.ts";
+import { pixels, planner, toolbox, short, type Access, type Step } from "./tools.ts";
 
 export type StepLog = {
   step: number;
@@ -46,7 +46,12 @@ const FAILURES = 5;
 /** So nah an einer abgelehnten Stelle, in Pixeln, wird noch einmal gefragt. */
 const NEAR = 40;
 
-const system = ({ width, height }: Shot) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of the whole screen, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. Coordinates are pixels in that screenshot.
+/** So oft wartet ein Schritt auf einen Anbieter, der gerade nichts annimmt. */
+const WAITS = 3;
+
+const system = ({ width, height }: Shot, grid?: number) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of the whole screen, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. ${grid
+  ? `Coordinates are not pixels: x runs from 0 at the left edge to ${grid} at the right edge, y from 0 at the top edge to ${grid} at the bottom edge.`
+  : "Coordinates are pixels in that screenshot."}
 
 How to work:
 - Start every reply with one short sentence in the language of the task: what you see and what you do next. Older screenshots are removed, so note there what you need to remember.
@@ -70,6 +75,7 @@ const CHANGED = "The user agreed, but the target looks different now, so nothing
 
 export async function run({ task, access = "safe", previous, daemon, provider, signal, report, phase = () => {}, max_steps = 50 }: Options): Promise<Outcome> {
   const plan = planner(access);
+  const { grid } = provider, tools = toolbox(grid);
   const before = previous
     ? `For context, the previous task was ${JSON.stringify(previous.task)}. It ended like this: ${JSON.stringify(previous.outcome)}. Do not continue it unless the new task says so.\n\n`
     : "";
@@ -81,12 +87,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   await daemon.call("session.start");
   try {
     for (let step = 1; step <= max_steps; step++) {
-      const start = performance.now();
-      phase("looking");
-      const shot = await look();
-      show(shot);
-      phase("thinking");
-      const reply = await provider.next({ system: system(shot), tools: TOOLS, turns }, signal);
+      const { shot, reply, start } = await think();
       const { results, ...acted } = await act(reply);
       report({
         step, text: reply.text, ...acted,
@@ -113,6 +114,24 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     await daemon.call("session.stop").catch(() => {});
   }
 
+  /** Muss der Anbieter erst Luft holen, ist das Bild danach alt. Also von vorn, mit einem neuen. */
+  async function think() {
+    for (let waited = 0; ; waited++) {
+      const start = performance.now();
+      phase("looking");
+      const shot = await look();
+      show(shot);
+      phase("thinking");
+      try {
+        const reply = await provider.next({ system: system(shot, grid), tools, turns }, signal);
+        return { shot, start, reply: { ...reply, calls: reply.calls.map((call) => pixels(call, grid, shot)) } };
+      } catch (error) {
+        if (!(error instanceof Busy) || waited === WAITS) throw error;
+        await sleep(error.seconds * 1000, undefined, { signal });
+      }
+    }
+  }
+
   async function look(): Promise<Shot> {
     signal.throwIfAborted();
     try {
@@ -129,7 +148,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   function show(shot: Shot) {
     const turn = turns.at(-1)!;
     if (turn.role === "assistant") throw new Error("A reply of the model must be followed by a result");
-    if (shot.data === last) turn.text += "\nThe screen did not change at all.";
+    if (shot.data === last && !turn.image) turn.text += "\nThe screen did not change at all.";
     last = shot.data;
     turn.image = { mime: shot.mime, data: shot.data };
     const shown = turns.filter((turn) => turn.role !== "assistant" && turn.image);

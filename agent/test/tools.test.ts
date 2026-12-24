@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { TOOLS, planner, short } from "../src/tools.ts";
+import { pixels, planner, short, toolbox } from "../src/tools.ts";
 
 const plan = (name: string, args: unknown) => planner()({ id: "1", name, args });
 
@@ -104,8 +104,17 @@ test("gekürzter Text zeigt Anfang, Ende und Länge", () => {
 });
 
 test("jedes Werkzeug beschreibt genau seine Felder", () => {
-  for (const { name, parameters } of TOOLS as { name: string; parameters: any }[]) {
+  for (const { name, parameters } of toolbox() as { name: string; parameters: any }[]) {
     assert.ok(parameters.required.every((key: string) => key in parameters.properties), name);
     if (name !== "scroll" && name !== "wait") assert.ok(parameters.required.includes("critical"), name);
   }
+});
+
+test("rechnet Tausendstel in Pixel um und lässt Unsinn außerhalb des Bildes", () => {
+  const at = (args: unknown, grid?: number) => pixels({ id: "1", name: "click", args }, grid, { width: 1600, height: 900 }).args;
+  assert.deepEqual(at({ x: 500, y: 500, kind: "left" }, 1000), { x: 800, y: 450, kind: "left" });
+  assert.deepEqual([at({ x: 0, y: 0 }, 1000), at({ x: 1000, y: 1000 }, 1000), at({ x: 999, y: 999 }, 1000)], [{ x: 0, y: 0 }, { x: 1599, y: 899 }, { x: 1598, y: 899 }]);
+  assert.deepEqual(at({ x: 1200, y: -5 }, 1000), { x: 1920, y: -4 });
+  assert.deepEqual(at({ x: 1200, y: 5 }), { x: 1200, y: 5 });
+  assert.deepEqual([at({ keys: "Tab" }, 1000), at(undefined, 1000), at(null, 1000), at({ x: "7" }, 1000)], [{ keys: "Tab" }, undefined, null, { x: "7" }]);
 });

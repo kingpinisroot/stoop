@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { BLOCKED, CANCELLED, Daemon, KILLED, NO_SESSION } from "../src/daemon.ts";
 import { run, type Options, type Phase, type StepLog } from "../src/loop.ts";
-import type { Call, Provider, Reply, Request } from "../src/provider.ts";
+import { Busy, type Call, type Provider, type Reply, type Request } from "../src/provider.ts";
 
 type Handler = (params: any) => object;
 const fail = (code: number, message = "nein"): never => { throw { code, message }; };
@@ -213,6 +213,54 @@ test("hört nach der erlaubten Zahl von Schritten auf", async (t) => {
   const outcome = await start(fake, script(reply("a", click()), reply("b", click())), { max_steps: 2 }).outcome;
   assert.equal(outcome.done, false);
   assert.equal(fake.inputs().length, 2);
+});
+
+test("ein Modell mit eigenem Raster bekommt es erklärt, der Daemon bekommt Pixel", async (t) => {
+  const ask = async (grid?: number) => {
+    const fake = await daemon(t), requests: Request[] = [];
+    const replies = [reply("a", ["click", { target: "Knopf", x: 500, y: 250, critical: false }]), reply("fertig")];
+    const provider: Provider = { grid, next: async (request) => (requests.push(request), replies[requests.length - 1]) };
+    await run({ task: "Aufgabe", daemon: fake.daemon, provider, signal: never, report: () => {} });
+    const { x, y } = fake.calls.find(({ method }) => method === "input.pointer")!.params;
+    return { at: [x, y], text: requests[0].system + JSON.stringify(requests[0].tools) };
+  };
+  const [plain, thousand] = await Promise.all([ask(), ask(1000)]);
+  assert.deepEqual([plain.at, thousand.at], [[500, 250], [800, 225]]);
+  assert.match(plain.text, /Coordinates are pixels in that screenshot\.\n.*"Pixels from the left edge of the screenshot"/s);
+  assert.doesNotMatch(plain.text, /1000/);
+  assert.match(thousand.text, /Coordinates are not pixels.*to 1000 at the bottom edge\.\n/s);
+  assert.doesNotMatch(thousand.text, /Pixels from/);
+});
+
+test("nimmt nach einer Wartezeit des Anbieters ein neues Bild", async (t) => {
+  const busy = (times: number) => {
+    const model = script(reply("a", click()), reply("fertig"));
+    let left = times;
+    const provider: Provider = { next: (...args) => (left-- > 0 ? Promise.reject(new Busy("Kurz warten.", 0.01)) : model.provider.next(...args)) };
+    return { ...model, provider };
+  };
+  const fake = await daemon(t), model = busy(2);
+  const { log, outcome } = start(fake, model);
+  assert.equal((await outcome).done, true);
+  // Das erste Bild, das das Modell sieht, ist das dritte. Ein Schritt bleibt ein Schritt.
+  assert.equal((model.seen[0][0] as { image?: { data: string } }).image?.data, "Bild3");
+  assert.deepEqual(log.map(({ step }) => step), [1, 2]);
+
+  // Sieht der Bildschirm danach noch genauso aus, sagt das nichts über den letzten Schritt.
+  const same = { mime: "image/jpeg", data: "Bild", width: 1600, height: 900, capture_ms: 1, encode_ms: 1 };
+  const still = busy(1);
+  await start(await daemon(t, { "capture.screenshot": () => same }), still).outcome;
+  assert.doesNotMatch((still.seen[0][0] as { text: string }).text, /did not change/);
+
+  await assert.rejects(start(await daemon(t), busy(9)).outcome, /Kurz warten/);
+});
+
+test("Not-Aus bricht auch die Wartezeit des Anbieters ab", async (t) => {
+  const stop = new AbortController(), begin = performance.now();
+  setTimeout(() => stop.abort(new Error("SIGINT")), 50);
+  const provider: Provider = { next: () => Promise.reject(new Busy("Kurz warten.", 30)) };
+  await assert.rejects(start(await daemon(t), { seen: [], provider }, { signal: stop.signal }).outcome);
+  assert.ok(performance.now() - begin < 1000);
 });
 
 test("was abgelehnt wurde, kommt unter anderem Namen nicht ohne Frage durch", async (t) => {

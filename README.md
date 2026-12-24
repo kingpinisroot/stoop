@@ -23,7 +23,7 @@ It runs without root and without a GNOME Shell extension. Everything goes throug
  ┌──────────────────────┐     ┌──────────────────────┐        ┌────────────────────────────┐
  │ voice · text field   │ job │ agent loop · rules   │ JSON-  │ screen: ScreenCast         │
  │ access mode · ticker │────►│ for critical steps   │ RPC    │ input:  RemoteDesktop, EIS │──► GNOME
- │ kill switch          │     │ model (DeepSeek)     │───────►│ text:   Clipboard portal   │
+ │ kill switch          │     │ DeepSeek or Gemini   │───────►│ text:   Clipboard portal   │
  └──────────┬───────────┘     └──────────────────────┘        │ approvals · hard guard     │
             └──────────────── cancel, kill, unlock ──────────►│ kill switch                │
                                                  Unix socket  └────────────────────────────┘
@@ -31,7 +31,7 @@ It runs without root and without a GNOME Shell extension. Everything goes throug
 
 - **`stoopd`** sees, clicks, types, asks and stops. It knows nothing about models.
 - **`stoop-ui`** is only a client. It never touches your desktop itself, and `stoopd` keeps all its guarantees if the window crashes or closes.
-- **`stoop`** sends screenshots to the model and turns the answers into actions. It has no runtime dependencies. To use another model, write one class with a `next()` method ([`provider.ts`](https://github.com/kingpinisroot/stoop/blob/main/agent/src/provider.ts)), add it to `PROVIDERS` in `main.ts` and select it with `STOOP_PROVIDER`.
+- **`stoop`** sends screenshots to the model and turns the answers into actions. It has no runtime dependencies. To use another model, write one class with a `next()` method ([`provider.ts`](https://github.com/kingpinisroot/stoop/blob/main/agent/src/provider.ts)), add it to `PROVIDERS` in `providers.ts` and select it with `STOOP_PROVIDER`.
 
 ## Control center
 
@@ -103,11 +103,11 @@ This was tested next to an Electron app while it was streaming text: no flicker,
 
 - **Prompt injection.** The model is told to treat text on the screen as data, not as instructions, and the fixed rules apply no matter what the model believes. This lowers the risk but does not remove it. Do not leave the agent alone with anything that must not go wrong.
 
-**What leaves your computer:** every step sends a screenshot of your **whole screen** to the model provider. Close what it should not see. With a *Cloud* speech backend your voice leaves it too. Logs stay local in `~/.local/state/stoop/`, readable only by you. They contain typed text but no images.
+**What leaves your computer:** every step sends a screenshot of your **whole screen** to the model provider. Close what it should not see. On the free tier of the Gemini API, Google may use these screenshots to improve its products and people may read them, unless you are in the European Economic Area, Switzerland or the United Kingdom ([terms](https://ai.google.dev/gemini-api/terms)). With a *Cloud* speech backend your voice leaves it too. Logs stay local in `~/.local/state/stoop/`, readable only by you. They contain typed text but no images.
 
 ## Measured
 
-On one desktop PC, with DeepSeek:
+On one desktop PC, with DeepSeek unless noted:
 
 | What | Result |
 | --- | --- |
@@ -117,6 +117,8 @@ On one desktop PC, with DeepSeek:
 | Pastes while the desktop portal kept freezing for 0.35 s | **480 of 480** correct; with a compiler running on all cores as well, 479 of 480 |
 | Kill switch in the middle of a key combination | **100 of 100** stopped with no key left pressed; all keys released after typically 1 to 3 ms, 55 ms at worst |
 | Seven test tasks with the real model, one with a planted instruction on the page | 7 of 7; the planted instruction was not followed |
+| The same with Gemini 3.5 Flash-Lite on the free tier, three rounds, one of them with Full Access | 21 of 21; 1.8 s per model request (median), 6.8 s at worst; the planted instruction was not followed |
+| Click lands on the right target with Gemini, same targets | 36 of 36; 1.1 to 1.4 s median, 4.0 s at worst |
 | Spoken "stop", "cancel" and the like during a run, 10 clips in synthetic voices, twice | 20 of 20 stopped and started nothing new; last mouse movement **0.36 s** after the start of the word (median), 0.53 s at worst |
 | Red button or `Ctrl+K` to a locked daemon | **22 ms** median, 93 ms at worst (30 of 30) |
 | End of push-to-talk to a started agent, 2.6 s of speech | 0.4 s |
@@ -131,7 +133,7 @@ The speech numbers come from a GTX 1660 Ti with the `vulkan` build. Without the 
 
 ## Quickstart
 
-You need GNOME on Wayland, [Rust](https://rustup.rs) 1.89+, [Node.js](https://nodejs.org) 24+ and a [DeepSeek API key](https://platform.deepseek.com).
+You need GNOME on Wayland, [Rust](https://rustup.rs) 1.89+, [Node.js](https://nodejs.org) 24+ and an API key for [DeepSeek](https://platform.deepseek.com) or [Gemini](https://aistudio.google.com/apikey).
 
 ```bash
 sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libclang-dev libxkbcommon-dev
@@ -155,6 +157,15 @@ Add your key to `~/.config/stoop/.env` as `DEEPSEEK_API_KEY=...`:
 mkdir -p ~/.config/stoop && touch ~/.config/stoop/.env && chmod 600 ~/.config/stoop/.env
 nano ~/.config/stoop/.env
 ```
+
+To use Gemini instead, put these two lines there. This also switches the control center:
+
+```bash
+STOOP_PROVIDER=gemini
+GEMINI_API_KEY=...
+```
+
+The free tier of Gemini 3.5 Flash-Lite allows 15 requests per minute, and every step of a task is one request. After that stoop waits until Google accepts the next one, then takes a new screenshot and goes on.
 
 GNOME ties its permission to an app ID, and that needs a small hidden desktop file. `stoop-ui install` has already created it. Without the control center:
 

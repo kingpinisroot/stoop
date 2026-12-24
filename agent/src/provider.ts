@@ -24,6 +24,18 @@ export type Reply = {
   tokens: { input: number; cached: number; output: number };
 };
 
+/** Der Anbieter nimmt gerade nichts an und nennt eine Wartezeit. Der Ablauf wartet und schickt dann ein frisches Bild. */
+export class Busy extends Error {
+  readonly seconds: number;
+
+  constructor(message: string, seconds: number) {
+    super(message);
+    this.seconds = seconds;
+  }
+}
+
 export interface Provider {
+  /** In so viele Teile zerlegt das Modell Breite und Höhe des Bildes. Ohne Angabe nennt es Pixel. */
+  readonly grid?: number;
   next(request: Request, signal: AbortSignal): Promise<Reply>;
 }

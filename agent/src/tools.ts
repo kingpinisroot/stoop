@@ -20,10 +20,11 @@ export type Step = {
   done?: () => void;
 };
 
-const POINT = {
-  x: { type: "integer", description: "Pixels from the left edge of the screenshot" },
-  y: { type: "integer", description: "Pixels from the top edge of the screenshot" },
-};
+/** Pixel, oder mit `grid` Teile der Bildbreite und -höhe. */
+const point = (grid?: number) => ({
+  x: { type: "integer", description: grid ? `From 0 at the left edge of the screenshot to ${grid} at the right edge` : "Pixels from the left edge of the screenshot" },
+  y: { type: "integer", description: grid ? `From 0 at the top edge of the screenshot to ${grid} at the bottom edge` : "Pixels from the top edge of the screenshot" },
+});
 const CRITICAL = {
   type: "boolean",
   description: "true if this call sends or submits something to others, publishes, buys, deletes, overwrites, installs, runs a command, "
@@ -34,15 +35,15 @@ const tool = (name: string, description: string, properties: object): Tool => ({
   name, description, parameters: { type: "object", properties, required: Object.keys(properties), additionalProperties: false },
 });
 
-export const TOOLS = [
+export const toolbox = (grid?: number) => [
   tool("click", "Click at one point.", {
     target: { type: "string", description: "What is at this point, with its visible label, for example: button Speichern" },
-    ...POINT,
+    ...point(grid),
     kind: { type: "string", enum: ["left", "double", "triple", "right", "middle"] },
     critical: CRITICAL,
   }),
   tool("scroll", "Turn the mouse wheel over one point.", {
-    ...POINT,
+    ...point(grid),
     direction: { type: "string", enum: ["up", "down", "left", "right"] },
     amount: { type: "integer", minimum: 1, maximum: 30, description: "Wheel clicks. 5 is about half a page." },
   }),
@@ -51,7 +52,7 @@ export const TOOLS = [
   }),
   tool("type", "Click a text field and paste text into it, both in one call. Does not press Enter.", {
     target: { type: "string", description: "Where the text goes, with its visible label, for example: field E-Mail" },
-    ...POINT,
+    ...point(grid),
     replace: { type: "boolean", description: "true replaces what is in the field, false adds to it" },
     text: { type: "string" },
     terminal: { type: "boolean", description: "true if the text goes into a terminal window" },
@@ -97,6 +98,18 @@ const COMMANDS = any(
   // Was hier läuft, ist im Text nicht zu sehen.
   /\|\s*(sudo\s+)?((ba|z|da|fi|k)?sh|python3?|perl|node)\b|\bbase64\s+(-d|--decode)|\beval\s|>\s*\/(dev|etc)\//,
 );
+
+/** Rechnet Stellen in Pixel um. Was außerhalb des Bildes liegt, bleibt es, und der Daemon lehnt es ab. */
+export function pixels(call: Call, grid: number | undefined, { width, height }: { width: number; height: number }): Call {
+  if (!grid || typeof call.args !== "object" || call.args === null) return call;
+  const args = { ...call.args } as Record<string, unknown>;
+  for (const [axis, size] of [["x", width], ["y", height]] as const) {
+    const value = args[axis];
+    // Der äußerste Wert meint noch das letzte Pixel.
+    if (typeof value === "number") args[axis] = value === grid ? size - 1 : Math.round(value * size / grid);
+  }
+  return { ...call, args };
+}
 
 /** Übersetzt Aufrufe in Schritte für den Daemon. Merkt sich, was in einem Terminal steht und noch nicht lief. */
 export function planner(access: Access = "safe"): (call: Call) => Step {

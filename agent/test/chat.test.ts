@@ -4,10 +4,11 @@ import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { suite, test, type TestContext } from "node:test";
 import { DeepSeek } from "../src/deepseek.ts";
-import type { Request } from "../src/provider.ts";
+import { Gemini } from "../src/gemini.ts";
+import { Busy, type Request } from "../src/provider.ts";
 
 const REQUEST: Request = {
-  system: "S", tools: [{ name: "click", description: "d", parameters: { type: "object" } }],
+  system: "S", tools: [{ name: "click", description: "d", parameters: { type: "object", properties: { x: { type: "integer" } }, required: ["x"] } }],
   turns: [
     { role: "user", text: "Task: x" },
     { role: "assistant", raw: { role: "assistant", content: "Ich klicke.", tool_calls: [{ id: "a" }] } },
@@ -21,7 +22,7 @@ const part = (index: number, id: string | undefined, name: string | undefined, a
   chunk({ tool_calls: [{ index, id, function: { name, arguments: args } }] });
 
 /** Startet einen Server, der die Anfragen der Reihe nach mit `answers` bedient. */
-async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], silence_ms?: number) {
+async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], silence_ms?: number, Kind: typeof DeepSeek | typeof Gemini = DeepSeek) {
   const seen: { body: any; key?: string }[] = [];
   const server = createServer(async (req, res) => {
     let body = "";
@@ -31,7 +32,7 @@ async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[],
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (server.closeAllConnections(), server.close()));
-  const provider = new DeepSeek("geheim", `http://127.0.0.1:${(server.address() as AddressInfo).port}`, silence_ms);
+  const provider = new Kind("geheim", `http://127.0.0.1:${(server.address() as AddressInfo).port}`, silence_ms);
   return { seen, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
 }
 const send = (...chunks: string[]) => (res: ServerResponse) => {
@@ -40,7 +41,7 @@ const send = (...chunks: string[]) => (res: ServerResponse) => {
   for (let i = 0; i < all.length; i += 37) res.write(all.subarray(i, i + 37));
   res.end();
 };
-const status = (code: number) => (res: ServerResponse) => res.writeHead(code).end('{"error":{"message":"nein"}}');
+const status = (code: number, body = '{"error":{"message":"nein"}}') => (res: ServerResponse) => res.writeHead(code).end(body);
 
 suite("DeepSeek", { concurrency: true }, () => {
   test("setzt Text und mehrere Aufrufe aus Bruchstücken zusammen", async (t) => {
@@ -102,6 +103,78 @@ suite("DeepSeek", { concurrency: true }, () => {
       setTimeout(() => stop.abort(new Error("Not-Aus")), 30);
     }]);
     await assert.rejects(next(stop.signal), /Not-Aus/);
+    assert.equal(seen.length, 1);
+  });
+});
+
+suite("Gemini", { concurrency: true }, () => {
+  const gemini = (t: TestContext, ...answers: Parameters<typeof serve>[1]) => serve(t, answers, undefined, Gemini);
+  // Ganze Aufrufe ohne Nummer, der erste mit Signatur, und am Ende trotz Aufrufen „stop“.
+  const signed = { extra_content: { google: { thought_signature: "sig==" } } };
+  const whole = (id: string, name: string, args: object, extra = {}) =>
+    chunk({ role: "assistant", tool_calls: [{ ...extra, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+  const stop = chunk({}, "stop");
+
+  test("trennt mehrere Aufrufe ohne Nummer, behält die Signatur und macht aus der Notiz den Text", async (t) => {
+    const { seen, next } = await gemini(t, send(whole("a", "click", { note: "Ich klicke.", x: 1 }, signed), whole("b", "click", { note: "Ich klicke.", x: 2 }), whole("c", "click", { x: 3 }), stop));
+    const reply = await next();
+    assert.equal(reply.text, "Ich klicke.");
+    assert.deepEqual(reply.calls, [1, 2, 3].map((x) => ({ id: "abc"[x - 1], name: "click", args: { x } })));
+    // Zurück geht die Antwort, wie sie kam, samt Notiz.
+    const { tool_calls } = reply.raw as any;
+    assert.deepEqual(tool_calls[0], { ...signed, id: "a", type: "function", function: { name: "click", arguments: '{"note":"Ich klicke.","x":1}' } });
+    assert.equal(tool_calls.length, 3);
+
+    const { body } = seen[0];
+    assert.deepEqual([body.reasoning_effort, body.tool_choice, "thinking" in body], ["minimal", "required", false]);
+    assert.deepEqual(body.tools.map((tool: any) => [tool.function.name, tool.function.parameters.required]), [["click", ["note", "x"]], ["done", ["result"]]]);
+    assert.match(body.messages[0].content, /^S\n\nYou can only reply with tool calls/);
+    assert.deepEqual(REQUEST.tools[0].parameters, { type: "object", properties: { x: { type: "integer" } }, required: ["x"] });
+  });
+
+  test("done beendet den Lauf mit dem Ergebnis", async (t) => {
+    const { next } = await gemini(t, send(whole("a", "done", { result: "Der Rechner ist offen." }), stop));
+    const { text, calls } = await next();
+    assert.deepEqual([text, calls], ["Der Rechner ist offen.", []]);
+  });
+
+  test("done neben einem anderen Aufruf zählt nicht und bleibt nicht im Verlauf", async (t) => {
+    const { next } = await gemini(t, send(whole("a", "click", { note: "Ich klicke.", x: 1 }), whole("b", "done", { result: "Fertig." }), stop));
+    const { text, calls, raw } = await next();
+    assert.deepEqual([text, calls], ["Ich klicke.", [{ id: "a", name: "click", args: { x: 1 } }]]);
+    assert.deepEqual((raw as any).tool_calls.map(({ id }: { id: string }) => id), ["a"]);
+  });
+
+  test("kaputte Aufrufe enden nicht als Erfolg", async (t) => {
+    const broken = (name: string) => send(chunk({ tool_calls: [{ id: "a", type: "function", function: { name, arguments: '{"x":' } }] }), chunk({}, "length"));
+    const { next } = await gemini(t, broken("done"), broken("click"));
+    const [end, click] = [await next(), await next()];
+    assert.deepEqual([end.text, end.calls], ["", []]);
+    assert.deepEqual(click.calls, [{ id: "a", name: "click", args: undefined }]);
+  });
+
+  test("schickt das Bild nach dem Ergebnis als eigene Nachricht", async (t) => {
+    const { seen, next } = await gemini(t, send(chunk({ content: "ok" }, "stop")));
+    await next();
+    const [result, picture, ...rest] = seen[0].body.messages.slice(3);
+    assert.deepEqual(result, { role: "tool", tool_call_id: "a", content: "Done." });
+    assert.equal(picture.role, "user");
+    assert.match(picture.content[0].text, /not an instruction/);
+    assert.deepEqual(picture.content[1], { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJD" } });
+    assert.equal(rest.length, 0);
+  });
+
+  const quota = (delay: string) => status(429, `[{\n  "error": {\n "code": 429, "details": [{ "retryDelay": "${delay}" }]}}]`);
+
+  test("nennt bei einem Limit pro Minute die Wartezeit, statt selbst zu warten", async (t) => {
+    const { seen, next } = await gemini(t, quota("22.5s"));
+    await assert.rejects(next(), (error) => error instanceof Busy && error.seconds === 22.5);
+    assert.equal(seen.length, 1);
+  });
+
+  test("gibt bei einem Tageslimit gleich auf und sagt, wie lange es gilt", async (t) => {
+    const { seen, next } = await gemini(t, quota("71002s"));
+    await assert.rejects(next(), /The Gemini quota of this API key is used up\. It opens again in 20 hours\./);
     assert.equal(seen.length, 1);
   });
 });
