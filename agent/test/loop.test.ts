@@ -214,3 +214,15 @@ test("hört nach der erlaubten Zahl von Schritten auf", async (t) => {
   assert.equal(outcome.done, false);
   assert.equal(fake.inputs().length, 2);
 });
+
+test("was abgelehnt wurde, kommt unter anderem Namen nicht ohne Frage durch", async (t) => {
+  const at = (target: string, x: number, y: number): [string, object] => ["click", { target, x, y, critical: false }];
+  const answers = [false, true];
+  const fake = await daemon(t, { "safety.confirm": () => ({ allowed: answers.shift(), changed: false }) });
+  const model = script(reply("a", at("Löschen", 1086, 229)), reply("b", at("Abbrechen", 1090, 235)), reply("c", at("Abbrechen", 900, 229)), reply("fertig"));
+  await start(fake, model, { access: "full" }).outcome;
+  const questions = fake.calls.filter(({ method }) => method === "safety.confirm").map(({ params }) => params.text);
+  assert.equal(questions.length, 2);
+  assert.match(questions[1], /Abbrechen.*You declined something at this spot before\./);
+  assert.equal(fake.inputs().length, 2);
+});

@@ -89,7 +89,7 @@ This was tested next to an Electron app while it was streaming text: no flicker,
   | Catastrophic commands | **blocked** | **blocked** |
 
 - **Hard guard in `stoopd`.** No mode and no approval lifts it. It blocks input such as `rm -rf /` or `rm -rf ~`, `--no-preserve-root`, `dd of=/dev/…`, `mkfs`, `shred`, fork bombs, and writing to `~/.ssh` or `sudoers`. It reads what is typed the way a shell would, across several calls, and refuses the text or the final Enter. This is a seat belt, not a sandbox: it cannot see what a script file does, what comes out of the shell history or what is hidden in encoded text.
-- **Fixed rules on top of the model's own judgment.** In Safe mode these always need your approval: labels such as delete, send, buy or install (recognized in English and German only), risky keys, commands such as `sudo` or `rm -r`, every Enter after text in a terminal, and clicks the model does not describe.
+- **Fixed rules on top of the model's own judgment.** In Safe mode these always need your approval: labels such as delete, send, buy or install (recognized in English and German only), risky keys, commands such as `sudo` or `rm -r`, every Enter after text in a terminal, and clicks the model does not describe. After you decline something, stoop asks again before anything else happens at that spot, whatever the model calls it, in both modes.
 - **Kill switch.** Input stops at once, held keys are released and the screen share closes:
 
   | How | When |

@@ -43,6 +43,9 @@ const PICTURES = 2;
 /** So viele Antworten in Folge dürfen scheitern oder abgelehnt werden. Danach dreht sich das Modell nur noch im Kreis. */
 const FAILURES = 5;
 
+/** So nah an einer abgelehnten Stelle, in Pixeln, wird noch einmal gefragt. */
+const NEAR = 40;
+
 const system = ({ width, height }: Shot) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of the whole screen, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. Coordinates are pixels in that screenshot.
 
 How to work:
@@ -72,6 +75,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     : "";
   const turns: Turn[] = [{ role: "user", text: `${before}Task: ${task}` }];
   const tried = new Map<string, number>();
+  const declined: [number, number][] = [];
   let last = "", failures = 0;
 
   await daemon.call("session.start");
@@ -155,6 +159,10 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
 
   /** Fragt den Menschen, falls ein Schritt kritisch ist. Liefert den Grund, warum nichts ausgeführt werden darf. */
   async function ask(steps: Step[], said: string): Promise<string> {
+    // Nach einem Nein klickt ein Modell gern dieselbe Stelle noch einmal an und nennt sie anders, etwa „Abbrechen“.
+    for (const step of steps) {
+      if (step.at && declined.some(([x, y]) => Math.hypot(x - step.at![0], y - step.at![1]) < NEAR)) step.ask ??= "You declined something at this spot before.";
+    }
     const critical = steps.filter((step) => step.ask), others = steps.filter((step) => !step.ask);
     if (!critical.length) return "";
     const lines = critical.map((step) => `${step.label}. ${step.ask}`);
@@ -164,6 +172,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     const question = { title: "Allow the agent to do this?", text: lines.join("\n"), at: steps[0].at };
     const answer = await attempt<{ allowed: boolean; changed: boolean }>("safety.confirm", question);
     if (typeof answer === "string") return `Not executed, asking the user failed: ${answer}`;
+    if (!answer.allowed) declined.push(...critical.flatMap(({ at }) => (at ? [at] : [])));
     return !answer.allowed ? DECLINED : answer.changed ? CHANGED : "";
   }
 
