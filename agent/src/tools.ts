@@ -1,0 +1,151 @@
+// Werkzeuge für das Modell und die festen Regeln, wann vorher ein Mensch gefragt wird.
+import type { Call, Tool } from "./provider.ts";
+
+/** Ein geprüfter Aufruf. Mit `error` war er unbrauchbar, der Text geht dann an das Modell. */
+export type Step = {
+  /** Für Menschen, im Terminal und in der Rückfrage. */
+  label: string;
+  error?: string;
+  /** Warum vorher gefragt wird. Ohne Grund läuft der Schritt sofort. */
+  ask?: string;
+  /** Stelle eines Klicks, damit der Zeiger sie bei der Rückfrage zeigen kann. */
+  at?: [number, number];
+  /** Aufrufe an den Daemon, der Reihe nach. */
+  run?: [method: string, params: object][];
+  seconds?: number;
+  /** Läuft, nachdem der Schritt wirklich ausgeführt wurde. */
+  done?: () => void;
+};
+
+const POINT = {
+  x: { type: "integer", description: "Pixels from the left edge of the screenshot" },
+  y: { type: "integer", description: "Pixels from the top edge of the screenshot" },
+};
+const CRITICAL = {
+  type: "boolean",
+  description: "true if this call sends or submits something to others, publishes, buys, deletes, overwrites, installs, runs a command, "
+    + "changes settings or permissions, or cannot easily be undone. The user is then asked first. If you are not sure: true.",
+};
+
+const tool = (name: string, description: string, properties: object): Tool => ({
+  name, description, parameters: { type: "object", properties, required: Object.keys(properties), additionalProperties: false },
+});
+
+export const TOOLS = [
+  tool("click", "Click at one point.", {
+    target: { type: "string", description: "What is at this point, with its visible label, for example: button Speichern" },
+    ...POINT,
+    kind: { type: "string", enum: ["left", "double", "triple", "right", "middle"] },
+    critical: CRITICAL,
+  }),
+  tool("scroll", "Turn the mouse wheel over one point.", {
+    ...POINT,
+    direction: { type: "string", enum: ["up", "down", "left", "right"] },
+    amount: { type: "integer", minimum: 1, maximum: 30, description: "Wheel clicks. 5 is about half a page." },
+  }),
+  tool("key", "Press one key or shortcut, for example Enter, Tab, Escape, BackSpace, PageDown, super, ctrl+l or ctrl+shift+t.", {
+    keys: { type: "string" }, critical: CRITICAL,
+  }),
+  tool("type", "Click a text field and paste text into it, both in one call. Does not press Enter.", {
+    target: { type: "string", description: "Where the text goes, with its visible label, for example: field E-Mail" },
+    ...POINT,
+    replace: { type: "boolean", description: "true replaces what is in the field, false adds to it" },
+    text: { type: "string" },
+    terminal: { type: "boolean", description: "true if the text goes into a terminal window" },
+    critical: CRITICAL,
+  }),
+  tool("wait", "Wait, for example while a page loads.", { seconds: { type: "integer", minimum: 1, maximum: 10 } }),
+];
+
+const CLICKS: Record<string, [string, string, number]> = {
+  left: ["Click", "left", 1], double: ["Double-click", "left", 2], triple: ["Triple-click", "left", 3],
+  right: ["Right-click", "right", 1], middle: ["Middle-click", "middle", 1],
+};
+const WHEEL: Record<string, [number, number]> = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+
+/** Beschriftungen, bei denen immer gefragt wird. Das Modell stuft solche Klicks nicht zuverlässig als kritisch ein. */
+const TARGETS = new RegExp([
+  /löschen|entfernen|papierkorb|leeren|verwerfen|überschreiben|zurücksetzen|formatieren|kündigen|installieren/,
+  /senden\b|schicken\b|einreichen|veröffentlichen|freigeben|bestellen|bezahlen|überweisen|\b(posten|teilen|kaufen|buchen)\b/,
+  /\b(delete|remove|erase|trash|discard|overwrite|reset|send|submit|publish|share|buy|purchase|order|pay|checkout|(un)?install)\b/,
+].map((part) => part.source).join("|"), "i");
+
+/** Befehle, bei denen immer gefragt wird, auch wenn das Modell kein Terminal gemeldet hat. */
+const COMMANDS = new RegExp([
+  /\b(sudo|doas|pkexec|mkfs|wipefs|shred|shutdown|reboot|poweroff|systemctl|killall|pkill)\b/,
+  /\brm\s+-|\bdd\s+\w+=|\bch(mod|own)\s|\bgit\s+(push|reset|clean)\b/,
+  /\b(curl|wget)\b.*\|\s*(sudo\s+)?\w*sh\b|>\s*\/(dev|etc)\//,
+].map((part) => part.source).join("|"), "i");
+
+/** Übersetzt Aufrufe in Schritte für den Daemon. Merkt sich, was in einem Terminal steht und noch nicht lief. */
+export function planner(): (call: Call) => Step {
+  let command = "";
+
+  return ({ name, args }) => {
+    if (typeof args !== "object" || args === null) return { label: name, error: "The arguments are not a valid JSON object." };
+    const a = args as Record<string, any>;
+    // Fehlt die Angabe, zählt der Schritt als kritisch.
+    const flagged = a.critical === false ? undefined : "The model marks this as critical.";
+    // Ohne Beschriftung greifen die festen Regeln nicht, dann entscheidest du. Den Aufruf abzuweisen hilft nicht:
+    // Das Modell lässt sie etwa bei jedem vierten kritischen Klick weg und schickt danach oft genau dasselbe wieder.
+    const place = a.target ? short(String(a.target), 60) : "an unnamed spot";
+    const unnamed = a.target ? undefined : "The model does not say what is there.";
+
+    switch (name) {
+      case "click": {
+        const { x, y } = a;
+        const [verb, button, count] = CLICKS[a.kind] ?? CLICKS.left;
+        const rule = TARGETS.test(place) ? "This may be hard to undo." : undefined;
+        return {
+          label: `${verb} on ${place} at ${x},${y}`, at: [x, y], ask: rule ?? unnamed ?? flagged,
+          run: [["input.pointer", { action: "click", x, y, button, count }]],
+        };
+      }
+      case "scroll": {
+        const { x, y, direction, amount } = a;
+        if (!WHEEL[direction]) return { label: name, error: "direction must be up, down, left or right." };
+        const [dx, dy] = WHEEL[direction];
+        return { label: `Scroll ${direction} ${amount}x`, run: [["input.pointer", { action: "scroll", x, y, dx: dx * amount, dy: dy * amount }]] };
+      }
+      case "key": {
+        const keys = String(a.keys).toLowerCase().split("+").map((key) => key.trim());
+        const has = (...names: string[]) => names.some((key) => keys.includes(key));
+        const enter = has("enter", "return", "kp_enter"), ctrl = has("ctrl", "control", "strg"), alt = has("alt", "option");
+        let rule: string | undefined;
+        if (enter && command) rule = `Runs in the terminal: ${short(command, 200)}`;
+        else if (has("delete", "del", "kp_delete")) rule = "This often deletes something.";
+        else if (enter && ctrl) rule = "This often sends something.";
+        else if (alt && has("f4") || ctrl && has("q")) rule = "This closes a program.";
+        else if (alt && has("f2")) rule = "This opens a prompt that runs commands.";
+        // Erst nach dem Ausführen vergessen. Sonst käme ein abgelehntes Enter beim zweiten Versuch durch.
+        const done = enter ? () => { command = ""; } : undefined;
+        return { label: `Press ${a.keys}`, ask: rule ?? flagged, run: [["input.key", { keys: a.keys }]], done };
+      }
+      case "type": {
+        const { x, y } = a, text = String(a.text);
+        if (a.terminal) command += `${text} `;
+        let rule: string | undefined;
+        if (COMMANDS.test(text)) rule = "The text contains a command that can change a lot.";
+        else if (a.terminal && text.includes("\n")) rule = "A line break can run the command in the terminal right away.";
+        const run: Step["run"] = [["input.pointer", { action: "click", x, y }]];
+        if (a.replace && !a.terminal) run.push(["input.key", { keys: "ctrl+a" }]);
+        run.push(["input.text", { text: a.text, paste_keys: a.terminal ? "ctrl+shift+v" : "ctrl+v" }]);
+        return { label: `Type into ${place}: ${short(text, 100)}`, at: [x, y], ask: rule ?? unnamed ?? flagged, run };
+      }
+      case "wait": {
+        const seconds = Math.min(Math.max(Number(a.seconds) || 1, 1), 10);
+        return { label: `Wait ${seconds} s`, seconds };
+      }
+      default:
+        return { label: name, error: `There is no tool named ${name}.` };
+    }
+  };
+}
+
+/** Anfang und Ende in einer Zeile. Was fehlt, wird genannt, damit niemand etwas Ungesehenes erlaubt. */
+export function short(text: string, max: number): string {
+  const line = text.trim().replace(/\s+/g, " ");
+  if (line.length <= max) return `“${line}”`;
+  const half = Math.floor(max / 2);
+  return `“${line.slice(0, half)} […] ${line.slice(-half)}” (${text.length} characters)`;
+}

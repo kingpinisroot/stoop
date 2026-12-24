@@ -1,0 +1,18 @@
+# Geheimnisse
+.env*
+!.env.example
+
+# Gebautes
+node_modules/
+target/
+dist/
+__pycache__/
+*.tgz
+
+# Protokolle, Ergebnisse und Bilder. bench/render.ts erzeugt die Testbilder bei Bedarf neu.
+results/
+*.log
+*.jsonl
+*.png
+*.jpg
+bench/targets.json

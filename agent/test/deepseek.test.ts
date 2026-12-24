@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { suite, test, type TestContext } from "node:test";
+import { DeepSeek } from "../src/deepseek.ts";
+import type { Request } from "../src/provider.ts";
+
+const REQUEST: Request = {
+  system: "S", tools: [{ name: "click", description: "d", parameters: { type: "object" } }],
+  turns: [
+    { role: "user", text: "Task: x" },
+    { role: "assistant", raw: { role: "assistant", content: "Ich klicke.", tool_calls: [{ id: "a" }] } },
+    { role: "tool", id: "a", text: "Done.", image: { mime: "image/jpeg", data: "QUJD" } },
+  ],
+};
+const USAGE = { prompt_tokens: 1300, prompt_cache_hit_tokens: 1024, completion_tokens: 30 };
+const chunk = (delta: object, finish_reason: string | null = null) =>
+  `data: ${JSON.stringify({ choices: [{ delta, finish_reason }], usage: finish_reason ? USAGE : null })}\n\n`;
+const part = (index: number, id: string | undefined, name: string | undefined, args: string) =>
+  chunk({ tool_calls: [{ index, id, function: { name, arguments: args } }] });
+
+/** Startet einen Server, der die Anfragen der Reihe nach mit `answers` bedient. */
+async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], silence_ms?: number) {
+  const seen: { body: any; key?: string }[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const data of req) body += data;
+    seen.push({ body: JSON.parse(body), key: req.headers.authorization });
+    answers[seen.length - 1](res);
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const provider = new DeepSeek("geheim", `http://127.0.0.1:${(server.address() as AddressInfo).port}`, silence_ms);
+  return { seen, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
+}
+const send = (...chunks: string[]) => (res: ServerResponse) => {
+  // Absichtlich an unpassenden Stellen zerteilt, so kommt es auch aus dem Netz.
+  const all = Buffer.from(`: keep-alive\n\n${chunks.join("")}data: [DONE]\n\n`);
+  for (let i = 0; i < all.length; i += 37) res.write(all.subarray(i, i + 37));
+  res.end();
+};
+const status = (code: number) => (res: ServerResponse) => res.writeHead(code).end('{"error":{"message":"nein"}}');
+
+suite("DeepSeek", { concurrency: true }, () => {
+  test("setzt Text und mehrere Aufrufe aus Bruchstücken zusammen", async (t) => {
+    const { seen, next } = await serve(t, [send(
+      chunk({ role: "assistant", content: "" }), chunk({ content: "Ich fülle " }), chunk({ content: "Größe 😀 aus." }),
+      part(0, "a", "click", '{"x":1'), part(0, undefined, undefined, ',"y":2}'), part(1, "b", "key", '{"keys":"Tab"}'), chunk({ content: "" }, "tool_calls"),
+    )]);
+    const reply = await next();
+    assert.equal(reply.text, "Ich fülle Größe 😀 aus.");
+    assert.deepEqual(reply.calls, [{ id: "a", name: "click", args: { x: 1, y: 2 } }, { id: "b", name: "key", args: { keys: "Tab" } }]);
+    assert.deepEqual(reply.tokens, { input: 1300, cached: 1024, output: 30 });
+    assert.ok(reply.ttft_ms > 0 && reply.ttft_ms <= reply.total_ms);
+    assert.deepEqual((reply.raw as any).tool_calls[0], { id: "a", type: "function", function: { name: "click", arguments: '{"x":1,"y":2}' } });
+
+    const { body, key } = seen[0];
+    assert.equal(key, "Bearer geheim");
+    assert.deepEqual([body.thinking, body.temperature, body.stream], [{ type: "disabled" }, 0, true]);
+    assert.deepEqual(body.messages, [
+      { role: "system", content: "S" }, { role: "user", content: "Task: x" }, REQUEST.turns[1].role === "assistant" && REQUEST.turns[1].raw,
+      { role: "tool", tool_call_id: "a", content: [{ type: "text", text: "Done." }, { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJD" } }] },
+    ]);
+  });
+
+  test("kaputtes JSON wird gemeldet und bleibt nicht im Verlauf", async (t) => {
+    const { next } = await serve(t, [send(part(0, "a", "click", '{"x":1'), chunk({}, "length"))]);
+    const reply = await next();
+    assert.deepEqual(reply.calls, [{ id: "a", name: "click", args: undefined }]);
+    assert.equal((reply.raw as any).tool_calls[0].function.arguments, "{}");
+  });
+
+  test("versucht es nach Überlast noch einmal", async (t) => {
+    const { seen, next } = await serve(t, [status(503), send(chunk({ content: "ok" }, "stop"))]);
+    assert.equal((await next()).text, "ok");
+    assert.equal(seen.length, 2);
+  });
+
+  test("versucht es nach einer abgebrochenen Antwort noch einmal", async (t) => {
+    const { seen, next } = await serve(t, [send(chunk({ content: "halb" }, "insufficient_system_resource")), send(chunk({ content: "ganz" }, "stop"))]);
+    assert.equal((await next()).text, "ganz");
+    assert.equal(seen.length, 2);
+  });
+
+  test("wartet nicht ewig auf einen stummen Server", async (t) => {
+    const { seen, next } = await serve(t, [(res) => void res.write(": keep-alive\n\n"), send(chunk({ content: "da" }, "stop"))], 1000);
+    assert.equal((await next()).text, "da");
+    assert.equal(seen.length, 2);
+  });
+
+  test("wiederholt nicht, was der Server ablehnt", async (t) => {
+    const { seen, next } = await serve(t, [status(401)]);
+    await assert.rejects(next(), /HTTP 401/);
+    assert.equal(seen.length, 1);
+  });
+
+  test("Not-Aus bricht die laufende Anfrage ab", async (t) => {
+    const stop = new AbortController();
+    const { seen, next } = await serve(t, [(res) => {
+      res.write(chunk({ content: "ich " }));
+      setTimeout(() => stop.abort(new Error("Not-Aus")), 30);
+    }]);
+    await assert.rejects(next(stop.signal), /Not-Aus/);
+    assert.equal(seen.length, 1);
+  });
+});

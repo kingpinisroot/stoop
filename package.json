@@ -1,0 +1,47 @@
+{
+  "name": "stoop-cli",
+  "version": "0.1.0",
+  "description": "Open-source computer-use agent for GNOME Wayland. Don't freefall — stoop.",
+  "keywords": [
+    "computer-use",
+    "agent",
+    "gnome",
+    "wayland",
+    "linux",
+    "automation",
+    "llm"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kingpinisroot/stoop.git"
+  },
+  "homepage": "https://github.com/kingpinisroot/stoop#readme",
+  "bugs": "https://github.com/kingpinisroot/stoop/issues",
+  "type": "module",
+  "bin": {
+    "stoop": "dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "os": [
+    "linux"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "agent": "node --env-file-if-exists=.env agent/src/main.ts",
+    "bench": "node bench/render.ts && node --env-file=.env bench/fastpath.ts",
+    "bench:agent": "node --env-file=.env bench/agent.ts",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "check": "tsc",
+    "prepack": "npm run build",
+    "test": "node --test 'agent/test/*.test.ts'"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^7.1.2"
+  }
+}

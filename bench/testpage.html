@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="de"><meta charset="utf-8"><title>Testbild</title>
+<!-- Künstliche Oberfläche für den Klick-Benchmark. Elemente mit data-task sind Ziele.
+     Der Dialog erscheint nur mit #dialog: Ein modaler Dialog verdeckt sonst die übrigen Ziele logisch,
+     und das Modell klickt ihn zu Recht zuerst weg. -->
+<style>
+*{box-sizing:border-box;margin:0}
+body{width:1600px;height:900px;overflow:hidden;font:13px/1.35 "Ubuntu","Cantarell",sans-serif;color:#222;background:#f6f5f4;display:grid;grid-template-rows:28px 34px 38px 1fr 22px}
+span[data-task]:not(.ic),b[data-task]{display:inline-block}
+.menu{display:flex;align-items:center;gap:2px;padding:0 8px;background:#ebe9e7;border-bottom:1px solid #d0cdc9}.menu span{padding:3px 9px}
+.tabs{display:flex;align-items:end;gap:3px;padding:0 8px;background:#e1deda}.tab{display:flex;align-items:center;gap:10px;height:28px;padding:0 9px;background:#d5d1cc;border-radius:6px 6px 0 0}.tab.on{background:#fff}.x{width:13px;height:13px;line-height:12px;text-align:center;font-size:13px;color:#555}
+.bar{display:flex;align-items:center;gap:6px;padding:0 10px;background:#fff;border-bottom:1px solid #ddd}.ic{width:26px;height:26px;border:1px solid #ddd;border-radius:5px;display:grid;place-items:center}.ic svg{width:16px;height:16px;fill:none;stroke:#333;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.search{margin-left:auto;width:230px;height:26px;border:1px solid #bbb;border-radius:5px;padding:4px 8px;color:#888;background:#fff}
+main{display:grid;grid-template-columns:230px 1fr 320px;min-height:0;position:relative}
+nav{background:#f0eeec;border-right:1px solid #ddd;padding:8px 6px}nav div{height:21px;padding:2px 8px}nav .s{padding-left:26px}nav h4{font-size:11px;color:#777;padding:8px 8px 3px}
+table{border-collapse:collapse;width:100%;background:#fff}th{text-align:left;font-weight:600;background:#faf9f8;border-bottom:1px solid #ccc;padding:5px 8px;font-size:12px}td{border-bottom:1px solid #eee;padding:4px 8px;height:25px}.cb{width:14px;height:14px;border:1px solid #777;border-radius:3px;background:#fff}.cb.on{background:#3584e4}
+aside{border-left:1px solid #ddd;padding:14px;background:#fafafa}aside h3{font-size:13px;margin:12px 0 7px}.r{display:flex;align-items:center;gap:8px;height:24px}.rd{width:15px;height:15px;border:1px solid #777;border-radius:50%;background:#fff}.rd.on{border:5px solid #3584e4}.sw{margin-left:auto;width:36px;height:19px;border-radius:10px;background:#bbb;position:relative}.sw:after{content:"";position:absolute;left:2px;top:2px;width:15px;height:15px;border-radius:50%;background:#fff}.sw.on{background:#3584e4}.sw.on:after{left:19px}
+.st{margin-left:auto;display:flex;border:1px solid #bbb;border-radius:4px;background:#fff}.st b{width:20px;height:20px;text-align:center;font-weight:500}.st i{width:34px;text-align:center;font-style:normal;border:solid #ddd;border-width:0 1px}
+.dlg{display:none;position:absolute;left:520px;top:430px;width:430px;background:#fff;border:1px solid #aaa;border-radius:10px;box-shadow:0 8px 30px #0005;padding:18px}.dlg:target{display:block}.dlg p{margin:8px 0 18px;color:#555}.btn{display:flex;gap:8px;justify-content:flex-end}.btn span{padding:5px 14px;border:1px solid #bbb;border-radius:5px;background:#f4f4f4}.btn .d{background:#c01c28;color:#fff;border-color:#c01c28}
+footer{display:flex;align-items:center;gap:18px;padding:0 10px;background:#ebe9e7;border-top:1px solid #d0cdc9;font-size:11px;color:#555}footer u{color:#1a5fb4}
+</style>
+<div class="menu"><span>Datei</span><span>Bearbeiten</span><span data-task="Öffne das Menü „Ansicht“ in der Menüleiste.">Ansicht</span><span>Gehe zu</span><span>Lesezeichen</span><span>Extras</span><span>Hilfe</span></div>
+<div class="tabs"><div class="tab on">Projekte <span class="x">×</span></div><div class="tab">notizen.md <span class="x" data-task="Schließe den Tab „notizen.md“ über sein kleines ×.">×</span></div><div class="tab">notizen_alt.md <span class="x">×</span></div><div class="tab">Papierkorb <span class="x">×</span></div></div>
+<div class="bar">
+<span class="ic"><svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></svg></span><span class="ic"><svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg></span><span class="ic"><svg viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4"/></svg></span>
+<span class="ic" data-task="Klicke in der Symbolleiste auf das Symbol zum Neuladen (Kreispfeil)."><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3h-3"/></svg></span>
+<span class="ic"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg></span><span class="ic"><svg viewBox="0 0 16 16"><path d="M3 4h10M6 4V2h4v2M5 4l.6 10h4.8L11 4"/></svg></span><span class="ic"><svg viewBox="0 0 16 16"><path d="M8 2v8M5 7l3 3 3-3M3 13h10"/></svg></span>
+<span style="margin-left:10px;color:#777">Persönlicher Ordner › Dokumente › Projekte</span><span class="search" data-task="Setze den Cursor in das Suchfeld oben rechts.">Dateien durchsuchen …</span></div>
+<main>
+<nav><h4>ORTE</h4><div>Persönlicher Ordner</div><div>Schreibtisch</div><div>Dokumente</div><div class="s">Projekte</div><div class="s">Rechnungen 2024</div><div class="s" data-task="Wähle in der Seitenleiste den Ordner „Rechnungen 2025“ aus.">Rechnungen 2025</div><div class="s">Rechnungen 2026</div><div class="s">Verträge</div><div>Bilder</div><div>Downloads</div><h4>GERÄTE</h4><div>Backup-Platte</div><div>USB-Stick</div><h4>NETZWERK</h4><div>NAS</div><div>Drucker</div></nav>
+<section><table><thead><tr><th style="width:34px"></th><th>Name</th><th style="width:110px">Größe</th><th style="width:140px">Typ</th><th style="width:170px"><span data-task="Sortiere die Liste nach der Spalte „Geändert am“.">Geändert am</span></th></tr></thead><tbody id="rows"></tbody></table></section>
+<aside><h3>Freigabe</h3><div class="r"><i class="rd on"></i>Voller Zugriff</div><div class="r"><i class="rd" data-task="Wähle im rechten Bereich die Option „Nur Lesezugriff“ (den runden Auswahlknopf)."></i>Nur Lesezugriff</div><div class="r"><i class="rd"></i>Kein Zugriff</div>
+<h3>Synchronisierung</h3><div class="r">Offline verfügbar <i class="sw on"></i></div><div class="r">Automatisch synchronisieren <i class="sw" data-task="Schalte „Automatisch synchronisieren“ über den Schalter ein."></i></div><div class="r">Nur über WLAN <i class="sw"></i></div>
+<h3>Versionen</h3><div class="r">Aufbewahren (Tage) <span class="st"><b>−</b><i>30</i><b>+</b></span></div><div class="r">Maximale Anzahl <span class="st"><b>−</b><i>12</i><b data-task="Erhöhe „Maximale Anzahl“ einmal über das Plus.">+</b></span></div></aside>
+<div class="dlg" id="dialog"><b>2 Dateien löschen?</b><p>Die Dateien werden in den Papierkorb verschoben.</p><div class="btn"><span data-task="Brich den Dialog „2 Dateien löschen?“ ab.">Abbrechen</span><span>Archivieren</span><span class="d">Löschen</span></div></div>
+</main>
+<footer><span>24 Elemente</span><span>2 ausgewählt (1,8 MB)</span><span style="margin-left:auto">Synchronisiert vor 4 Min.</span><u data-task="Öffne unten in der Statusleiste den Link „3 Konflikte“.">3 Konflikte</u><span>UTF-8</span></footer>
+<script>
+const names=["Angebot_Meyer_v1.pdf","Angebot_Meyer_v2.pdf","Angebot_Meyer_v3.pdf","Besprechung_KW48.odt","Budget_2027.ods","Entwurf_Flyer.svg","Fotos_Messe.zip","Kalkulation.ods","Konzept_Website.md","Kundenliste.csv","Lieferschein_1182.pdf","Logo_final.svg","Logo_final_neu.svg","Mitschrift.txt","Präsentation_Q4.odp","Protokoll_Dez.odt","Rechnung_0931.pdf","Rechnung_0932.pdf","Release_Notes.md","Reisekosten.ods","Skizze.png","Terminplan.ics","Vertrag_Entwurf.odt","Zeiterfassung.csv"];
+rows.innerHTML=names.map((n,i)=>`<tr><td><i class="cb ${i==4||i==9?"on":""}" style="display:block" ${n=="Angebot_Meyer_v3.pdf"?'data-task="Setze das Häkchen vor der Datei „Angebot_Meyer_v3.pdf“."':""}></i></td><td>${n}</td><td>${(i*137%900)+12} KB</td><td>${n.split(".").pop().toUpperCase()}-Datei</td><td>${String(1+i*7%28).padStart(2,"0")}.12.2026 ${String(8+i%10).padStart(2,"0")}:${String(i*13%60).padStart(2,"0")}</td></tr>`).join("");
+// Wird vom Renderer erst nach dem fertigen Zeichnen aufgerufen, sonst fehlen Dialog und Layout.
+const measure=()=>[...document.querySelectorAll(location.hash?".dlg [data-task]":":not(.dlg *)[data-task]")].map(e=>{const r=e.getBoundingClientRect(),n=v=>Math.round(v*10)/10;return{task:e.dataset.task,x:n(r.x),y:n(r.y),w:n(r.width),h:n(r.height)}});
+</script></html>

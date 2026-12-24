@@ -1,0 +1,34 @@
+[package]
+name = "stoopd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/kingpinisroot/stoop"
+description = "Daemon that lets a computer-use agent see and control a GNOME Wayland desktop, with approval prompts and a kill switch"
+keywords = ["computer-use", "gnome", "wayland", "automation", "agent"]
+categories = ["command-line-utilities", "os::linux-apis"]
+readme = "../README.md"
+include = ["src/**", "LICENSE"]
+
+# Der Not-Aus hat bewusst kein Feature: Er ist in jedem Build enthalten.
+[features]
+default = ["capture", "input"]
+capture = ["dep:ashpd", "ashpd/screencast", "dep:pipewire", "dep:jpeg-encoder", "dep:base64"]
+input = ["dep:ashpd", "ashpd/remote_desktop", "ashpd/screencast", "ashpd/clipboard", "dep:reis", "dep:xkbcommon"]
+# Reserviert, noch ohne Code. Einschalten bricht den Build mit einem Hinweis ab.
+atspi = []
+overlay = []
+
+[dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio"], optional = true }
+base64 = { version = "0.22", optional = true }
+futures-util = "0.3"
+jpeg-encoder = { version = "0.6", features = ["simd"], optional = true }
+pipewire = { version = "0.10.1", optional = true }
+reis = { version = "0.7.1", default-features = false, optional = true }
+rustix = { version = "1", features = ["event", "process", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "sync", "time", "fs"] }
+xkbcommon = { version = "0.9", default-features = false, optional = true }

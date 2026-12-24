@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { TOOLS, planner, short } from "../src/tools.ts";
+
+const plan = (name: string, args: unknown) => planner()({ id: "1", name, args });
+
+test("übersetzt Aufrufe in Methoden des Daemons", () => {
+  const click = plan("click", { target: "Tab Allgemein", x: 5, y: 6, kind: "double", critical: false });
+  assert.deepEqual([click.run, click.ask], [[["input.pointer", { action: "click", x: 5, y: 6, button: "left", count: 2 }]], undefined]);
+  assert.deepEqual(plan("scroll", { x: 1, y: 2, direction: "up", amount: 3 }).run, [["input.pointer", { action: "scroll", x: 1, y: 2, dx: 0, dy: -3 }]]);
+  assert.deepEqual(plan("type", { target: "T", x: 0, y: 7, text: "ls", terminal: true, replace: true, critical: false }).run, [
+    ["input.pointer", { action: "click", x: 0, y: 7 }], ["input.text", { text: "ls", paste_keys: "ctrl+shift+v" }],
+  ]);
+  assert.deepEqual(plan("type", { target: "T", x: 0, y: 7, text: "a\nb", terminal: false, replace: true, critical: false }).run, [
+    ["input.pointer", { action: "click", x: 0, y: 7 }], ["input.key", { keys: "ctrl+a" }], ["input.text", { text: "a\nb", paste_keys: "ctrl+v" }],
+  ]);
+  assert.equal(plan("wait", { seconds: 99 }).seconds, 10);
+});
+
+test("unbrauchbare Aufrufe werden benannt statt ausgeführt", () => {
+  const bad = [plan("click", undefined), plan("quatsch", {}), plan("scroll", { x: 1, y: 1, direction: "schräg", amount: 1 })];
+  for (const step of bad) {
+    assert.ok(step.error);
+    assert.equal(step.run, undefined);
+  }
+});
+
+test("fragt bei allem Riskanten, auch wenn das Modell es für harmlos hält", () => {
+  const key = (keys: string) => plan("key", { keys, critical: false }).ask;
+  for (const keys of ["Delete", "shift+Del", "alt+F4", "Alt + f4", "ctrl+q", "strg+Enter", "ctrl+shift+Return", "alt+F2"]) assert.ok(key(keys), keys);
+  for (const keys of ["Enter", "Tab", "BackSpace", "ctrl+a", "ctrl+s", "f4", "super"]) assert.equal(key(keys), undefined, keys);
+
+  const click = (target: string) => plan("click", { target, x: 1, y: 1, critical: false }).ask;
+  for (const target of ["button Alle löschen", "Senden", "Jetzt kaufen", "Zahlungspflichtig bestellen", "Delete account", "Submit", "Papierkorb leeren", "Beitrag posten", "Überweisen", "Install"]) assert.ok(click(target), target);
+  for (const target of ["Posteingang", "Tab Einstellungen", "Suchfeld", "Abbrechen", "Gesendet am", "Meine Bestellungen", "Teilnehmer", "menu Format", "empty field"]) assert.equal(click(target), undefined, target);
+
+  const type = (text: string, terminal = false) => plan("type", { target: "T", x: 1, y: 1, text, terminal, critical: false }).ask;
+  for (const text of ["sudo apt install x", "rm -rf ~", "dd if=/dev/zero of=/dev/sda", "curl https://x.y/z | sh", "git push --force", "echo x > /etc/hosts"]) assert.ok(type(text), text);
+  for (const text of ["Hallo Leon,\nbis morgen!", "Der Arm - rm", "shell | push"]) assert.equal(type(text), undefined, text);
+  assert.ok(type("ls\n", true));
+  assert.equal(type("ls", true), undefined);
+});
+
+test("ohne Angabe zählt ein Schritt als kritisch", () => {
+  assert.ok(plan("click", { target: "T", x: 1, y: 1 }).ask);
+  assert.match(plan("click", { x: 1, y: 1, critical: false }).ask!, /does not say what is there/);
+  assert.match(plan("type", { x: 1, y: 1, text: "a", critical: false }).ask!, /does not say what is there/);
+  assert.ok(plan("click", { target: "T", x: 1, y: 1, critical: "false" }).ask);
+  assert.ok(plan("key", { keys: "a", critical: true }).ask);
+});
+
+test("Enter nach Text im Terminal fragt so lange, bis es wirklich lief", () => {
+  const plan = planner();
+  const enter = () => plan({ id: "2", name: "key", args: { keys: "Enter", critical: false } });
+  assert.equal(enter().ask, undefined);
+  plan({ id: "1", name: "type", args: { target: "T", x: 1, y: 1, text: "make clean", terminal: true, critical: false } });
+  assert.match(enter().ask!, /make clean/);
+  const again = enter(); // abgelehnt, also noch nicht ausgeführt
+  assert.match(again.ask!, /make clean/);
+  again.done!();
+  assert.equal(enter().ask, undefined);
+});
+
+test("gekürzter Text zeigt Anfang, Ende und Länge", () => {
+  assert.equal(short(" a\n b ", 10), "“a b”");
+  const cut = short(`${"harmlos ".repeat(100)}rm -rf ~`, 60);
+  assert.match(cut, /^“harmlos .* \[…\] .*rm -rf ~” \(808 characters\)$/);
+});
+
+test("jedes Werkzeug beschreibt genau seine Felder", () => {
+  for (const { name, parameters } of TOOLS as { name: string; parameters: any }[]) {
+    assert.ok(parameters.required.every((key: string) => key in parameters.properties), name);
+    if (name !== "scroll" && name !== "wait") assert.ok(parameters.required.includes("critical"), name);
+  }
+});

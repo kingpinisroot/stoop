@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { test, type TestContext } from "node:test";
+import { Daemon, KILLED, NO_SESSION } from "../src/daemon.ts";
+import { run, type StepLog } from "../src/loop.ts";
+import type { Call, Provider, Reply, Request } from "../src/provider.ts";
+
+type Handler = (params: any) => object;
+const fail = (code: number, message = "nein"): never => { throw { code, message }; };
+
+/** Ein Daemon aus Pappe hinter einem echten Socket. `handlers` ersetzen einzelne Antworten. */
+async function daemon(t: TestContext, handlers: Record<string, Handler> = {}) {
+  const calls: { method: string; params: any }[] = [];
+  const sockets: Socket[] = [];
+  let shots = 0;
+  const answer: Record<string, Handler> = {
+    "session.start": () => ({}), "session.stop": () => ({}), "input.pointer": () => ({ input_ms: 1 }), "input.key": () => ({ input_ms: 1 }),
+    "input.text": () => ({ delivered: true }), "safety.confirm": () => ({ allowed: true, changed: false }),
+    "capture.screenshot": () => ({ mime: "image/jpeg", data: `Bild${++shots}`, width: 1600, height: 900, calm: true, capture_ms: 1, encode_ms: 1 }),
+    ...handlers,
+  };
+  const dir = mkdtempSync(join(tmpdir(), "stoop-test-"));
+  const server = createServer((socket) => {
+    sockets.push(socket);
+    createInterface({ input: socket }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      calls.push({ method, params });
+      try {
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: answer[method](params) })}\n`);
+      } catch (error) {
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, error })}\n`);
+      }
+    });
+  }).listen(join(dir, "s"));
+  await once(server, "listening");
+  t.after(() => (sockets.forEach((socket) => socket.destroy()), server.close(), rmSync(dir, { recursive: true })));
+  return { daemon: await Daemon.connect(join(dir, "s")), calls, sockets, inputs: () => calls.filter(({ method }) => method.startsWith("input.")).map(({ method }) => method) };
+}
+
+const reply = (text: string, ...calls: [string, object][]): Reply => ({
+  text, calls: calls.map(([name, args], i): Call => ({ id: `${text}-${i}`, name, args })), raw: { raw: text },
+  ttft_ms: 1, total_ms: 2, tokens: { input: 1, cached: 0, output: 1 },
+});
+
+/** Ein Modell nach Drehbuch. Merkt sich, was es zu sehen bekam. */
+function script(...replies: Reply[]) {
+  const seen: Request["turns"][] = [];
+  const provider: Provider = { next: async ({ turns }) => (seen.push(structuredClone(turns)), replies[seen.length - 1]) };
+  return { provider, seen };
+}
+
+const never = new AbortController().signal;
+const click = (critical = false): [string, object] => ["click", { target: "Knopf", x: 10, y: 20, critical }];
+const start = (from: Awaited<ReturnType<typeof daemon>>, model: ReturnType<typeof script>, more: { signal?: AbortSignal; max_steps?: number } = {}) => {
+  const log: StepLog[] = [];
+  return { log, outcome: run({ task: "Aufgabe", daemon: from.daemon, provider: model.provider, signal: never, report: (step) => log.push(step), ...more }) };
+};
+const results = (turns: Request["turns"]) => turns.flatMap((turn) => (turn.role === "tool" ? [turn.text] : []));
+
+test("führt Schritte aus und schickt nur die zwei neuesten Bilder", async (t) => {
+  const fake = await daemon(t);
+  const model = script(reply("eins", click(), ["type", { target: "Feld", x: 1, y: 1, text: "Hallo", terminal: false, critical: false }]), reply("zwei", ["key", { keys: "Tab", critical: false }]), reply("Erledigt."));
+  const { log, outcome } = start(fake, model);
+  assert.deepEqual(await outcome, { done: true, text: "Erledigt." });
+  assert.deepEqual(fake.calls.map(({ method }) => method), [
+    "session.start", "capture.screenshot", "input.pointer", "input.pointer", "input.text", "capture.screenshot", "input.key", "capture.screenshot", "session.stop",
+  ]);
+  assert.deepEqual(model.seen.map((turns) => turns.flatMap((turn, i) => ("image" in turn ? [[i, turn.image!.data]] : []))), [[[0, "Bild1"]], [[0, "Bild1"], [3, "Bild2"]], [[3, "Bild2"], [5, "Bild3"]]]);
+  assert.deepEqual(model.seen[2].map((turn) => turn.role), ["user", "assistant", "tool", "tool", "assistant", "tool"]);
+  assert.deepEqual(model.seen[1][1], { role: "assistant", raw: { raw: "eins" } });
+  assert.deepEqual(log.map(({ step, actions }) => [step, actions.length]), [[1, 2], [2, 1], [3, 0]]);
+});
+
+test("nach einem Fehler bleibt der Rest der Antwort liegen", async (t) => {
+  let n = 0;
+  const fake = await daemon(t, { "input.pointer": () => (++n === 2 ? fail(-32602, "außerhalb") : {}) });
+  const model = script(reply("a", click(), click(), click()), reply("fertig"));
+  await start(fake, model).outcome;
+  assert.equal(n, 2);
+  assert.deepEqual(results(model.seen[1]).map((text) => text.split(" ")[0]), ["Done.", "Failed:", "Not"]);
+});
+
+test("kommt der Text nirgends an, wird danach kein Enter gedrückt", async (t) => {
+  const fake = await daemon(t, { "input.text": () => ({ delivered: false }) });
+  const model = script(reply("a", ["type", { target: "Feld", x: 1, y: 1, text: "x", terminal: false, critical: false }], ["key", { keys: "Enter", critical: false }]), reply("fertig"));
+  await start(fake, model).outcome;
+  assert.deepEqual(fake.inputs(), ["input.pointer", "input.text"]);
+  assert.match(results(model.seen[1])[0], /no text field/);
+});
+
+test("ein unbrauchbarer Aufruf verhindert die ganze Antwort", async (t) => {
+  const fake = await daemon(t);
+  const model = script(reply("a", click(), ["quatsch", {}]), reply("fertig"));
+  await start(fake, model).outcome;
+  assert.deepEqual(fake.inputs(), []);
+  assert.match(results(model.seen[1])[1], /no tool named quatsch/);
+});
+
+test("fragt vor kritischen Schritten einmal für die ganze Antwort", async (t) => {
+  const fake = await daemon(t);
+  const model = script(reply("Ich lösche alles.", click(), ["key", { keys: "Delete", critical: false }]), reply("fertig"));
+  await start(fake, model).outcome;
+  const asked = fake.calls.filter(({ method }) => method === "safety.confirm");
+  assert.equal(asked.length, 1);
+  assert.deepEqual(asked[0].params.at, [10, 20]);
+  assert.match(asked[0].params.text, /^Press Delete\. This often deletes something\.\nAlso: “Click on “Knopf” at 10,20”\nThe model says: “Ich lösche alles\.”$/);
+  assert.deepEqual(fake.inputs(), ["input.pointer", "input.key"]);
+});
+
+for (const [name, answer, told] of [
+  ["Ablehnung", () => ({ allowed: false, changed: false }), /user declined/],
+  ["ein verändertes Ziel", () => ({ allowed: true, changed: true }), /target looks different/],
+  ["eine gescheiterte Frage", () => fail(-32003), /asking the user failed/],
+] as [string, Handler, RegExp][]) {
+  test(`${name} verhindert jede Eingabe`, async (t) => {
+    const fake = await daemon(t, { "safety.confirm": answer });
+    const model = script(reply("a", click(true), click()), reply("fertig"));
+    await start(fake, model).outcome;
+    assert.deepEqual(fake.inputs(), []);
+    for (const text of results(model.seen[1])) assert.match(text, told);
+  });
+}
+
+test("hört nach fünf erfolglosen Antworten in Folge auf", async (t) => {
+  let asked = 0;
+  const fake = await daemon(t, { "safety.confirm": () => ({ allowed: ++asked === 3, changed: false }) });
+  const model = script(...Array.from({ length: 9 }, () => reply("a", click(true))));
+  const { done, text } = await start(fake, model).outcome;
+  assert.deepEqual([done, model.seen.length, fake.inputs()], [false, 8, ["input.pointer"]]);
+  assert.match(text, /5 failed attempts.*declined/);
+});
+
+test("Not-Aus im Daemon beendet den Lauf", async (t) => {
+  for (const method of ["input.pointer", "capture.screenshot", "safety.confirm"]) {
+    const fake = await daemon(t, { [method]: () => fail(KILLED) });
+    await assert.rejects(start(fake, script(reply("a", click(method === "safety.confirm")))).outcome, { code: KILLED });
+    assert.equal(fake.calls.at(-1)!.method, "session.stop");
+  }
+});
+
+test("Not-Aus im Agenten bricht auch das Warten ab", async (t) => {
+  const fake = await daemon(t), stop = new AbortController(), begin = performance.now();
+  setTimeout(() => stop.abort(new Error("SIGINT")), 50);
+  await assert.rejects(start(fake, script(reply("a", ["wait", { seconds: 10 }])), { signal: stop.signal }).outcome);
+  assert.ok(performance.now() - begin < 1000);
+});
+
+test("bricht die Verbindung ab, hängt nichts", async (t) => {
+  const fake = await daemon(t);
+  const model: ReturnType<typeof script> = { seen: [], provider: { next: async () => (fake.sockets[0].destroy(), reply("a", click())) } };
+  await assert.rejects(start(fake, model).outcome, /Lost the connection to stoopd/);
+  await assert.rejects(fake.daemon.call("daemon.status"), /Lost the connection/);
+});
+
+test("eine inzwischen geschlossene Sitzung wird neu geöffnet", async (t) => {
+  let n = 0;
+  const shot = { mime: "image/jpeg", data: "Bild", width: 1600, height: 900, capture_ms: 1, encode_ms: 1 };
+  const fake = await daemon(t, { "capture.screenshot": () => (++n === 2 ? fail(NO_SESSION) : shot) });
+  const model = script(reply("a", click()), reply("fertig"));
+  assert.equal((await start(fake, model).outcome).done, true);
+  assert.equal(fake.calls.filter(({ method }) => method === "session.start").length, 2);
+  assert.match(results(model.seen[1])[0], /did not change/);
+});
+
+test("sagt dem Modell, wenn es sich im Kreis dreht", async (t) => {
+  const fake = await daemon(t);
+  const model = script(reply("a", click()), reply("b", click()), reply("c", ["wait", { seconds: 1 }]), reply("d", click()), reply("fertig"));
+  await start(fake, model).outcome;
+  assert.deepEqual(results(model.seen[4]).map((text) => /exactly this 3 times/.test(text)), [false, false, false, true]);
+});
+
+test("hört nach der erlaubten Zahl von Schritten auf", async (t) => {
+  const fake = await daemon(t);
+  const outcome = await start(fake, script(reply("a", click()), reply("b", click())), { max_steps: 2 }).outcome;
+  assert.equal(outcome.done, false);
+  assert.equal(fake.inputs().length, 2);
+});
