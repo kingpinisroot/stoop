@@ -199,6 +199,15 @@ suite("was nur geplant war, gilt nicht als geschehen", () => {
     assert.match(plan(press("Enter")).ask!, /“make deploy”/);
   });
 
+  test("scheitert ein Schritt, kann der Fokus trotzdem schon woanders liegen", () => {
+    const { begin, plan } = planner();
+    [shell("make deploy"), call("type", { target: "Suche", x: 5, y: 5, text: "x", terminal: false })].map(plan).slice(0, 1).forEach(run);
+    begin();
+    run(plan(press("Enter")));
+    begin();
+    assert.match(plan(press("Enter")).ask!, /“make deploy”/);
+  });
+
   test("auch ein Wagenrücklauf schickt eine Zeile ab", () => {
     for (const text of ["ls\n", "ls\r"]) assert.match(planner().plan(shell(text)).ask!, /line break/, JSON.stringify(text));
   });

@@ -174,7 +174,8 @@ export function planner(access: Access = "safe") {
   return {
     /** Eine neue Antwort des Modells beginnt. Lief die letzte nicht ganz durch, weiß niemand, wo der Fokus liegt. */
     begin() {
-      clicked = focus = planned === ran ? clicked : undefined;
+      if (planned !== ran) [clicked, inside] = [undefined, false];
+      focus = clicked;
       planned = ran = 0;
     },
     plan({ name, args }: Call): Step {
