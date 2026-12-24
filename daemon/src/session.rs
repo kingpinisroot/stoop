@@ -197,6 +197,14 @@ struct Confirm {
     timeout_ms: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(all(feature = "capture", feature = "input")), expect(dead_code))]
+struct Notice {
+    title: String,
+    text: String,
+}
+
 #[cfg(all(feature = "capture", feature = "input"))]
 fn a_minute() -> u64 {
     60_000
@@ -244,8 +252,11 @@ impl Daemon {
     }
 
     async fn handle(self: &Arc<Self>, client: u64, method: &str, params: Value) -> Result<Value, Error> {
+        // Diese beiden zählen nicht als Nutzung.
         if method == "daemon.wait" {
-            return self.changed(args(params)?).await; // Zählt nicht als Nutzung.
+            return self.changed(args(params)?).await;
+        } else if method == "desktop.notify" {
+            return self.notify(args(params)?).await;
         }
         self.touch();
         let result = match method {
@@ -268,6 +279,17 @@ impl Daemon {
         };
         self.touch();
         result
+    }
+
+    #[cfg(all(feature = "capture", feature = "input"))]
+    async fn notify(&self, Notice { title, text }: Notice) -> Result<Value, Error> {
+        confirm::show(&title, &text).await.map_err(|e| Error::new(Error::PORTAL, e.to_string()))?;
+        Ok(json!({}))
+    }
+
+    #[cfg(not(all(feature = "capture", feature = "input")))]
+    async fn notify(&self, _: Notice) -> Result<Value, Error> {
+        Err(disabled())
     }
 
     fn touch(&self) {

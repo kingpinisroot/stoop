@@ -1,7 +1,7 @@
 //! Zustand und Ablauf des Control Centers.
 
 use std::{
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -166,6 +166,8 @@ pub struct App {
     focused: bool,
     /// Es hat sich für einen Lauf selbst minimiert.
     hidden: bool,
+    /// Eine Meldung mit dem letzten Ergebnis steht noch da.
+    notified: bool,
     loading: bool,
     /// Die Aufnahme ist zu Ende, der Text noch nicht da.
     decoding: bool,
@@ -252,6 +254,7 @@ impl App {
             paused: false,
             focused: false,
             hidden: false,
+            notified: false,
             loading: false,
             decoding: false,
             speaking: None,
@@ -341,6 +344,7 @@ impl App {
                 self.focused = on;
                 if on {
                     self.hidden = false;
+                    self.notify("", "");
                 } else {
                     self.release();
                 }
@@ -546,6 +550,8 @@ impl App {
         }
         self.runs += 1;
         self.paused = false;
+        // Die alte Meldung läge sonst im Bild des Agenten.
+        self.notify("", "");
         let (id, task) = (self.runs, job.task.clone());
         let (handle, events) = agent::start(job);
         self.run = Some(Run { id, task, phase: Phase::Thinking, resting: false, handle });
@@ -608,11 +614,11 @@ impl App {
                 self.note = None;
                 self.paused = false;
                 if let Some(run) = self.run.take() {
+                    // Selbst wieder aufklappen kann sich ein Fenster unter Wayland nicht. Ein Klick auf die Meldung tut es.
+                    if self.hidden {
+                        self.notify(&run.task, &text);
+                    }
                     self.remember(run.task, &text);
-                }
-                // Selbst wieder aufklappen kann sich ein Fenster unter Wayland nicht. Ein Klick auf die Nachricht tut es.
-                if self.hidden {
-                    notify(&text);
                 }
                 if result != Outcome::Killed {
                     self.line(if result == Outcome::Error { Kind::Failure } else { Kind::Answer }, &text);
@@ -625,6 +631,16 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// Zeigt eine GNOME-Meldung oder nimmt sie mit einem leeren Text wieder weg.
+    fn notify(&mut self, title: &str, text: &str) {
+        if self.notified == text.is_empty()
+            && let Some(stoopd) = &self.stoopd
+        {
+            self.notified = !text.is_empty();
+            drop(stoopd.call("desktop.notify", json!({ "title": title, "text": text })));
+        }
     }
 
     fn remember(&mut self, task: String, outcome: &str) {
@@ -877,24 +893,6 @@ unsafe extern "C" {
 /// Der letzte Besitzer wartet beim Aufräumen auf den Daemon, das soll nicht die Oberfläche anhalten.
 fn spawn_or_drop(stoopd: Arc<Stoopd>) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().spawn(move || drop(stoopd))
-}
-
-/// Zeigt ein Ergebnis als GNOME-Nachricht. Mit `desktop-entry` öffnet ein Klick darauf wieder das Fenster.
-fn notify(text: &str) {
-    let quoted = |text: &str| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', " "));
-    // GNOME liest den Text als Markup.
-    let plain = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let hints = format!("{{'desktop-entry': <'{}'>}}", crate::launcher::ID);
-    let sent = Command::new("gdbus")
-        .args(["call", "--session", "--timeout=5", "--dest=org.freedesktop.Notifications", "--object-path=/org/freedesktop/Notifications"])
-        .args(["--method=org.freedesktop.Notifications.Notify", "'stoop'", "0", "''", "'stoop'", &quoted(&plain), "[]", &hints, "-1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut child) = sent {
-        std::thread::spawn(move || child.wait());
-    }
 }
 
 /// Gehörtes für einen Hinweis: ohne Satzzeichen am Ende, und von langen Sätzen nur das Ende, darin steckt das „Stopp“.

@@ -37,9 +37,12 @@ It runs without root and without a GNOME Shell extension. Everything goes throug
 
 A small window next to your work. It never stays on top and draws nothing while nothing happens.
 
-- **Talk:** hold the orb or `Space`, speak, let go. **Hands-free** is off by default. Switch it on and stoop listens until you switch it off, close the window or use the kill switch.
-- **Interrupt:** the first word you say during a run stops it, even a misheard one. "Stop" only stops. A new command stops the run and starts the new one, nothing waits in a queue. If the recognition takes longer than a second, the run stops without waiting for it.
-- **Hands-free never starts a task from less than 0.7 seconds of speech**, because that is often a misheard "stop". Say "scroll down a bit" rather than "scroll down".
+- **Talk:** hold the orb or `Space`, speak once it says "Listening", let go. The microphone needs a moment to wake up, and nobody hears what you say before that.
+- **Hands-free** is off by default. Switch it on and start every command with the name: **"Stoop, open the calculator."** You can also say just "Stoop", wait for "Listening" and then speak. Everything that does not start with the name is ignored, so you can talk to others, dictate into another app or think aloud. Small pauses are fine, and after an "and" or a comma stoop waits a little longer.
+- **Stop:** "Stop", "cancel" and the like end a run at once, with or without the name, and whatever you say after that is dropped. A single word on its own that makes no sense stops the run as well, because it is often a misheard "stop".
+- **Pause:** "Pause" lets the agent rest and closes the screen recording, "continue" or "Stoop" goes on. There is a button for it too. While you talk to stoop, the agent waits.
+- **A new command replaces the run.** Nothing waits in a queue.
+- **The window steps aside.** If it has the focus when a run starts, it minimizes itself, so that the agent works in the window below. The result arrives as a notification, and a click on it brings the window back (after `stoop-ui install`).
 - **Approvals need a click.** Saying "yes" does not count, somebody else could have said it.
 - **Safe or Full Access**, see [Security](#security).
 - **Read results** speaks the answer through `spd-say`.
@@ -224,6 +227,7 @@ JSON-RPC 2.0, one message per line, on `$XDG_RUNTIME_DIR/stoopd/daemon.sock`. Co
 | `input.pointer` | `action`: `move`, `click` (`button`, `count`) or `scroll` (`dx`, `dy`), plus `x`, `y` | `input_ms` |
 | `input.key` | `keys`, for example `ctrl+shift+t` | `input_ms` |
 | `input.text` | `text`, `paste_keys`=`ctrl+v` | `delivered`, `clipboard_lost`, `input_ms` |
+| `desktop.notify` | `title`, `text` | Shows a GNOME notification, an empty text removes it |
 | `safety.confirm` | `title`, `text`, `at`, `timeout_ms`=60000 | `allowed`, `changed` |
 | `safety.kill`, `daemon.reset` | | stop everything, lift the lock |
 | `safety.cancel` | | ends the current run without a lock: releases all keys, closes the session and refuses every connection opened before |

@@ -38,8 +38,10 @@ const LONGEST: usize = RATE as usize * 60;
 const LEAD: usize = RATE as usize * 3 / 10;
 /// Der Name steht am Anfang. Weiter als 2,5 Sekunden schaut niemand danach.
 const WINDOW: usize = 78 * FRAME;
-/// So oft lohnt sich der Blick danach, solange nichts läuft, das jemand anhalten könnte.
-const CALM: Duration = Duration::from_millis(500);
+/// Seltener schaut die Erkennung hin, wenn nichts läuft oder jemand schon so viele Werte lang über etwas anderes
+/// spricht (1,5 Sekunden). Sonst rechnete die Grafikkarte neben jedem Gespräch dauernd mit.
+const CALM: Duration = Duration::from_millis(400);
+const CHATTER: usize = RATE as usize * 3 / 2;
 /// Ein Satz, der jemand anderem gilt, ist nach 0,3 Sekunden Stille vorbei. Der nächste könnte mit dem Namen beginnen.
 const APART: usize = 10;
 /// Ein Auftrag darf kleine Pausen haben. Nach 0,6 Sekunden steht fest, ob er mitten im Satz hängt.
@@ -276,6 +278,8 @@ struct Engine {
     draft: Option<String>,
     /// Länge des Satzes beim letzten Blick darauf
     glanced: usize,
+    /// Der letzte Blick fiel schon in die Stille danach. Bis zum nächsten Laut käme immer dasselbe heraus.
+    settled: bool,
     opened: Option<Instant>,
     /// Mit `STOOP_TRACE=1` steht jede Erkennung im Terminal.
     trace: bool,
@@ -307,6 +311,7 @@ impl Engine {
             hearing: false,
             draft: None,
             glanced: 0,
+            settled: false,
             opened: None,
             trace: std::env::var_os("STOOP_TRACE").is_some(),
         }
@@ -457,14 +462,14 @@ impl Engine {
             match self.segmenter.push(frame, probability, patience) {
                 None if self.segmenter.active => {
                     if self.segmenter.silent == 0 {
-                        self.draft = None;
+                        (self.draft, self.settled) = (None, false);
                     }
                 }
                 None => self.wait_for_more(),
                 Some(Edge::Start) => {
                     self.sentence = if self.attentive > 0 { Sentence::Mine } else { Sentence::Unknown };
                     self.alone = std::mem::take(&mut self.quiet) >= ALONE;
-                    (self.glanced, self.obeyed, self.draft) = (self.segmenter.speech.len(), false, None);
+                    (self.glanced, self.settled, self.obeyed, self.draft) = (self.segmenter.speech.len(), false, false, None);
                 }
                 Some(Edge::Noise) => {
                     self.quiet = self.segmenter.silent;
@@ -551,8 +556,9 @@ impl Engine {
     fn glance(&mut self) {
         let length = self.segmenter.speech.len();
         let often = self.backend.as_ref().map_or(Duration::ZERO, Backend::glance);
-        let pause = if self.busy == Busy::No { often.max(CALM) } else { often }.as_millis() as usize * RATE as usize / 1000;
-        let is_due = length >= self.glanced + pause;
+        let is_calm = self.busy == Busy::No || self.sentence == Sentence::Unknown && length > CHATTER + segment::BEFORE * FRAME;
+        let pause = if is_calm { often.max(CALM) } else { often }.as_millis() as usize * RATE as usize / 1000;
+        let is_due = length >= self.glanced + pause && !self.settled;
         match self.sentence {
             _ if !self.segmenter.is_word() => {}
             Sentence::Other => {}
@@ -564,7 +570,7 @@ impl Engine {
             }
             // „Stoop, stopp“ wartet nicht auf das Ende des Satzes, und was dahinter kommt, gehört nicht mehr dazu.
             Sentence::Mine if is_due && length <= WINDOW && matches!(self.busy, Busy::Agent | Busy::Asking) => {
-                self.glanced = length;
+                (self.glanced, self.settled) = (length, self.segmenter.silent >= PAUSE);
                 let pcm = self.segmenter.speech.clone();
                 let text = self.transcribe(&pcm).unwrap_or_default();
                 let text = after_name(&text).unwrap_or(&text);
@@ -578,7 +584,7 @@ impl Engine {
             Sentence::Unknown if self.busy == Busy::No && length > WINDOW => self.sentence = Sentence::Other,
             Sentence::Unknown if !is_due => {}
             Sentence::Unknown => {
-                self.glanced = length;
+                (self.glanced, self.settled) = (length, self.segmenter.silent >= PAUSE);
                 let pcm = self.segmenter.speech[length.saturating_sub(WINDOW)..].to_vec();
                 let (text, late) = self.transcribe_in_time(&pcm);
                 let text = text.unwrap_or_default();
