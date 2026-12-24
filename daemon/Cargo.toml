@@ -1,10 +1,10 @@
 [package]
 name = "stoopd"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 rust-version = "1.89"
-license = "MIT"
-repository = "https://github.com/kingpinisroot/stoop"
+license.workspace = true
+repository.workspace = true
 description = "Daemon that lets a computer-use agent see and control a GNOME Wayland desktop, with approval prompts and a kill switch"
 keywords = ["computer-use", "gnome", "wayland", "automation", "agent"]
 categories = ["command-line-utilities", "os::linux-apis"]

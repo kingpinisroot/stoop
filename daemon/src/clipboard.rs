@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::unix::pipe,
-    sync::{Mutex as Turn, oneshot, watch},
+    sync::{Mutex as Turn, MutexGuard, oneshot, watch},
     task::AbortHandle,
     time::{Instant, sleep_until, timeout, timeout_at},
 };
@@ -29,6 +29,7 @@ use crate::{input::Input, log};
 const TEXT: &str = "text/plain;charset=utf-8";
 const TEXT_ALIASES: [&str; 5] = [TEXT, "UTF8_STRING", "text/plain", "STRING", "TEXT"];
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHECKED: usize = 1024 * 1024;
 /// Chromium verwirft den gelesenen Text, wenn sich die Zwischenablage ändert, bevor die Seite ihn hat.
 /// Deshalb ändert sie sich erst so lange nach dem letzten Lesen wieder: für den nächsten Text …
 const QUIET_BEFORE_NEXT: Duration = Duration::from_millis(500);
@@ -113,6 +114,24 @@ impl Clipboard {
         let _ = this.listener.set(listener.abort_handle());
         subscribed.await.map_err(|_| ashpd::Error::NoResponse)?;
         Ok(this)
+    }
+
+    /// Der Text, den `Strg+V` jetzt einfügen würde. Solange der erste Wert lebt, ändert der Daemon daran nichts.
+    pub async fn text(&self) -> Result<(MutexGuard<'_, ()>, String), String> {
+        let turn = self.turn.lock().await;
+        let kind = {
+            let state = self.state.lock().unwrap();
+            if state.ours {
+                let text = state.offer.iter().find(|(kind, _)| kind == TEXT);
+                return Ok((turn, text.map_or(String::new(), |(_, data)| String::from_utf8_lossy(data).into_owned())));
+            }
+            state.foreign.iter().find(|kind| TEXT_ALIASES.contains(&kind.as_str())).cloned()
+        };
+        let Some(kind) = kind else { return Ok((turn, String::new())) };
+        match timeout(Duration::from_secs(2), self.read(&kind, MAX_CHECKED)).await {
+            Ok(Ok(data)) => Ok((turn, String::from_utf8_lossy(&data).into_owned())),
+            _ => Err("Not pasted, because the text in the clipboard could not be checked".into()),
+        }
     }
 
     /// Kehrt zurück, sobald der Text abgeholt ist. Den alten Inhalt gibt es danach im Hintergrund zurück.

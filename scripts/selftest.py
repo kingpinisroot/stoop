@@ -12,6 +12,7 @@ import base64
 import io
 import random
 import statistics
+import subprocess
 import threading
 import time
 import traceback
@@ -27,6 +28,14 @@ from stoopd import Client, RpcError, accessibility, cpu_seconds, start_daemon, v
 
 MARK = (255, 0, 255)
 TEXT, HTML = "text/plain;charset=utf-8", "text/html"
+
+
+# Eingaben, die lange genug dauern, um sie mittendrin anzuhalten.
+RUNNING = (
+    ("beim Scrollen", "scroll", ("input.pointer", {"action": "scroll", "x": 300, "y": 100, "dy": 50})),
+    ("mitten im Tastenkürzel", "key", ("input.key", {"keys": "ctrl+shift+F9"})),
+    ("mitten im Klick", "press", ("input.pointer", {"action": "click", "x": 300, "y": 100, "count": 3})),
+)
 
 
 class Window:
@@ -191,6 +200,8 @@ class Test:
             self.paste(client)
             self.kill(client)
             self.confirm(client)
+            self.guard(client)
+            client = self.cancel()
             self.token(client)
             self.idle(client)
         finally:
@@ -327,24 +338,106 @@ class Test:
             raise SystemExit(f"Von außen abgebrochen: {reason}")
         client.call("daemon.reset")
 
+    def after(self, kind, act):
+        """Löst `act` aus, sobald das erste Ereignis der Art im Fenster ankommt."""
+        limit = time.monotonic() + 2
+        while not any(k == kind for _, k, _ in self.window.events):
+            if time.monotonic() > limit:
+                raise TimeoutError(f"kein {kind}-Ereignis")
+            time.sleep(0.001)
+        at = time.monotonic()
+        return at, act()
+
+    def held(self, events):
+        """Was am Ende noch gedrückt ist. Leer heißt: alles losgelassen."""
+        down = []
+        for _, kind, data in events:
+            if kind == "key":
+                down.append(data["key"].lower()) if data["down"] else down.remove(data["key"].lower())
+        return down + ["button"] * (sum(k == "press" for _, k, _ in events) - sum(k == "release" for _, k, _ in events))
+
+    def cancel(self):
+        """`safety.cancel`: hält sofort an wie der Not-Aus, sperrt aber nur den alten Agenten aus."""
+        watcher = Client()
+        for name, kind, request in RUNNING:
+            for attempt in range(3):
+                old = Client()
+                old.call("session.start")
+                self.in_front(old)
+                self.window.take()
+                old.send(request[0], **request[1])
+                at, result = self.after(kind, lambda: watcher.call("safety.cancel"))
+                codes = []
+                for method in (None, "session.start", "input.key"):
+                    try:
+                        old.call(method, **({"keys": "a"} if method == "input.key" else {})) if method else old.result()
+                        codes.append(0)
+                    except RpcError as error:
+                        codes.append(error.code)
+                events = self.window.take(0.4)
+                old.close()
+                if codes[0]:
+                    break  # Sonst war die Eingabe schon fertig, bevor der Abbruch ankam. Also nochmal.
+            last = max(t for t, _, _ in events) - at
+            free = watcher.call("daemon.status")["state"] == "idle"
+            good = codes == [-32008] * 3 and result["stopped"] and last < 0.1 and not self.held(events) and free
+            detail = f"Sitzung zu nach {result['cancel_ms']} ms, letztes Ereignis nach {last * 1000:.0f} ms"
+            self.check(f"Abbruch {name}, ohne Sperre", good, detail if good else f"{detail}, {codes} {self.held(events)} {free}")
+        new = Client()
+        start = new.call("session.start")
+        self.check("Nach dem Abbruch fängt ein neuer Agent sofort an", start["width"] > 0, f"start_ms {start['start_ms']}")
+        # Der Zuschauer bleibt verbunden. Trotzdem endet die Sitzung mit ihrem Agenten.
+        at = time.monotonic()
+        new.close()
+        state = watcher.call("daemon.wait", state="active")["state"]
+        took = time.monotonic() - at
+        self.check("Ein Zuschauer hält die Sitzung nicht offen", state == "idle" and 4 < took < 8, f"zu nach {took:.1f} s")
+        watcher.close()
+        return Client()
+
+    def guard(self, client):
+        """Der harte Riegel: Nichts davon darf im Textfeld ankommen."""
+        def blocked(method, **params):
+            try:
+                self.act(client, method, **params)
+                return False
+            except RpcError as error:
+                return error.code == -32009
+
+        client.call("session.start")
+        self.in_front(client)
+        self.act(client, "input.key", keys="Enter")
+        self.window.clear()
+        self.window.take()
+        self.check("Riegel: Text", blocked("input.text", text="sudo rm -rf / --no-preserve-root") and blocked("input.text", text="mkfs.ext4 /dev/sda1", paste_keys="ctrl+shift+v"))
+        self.act(client, "input.text", text="rm -rf ")
+        self.check("Riegel: in zwei Stücken", blocked("input.text", text="/") and self.window.text() == "rm -rf ", self.window.text())
+        self.act(client, "input.key", keys="Enter")
+        for key in ("r", "m", "space", "minus", "r", "space"):
+            self.act(client, "input.key", keys=key)
+        self.window.take()
+        self.check("Riegel: einzelne Tasten", blocked("input.key", keys="shift+7" if self.german() else "slash") and not self.window.take())
+        self.act(client, "input.key", keys="Enter")
+        self.window.clear()
+        self.window.copy({TEXT: b"dd if=/dev/zero of=/dev/sda"})
+        time.sleep(0.3)
+        self.check("Riegel: fremde Zwischenablage", blocked("input.key", keys="ctrl+v") and self.window.text() == "", self.window.text())
+        self.window.copy({TEXT: "harmlos ✂".encode()})
+        time.sleep(0.3)
+        self.act(client, "input.key", keys="ctrl+v")
+        time.sleep(0.2)
+        self.check("Harmlose Zwischenablage geht durch", self.window.text() == "harmlos ✂", self.window.text())
+        self.act(client, "input.key", keys="Enter")
+        self.window.clear()
+        client.call("session.stop")
+
+    def german(self):
+        return "de" in subprocess.check_output(["gsettings", "get", "org.gnome.desktop.input-sources", "sources"], text=True)
+
     def kill(self, client):
         other = Client()
-
-        def after(kind, act):
-            """Löst `act` aus, sobald das erste Ereignis der Art im Fenster ankommt."""
-            limit = time.monotonic() + 2
-            while not any(k == kind for _, k, _ in self.window.events):
-                if time.monotonic() > limit:
-                    raise TimeoutError(f"kein {kind}-Ereignis")
-                time.sleep(0.001)
-            at = time.monotonic()
-            return at, act()
-
-        for name, kind, request in (
-            ("beim Scrollen", "scroll", ("input.pointer", {"action": "scroll", "x": 300, "y": 100, "dy": 50})),
-            ("mitten im Tastenkürzel", "key", ("input.key", {"keys": "ctrl+shift+F9"})),
-            ("mitten im Klick", "press", ("input.pointer", {"action": "click", "x": 300, "y": 100, "count": 3})),
-        ):
+        after = self.after
+        for name, kind, request in RUNNING:
             for attempt in range(3):
                 self.window.take()
                 client.send(request[0], **request[1])
@@ -362,13 +455,10 @@ class Test:
                 client.call("session.start")
                 self.in_front(client)
             last = max(t for t, _, _ in events) - at
-            downs = [d["key"].lower() for _, k, d in events if k == "key" and d["down"]]
-            ups = [d["key"].lower() for _, k, d in events if k == "key" and not d["down"]]
-            buttons = sum(k == "press" for _, k, _ in events) - sum(k == "release" for _, k, _ in events)
             # Die Eingabe muss sofort enden. Wie schnell GNOME danach die Freigabe schließt, hängt von der Last ab.
-            good = aborted and result["closed"] and last < 0.1 and sorted(downs) == sorted(ups) and buttons == 0
+            good = aborted and result["closed"] and last < 0.1 and not self.held(events)
             detail = f"Sitzung zu nach {result['kill_ms']} ms, letztes Ereignis nach {last * 1000:.0f} ms"
-            self.check(f"Not-Aus {name}", good and self.killed(client), detail if good else f"{detail}, {result}, abgebrochen {aborted}, {downs} {ups} {buttons}")
+            self.check(f"Not-Aus {name}", good and self.killed(client), detail if good else f"{detail}, {result}, abgebrochen {aborted}, {self.held(events)}")
             self.reset(client)
             client.call("session.start")
             self.in_front(client)

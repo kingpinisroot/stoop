@@ -2,6 +2,7 @@
 //! Aufgabe. Ohne Sitzung hält der Daemon nichts offen: keinen Strom, keinen Timer, kein Portal.
 
 use std::{
+    collections::HashSet,
     future::pending,
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +29,7 @@ use crate::{capture::differs, confirm};
 #[cfg(feature = "input")]
 use crate::{
     clipboard::Clipboard,
+    guard::{Guard, Stroke},
     input::{Button, Input},
 };
 use crate::{
@@ -46,10 +48,30 @@ pub struct Daemon {
     active: watch::Sender<Option<Arc<Active>>>,
     /// Aufbau und Abbau einer Sitzung schließen sich gegenseitig aus.
     lifecycle: Mutex<()>,
-    usage: std::sync::Mutex<(usize, Instant)>,
+    usage: std::sync::Mutex<Usage>,
+    /// `safety.cancel`: Verbindungen mit einer kleineren Nummer dürfen nichts mehr tun.
+    cancelled: watch::Sender<u64>,
+    #[cfg(feature = "input")]
+    guard: std::sync::Mutex<Guard>,
+}
+
+struct Usage {
+    next: u64,
+    /// Verbindungen, die eine Sitzung nutzen. Wer nur zusieht wie das Control Center, zählt nicht.
+    users: HashSet<u64>,
+    last: Instant,
+}
+
+/// Eine Verbindung zum Socket.
+#[derive(Clone)]
+pub struct Client {
+    id: u64,
+    daemon: Arc<Daemon>,
 }
 
 struct Active {
+    /// Nummer der Verbindung, die die Sitzung gestartet hat.
+    client: u64,
     portal: Portal,
     parts: Parts,
     /// Nur eine Eingabe gleichzeitig, auch bei mehreren Clients.
@@ -124,6 +146,13 @@ enum Pointer {
     },
 }
 
+/// Der Zustand, den der Client schon kennt.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Seen {
+    state: String,
+}
+
 #[cfg(feature = "input")]
 fn left() -> Button {
     Button::Left
@@ -173,46 +202,95 @@ fn a_minute() -> u64 {
     60_000
 }
 
+impl Client {
+    pub async fn handle(&self, method: &str, params: Value) -> Result<Value, Error> {
+        self.daemon.handle(self.id, method, params).await
+    }
+
+    /// Ab jetzt hängt eine Sitzung auch an dieser Verbindung, außer sie wurde abgebrochen.
+    pub fn uses_session(&self) {
+        let mut usage = self.daemon.usage.lock().unwrap();
+        if self.id >= *self.daemon.cancelled.borrow() {
+            usage.users.insert(self.id);
+        }
+    }
+
+    /// Die Verbindung ist getrennt. Aktionen, die noch laufen, halten die Sitzung nicht offen.
+    pub fn leave(&self) {
+        let mut usage = self.daemon.usage.lock().unwrap();
+        if usage.users.remove(&self.id) {
+            usage.last = Instant::now();
+        }
+    }
+}
+
 impl Daemon {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             kill: Kill::new(),
             active: watch::Sender::new(None),
             lifecycle: Mutex::new(()),
-            usage: std::sync::Mutex::new((0, Instant::now())),
+            usage: std::sync::Mutex::new(Usage { next: 1, users: HashSet::new(), last: Instant::now() }),
+            cancelled: watch::Sender::new(0),
+            #[cfg(feature = "input")]
+            guard: std::sync::Mutex::new(Guard::new(&std::env::var("HOME").unwrap_or_else(|_| "/root".into()))),
         })
     }
 
-    pub async fn handle(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, Error> {
+    pub fn client(self: &Arc<Self>) -> Client {
+        let mut usage = self.usage.lock().unwrap();
+        usage.next += 1;
+        Client { id: usage.next - 1, daemon: self.clone() }
+    }
+
+    async fn handle(self: &Arc<Self>, client: u64, method: &str, params: Value) -> Result<Value, Error> {
+        if method == "daemon.wait" {
+            return self.changed(args(params)?).await; // Zählt nicht als Nutzung.
+        }
         self.touch();
         let result = match method {
             "daemon.hello" | "daemon.status" => Ok(self.status()),
             "daemon.reset" => self.reset().await,
             "safety.kill" => self.kill_now("safety.kill").await,
-            "safety.confirm" => self.confirm(params).await,
-            "session.start" => self.start(args(params)?).await,
+            "safety.cancel" => self.cancel().await,
+            "safety.confirm" => self.confirm(client, params).await,
+            "session.start" => self.start(client, args(params)?).await,
+            // Sonst schlösse ein abgebrochener Agent beim Aufräumen die Sitzung seines Nachfolgers.
+            "session.stop" if client < *self.cancelled.borrow() => Err(cancelled_error()),
             "session.stop" => {
                 let start = Instant::now();
                 let stopped = self.stop(None).await;
                 Ok(json!({ "stopped": stopped, "close_ms": ms(start) }))
             }
-            "capture.screenshot" => self.screenshot(args(params)?).await,
-            "input.pointer" | "input.key" | "input.text" => self.input(method, params).await,
+            "capture.screenshot" => self.screenshot(client, args(params)?).await,
+            "input.pointer" | "input.key" | "input.text" => self.input(client, method, params).await,
             _ => Err(Error::new(-32601, format!("Unknown method {method}"))),
         };
         self.touch();
         result
     }
 
-    /// Meldet Verbindung und Trennung eines Clients.
-    pub fn client(&self, connected: bool) {
-        let mut usage = self.usage.lock().unwrap();
-        usage.0 = if connected { usage.0 + 1 } else { usage.0 - 1 };
-        usage.1 = Instant::now();
+    fn touch(&self) {
+        self.usage.lock().unwrap().last = Instant::now();
     }
 
-    fn touch(&self) {
-        self.usage.lock().unwrap().1 = Instant::now();
+    /// Antwortet, sobald der Zustand nicht mehr `state` ist. So braucht ein Zuschauer keinen Timer.
+    async fn changed(&self, Seen { state }: Seen) -> Result<Value, Error> {
+        let (mut kill, mut active) = (self.kill.watch(), self.active.subscribe());
+        loop {
+            // Während des Aufbaus und Abbaus gilt noch der alte Zustand.
+            let now = match (kill.borrow_and_update().is_some(), active.borrow_and_update().is_some()) {
+                (true, _) => "killed",
+                (_, true) => "active",
+                _ => "idle",
+            };
+            if now != state {
+                let mut status = self.status();
+                status["state"] = now.into(); // Nie `busy`, sonst fragte der Client sofort wieder.
+                return Ok(status);
+            }
+            tokio::select! { _ = kill.changed() => {}, _ = active.changed() => {} }
+        }
     }
 
     fn status(&self) -> Value {
@@ -247,6 +325,37 @@ impl Daemon {
         Ok(json!({ "state": "killed", "closed": closed, "kill_ms": ms(since) }))
     }
 
+    /// Bricht die laufende Aktion ab und schließt die Sitzung, ohne den Daemon zu sperren. Alle bisherigen
+    /// Verbindungen verlieren damit ihr Recht zu handeln. Der alte Agent kann also nicht weitermachen,
+    /// ein neuer sofort anfangen.
+    async fn cancel(&self) -> Result<Value, Error> {
+        let start = Instant::now();
+        let limit = {
+            let mut usage = self.usage.lock().unwrap();
+            self.cancelled.send_replace(usage.next);
+            usage.users.clear();
+            usage.next
+        };
+        // Ein Aufbau, der noch läuft, bricht von selbst ab.
+        drop(self.lifecycle.lock().await);
+        let old = self.active.borrow().clone().filter(|active| active.client < limit);
+        let stopped = match old {
+            Some(active) => self.stop(Some(&active)).await,
+            None => false,
+        };
+        Ok(json!({ "stopped": stopped, "cancel_ms": ms(start) }))
+    }
+
+    /// Wartet, bis dieser Client nichts mehr tun darf, und liefert den Grund.
+    async fn revoked(&self, client: u64) -> Error {
+        let mut cancelled = self.cancelled.subscribe();
+        tokio::select! {
+            biased;
+            _ = self.kill.wait() => self.killed(),
+            _ = cancelled.wait_for(|limit| client < *limit) => cancelled_error(),
+        }
+    }
+
     async fn reset(&self) -> Result<Value, Error> {
         let _busy = self.lifecycle.lock().await;
         if self.active.borrow().is_some() {
@@ -260,14 +369,20 @@ impl Daemon {
         Error::new(Error::KILLED, format!("Kill switch active ({}), continue with daemon.reset", self.kill.reason().unwrap_or_default()))
     }
 
-    fn session(&self) -> Result<Arc<Active>, Error> {
+    /// Ob dieser Client noch handeln darf.
+    fn allowed(&self, client: u64) -> Result<(), Error> {
         if self.kill.reason().is_some() {
             return Err(self.killed());
         }
+        if client < *self.cancelled.borrow() { Err(cancelled_error()) } else { Ok(()) }
+    }
+
+    fn session(&self, client: u64) -> Result<Arc<Active>, Error> {
+        self.allowed(client)?;
         self.active.borrow().clone().ok_or_else(|| Error::new(Error::NO_SESSION, "No session, call session.start first"))
     }
 
-    async fn start(self: &Arc<Self>, want: Want) -> Result<Value, Error> {
+    async fn start(self: &Arc<Self>, client: u64, want: Want) -> Result<Value, Error> {
         if (want.capture && !cfg!(feature = "capture")) || (want.input && !cfg!(feature = "input")) {
             return Err(disabled());
         }
@@ -275,9 +390,7 @@ impl Daemon {
             return Err(Error::new(-32602, "capture or input must be true"));
         }
         let _busy = self.lifecycle.lock().await;
-        if self.kill.reason().is_some() {
-            return Err(self.killed());
-        }
+        self.allowed(client)?;
         if self.active.borrow().is_some() {
             return Err(Error::new(Error::BUSY, "A session is already running"));
         }
@@ -286,7 +399,7 @@ impl Daemon {
         let portal = Portal::open(want).await?;
         let ready = tokio::select! {
             biased;
-            _ = self.kill.wait() => Err(self.killed()),
+            why = self.revoked(client) => Err(why),
             ready = portal.connect(want, &self.kill, start) => ready,
         };
         let (parts, info) = match ready {
@@ -296,7 +409,7 @@ impl Daemon {
                 return Err(e);
             }
         };
-        let active = Arc::new(Active { portal, parts, turn: Mutex::new(()), acted: Default::default() });
+        let active = Arc::new(Active { client, portal, parts, turn: Mutex::new(()), acted: Default::default() });
         self.touch();
         self.active.send_replace(Some(active.clone()));
         tokio::spawn(self.clone().supervise(active));
@@ -333,8 +446,11 @@ impl Daemon {
     async fn unused(&self) {
         loop {
             sleep(Duration::from_secs(1)).await;
-            let (clients, last) = *self.usage.lock().unwrap();
-            if last.elapsed() > if clients == 0 { IDLE_WITHOUT_CLIENT } else { IDLE_WITHOUT_REQUEST } {
+            let (alone, last) = {
+                let usage = self.usage.lock().unwrap();
+                (usage.users.is_empty(), usage.last)
+            };
+            if last.elapsed() > if alone { IDLE_WITHOUT_CLIENT } else { IDLE_WITHOUT_REQUEST } {
                 return;
             }
         }
@@ -362,17 +478,20 @@ impl Daemon {
     }
 
     #[cfg(feature = "capture")]
-    async fn screenshot(&self, p: Screenshot) -> Result<Value, Error> {
+    async fn screenshot(&self, client: u64, p: Screenshot) -> Result<Value, Error> {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        let active = self.session()?;
+        let active = self.session(client)?;
         let capture = active.parts.capture.as_ref().ok_or_else(|| Error::new(Error::CAPTURE, "This session runs without capture"))?;
         let start = Instant::now();
         let millis = Duration::from_millis;
         let wait = Wait { calm: millis(p.calm_ms), react: millis(p.react_ms), max: millis(p.timeout_ms) };
         let acted = active.acted.lock().unwrap().take();
-        let shot = capture.frame(acted, &wait).await;
-        let (frame, settled) =
-            shot.map_err(|e| if self.kill.reason().is_some() { self.killed() } else { Error::new(Error::CAPTURE, e) })?;
+        let shot = tokio::select! {
+            biased;
+            why = self.revoked(client) => return Err(why),
+            shot = capture.frame(acted, &wait) => shot,
+        };
+        let (frame, settled) = shot.map_err(|e| Error::new(Error::CAPTURE, e))?;
         let (capture_ms, encoding) = (ms(start), Instant::now());
         let (width, height) = (frame.width, frame.height);
         let data = tokio::task::spawn_blocking(move || frame.jpeg(85).map(|jpeg| STANDARD.encode(jpeg))).await;
@@ -384,14 +503,14 @@ impl Daemon {
     }
 
     #[cfg(not(feature = "capture"))]
-    async fn screenshot(&self, p: Screenshot) -> Result<Value, Error> {
-        let _ = (p.calm_ms, p.react_ms, p.timeout_ms);
+    async fn screenshot(&self, client: u64, p: Screenshot) -> Result<Value, Error> {
+        let _ = (client, p.calm_ms, p.react_ms, p.timeout_ms);
         Err(disabled())
     }
 
     #[cfg(feature = "input")]
-    async fn input(&self, method: &str, params: Value) -> Result<Value, Error> {
-        let active = self.session()?;
+    async fn input(&self, client: u64, method: &str, params: Value) -> Result<Value, Error> {
+        let active = self.session(client)?;
         let parts = &active.parts;
         let input = parts.input.as_ref().ok_or_else(|| Error::new(Error::INPUT, "This session runs without input"))?;
         let _turn = active.turn.lock().await;
@@ -417,7 +536,21 @@ impl Daemon {
                         input.scroll(x, y, dx, dy).await
                     }
                 },
-                "input.key" => input.chord(&args::<Keys>(params)?.keys).await,
+                "input.key" => {
+                    let Keys { keys } = args(params)?;
+                    let strokes = input.strokes(&keys).map_err(|e| Error::new(Error::INPUT, e))?;
+                    // Bis zum Tastendruck darf niemand die geprüfte Zwischenablage austauschen.
+                    let mut _held = None;
+                    if strokes.contains(&Stroke::Paste)
+                        && let Some(clipboard) = parts.clipboard.as_ref()
+                    {
+                        let (held, text) = clipboard.text().await.map_err(|e| Error::new(Error::BLOCKED, e))?;
+                        self.check(|guard| guard.text(&text))?;
+                        _held = Some(held);
+                    }
+                    self.check(|guard| strokes.iter().try_for_each(|stroke| guard.stroke(*stroke)))?;
+                    input.chord(&keys).await
+                }
                 _ => {
                     let Text { text, paste_keys } = args(params)?;
                     if text.is_empty() {
@@ -426,6 +559,11 @@ impl Daemon {
                     let clipboard = parts.clipboard.as_ref();
                     let clipboard =
                         clipboard.ok_or_else(|| Error::new(Error::INPUT, "Clipboard access was not allowed in the GNOME dialog"))?;
+                    let strokes = input.strokes(&paste_keys).map_err(|e| Error::new(Error::INPUT, e))?;
+                    self.check(|guard| {
+                        guard.text(&text)?;
+                        strokes.iter().try_for_each(|stroke| guard.stroke(*stroke))
+                    })?;
                     clipboard.paste(&text, &paste_keys, input).await.map(|pasted| {
                         result = json!({ "delivered": pasted.delivered, "clipboard_lost": pasted.lost });
                     })
@@ -436,7 +574,7 @@ impl Daemon {
         // Beim Not-Aus fällt `action` mitten im Ablauf weg und lässt dabei alle Tasten los.
         tokio::select! {
             biased;
-            _ = self.kill.wait() => return Err(self.killed()),
+            why = self.revoked(client) => return Err(why),
             done = action => done?,
         }
         *active.acted.lock().unwrap() = Some(Instant::now());
@@ -444,8 +582,14 @@ impl Daemon {
         Ok(result)
     }
 
+    #[cfg(feature = "input")]
+    fn check(&self, look: impl FnOnce(&mut Guard) -> Result<(), &'static str>) -> Result<(), Error> {
+        look(&mut self.guard.lock().unwrap())
+            .map_err(|why| Error::new(Error::BLOCKED, format!("Blocked by the hard guard: {why}. The guard cannot be turned off.")))
+    }
+
     #[cfg(not(feature = "input"))]
-    async fn input(&self, _: &str, _: Value) -> Result<Value, Error> {
+    async fn input(&self, _: u64, _: &str, _: Value) -> Result<Value, Error> {
         Err(disabled())
     }
 
@@ -455,9 +599,9 @@ impl Daemon {
     /// `changed` heißt: Am Zielpunkt ist nach der Antwort etwas anderes zu sehen als bei der Frage.
     /// Das passiert leicht, denn der Klick auf die Meldung schließt zum Beispiel offene Menüs.
     #[cfg(all(feature = "capture", feature = "input"))]
-    async fn confirm(&self, params: Value) -> Result<Value, Error> {
+    async fn confirm(&self, client: u64, params: Value) -> Result<Value, Error> {
         let Confirm { title, text, at, timeout_ms } = args(params)?;
-        let active = self.session()?;
+        let active = self.session(client)?;
         let Parts { capture: Some(capture), input: Some(input), .. } = &active.parts else {
             return Err(Error::new(Error::INPUT, "Approvals need a session with capture and input"));
         };
@@ -487,13 +631,13 @@ impl Daemon {
             Ok(json!({ "allowed": allowed, "changed": changed }))
         };
         let result = asked.await;
-        // Not-Aus oder Sitzungsende während der Frage gehen jeder Antwort vor.
-        self.session()?;
+        // Not-Aus, Abbruch oder Sitzungsende während der Frage gehen jeder Antwort vor.
+        self.session(client)?;
         result
     }
 
     #[cfg(not(all(feature = "capture", feature = "input")))]
-    async fn confirm(&self, _: Value) -> Result<Value, Error> {
+    async fn confirm(&self, _: u64, _: Value) -> Result<Value, Error> {
         Err(disabled())
     }
 }
@@ -709,6 +853,10 @@ fn is_same(now: &Option<Arc<Active>>, active: &Arc<Active>) -> bool {
 /// Millisekunden mit einer Nachkommastelle.
 fn ms(since: Instant) -> Value {
     json!((since.elapsed().as_secs_f64() * 10_000.0).round() / 10.0)
+}
+
+fn cancelled_error() -> Error {
+    Error::new(Error::CANCELLED, "This run was cancelled. A new connection can start a new one")
 }
 
 fn disabled() -> Error {

@@ -34,6 +34,10 @@ impl Kill {
         self.0.borrow().as_ref().map(|(_, at)| *at)
     }
 
+    pub fn watch(&self) -> watch::Receiver<Option<(String, Instant)>> {
+        self.0.subscribe()
+    }
+
     pub async fn wait(&self) {
         let _ = self.0.subscribe().wait_for(Option::is_some).await;
     }

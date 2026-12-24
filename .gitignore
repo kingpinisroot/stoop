@@ -15,4 +15,5 @@ results/
 *.jsonl
 *.png
 *.jpg
+*.wav
 bench/targets.json

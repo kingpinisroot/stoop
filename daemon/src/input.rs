@@ -28,7 +28,7 @@ use tokio::{
 };
 use xkbcommon::xkb;
 
-use crate::log;
+use crate::{guard::Stroke, log};
 
 const HOLD: Duration = Duration::from_millis(20);
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(60);
@@ -138,6 +138,13 @@ impl Input {
         }
         sleep(HOLD).await;
         action.release_all()
+    }
+
+    /// Was ein Tastenkürzel am getippten Text ändert, für [`crate::guard::Guard`].
+    pub fn strokes(&self, chord: &str) -> Result<Vec<Stroke>, String> {
+        let seat = self.seat.borrow();
+        let (_, keys) = seat.keyboard.as_ref().ok_or("the keyboard is not available right now")?;
+        keys.strokes(chord, seat.layout)
     }
 
     /// Kehrt zurück, sobald GNOME die Verbindung beendet hat.
@@ -304,7 +311,13 @@ fn forget(seat: &watch::Sender<Seat>, gone: &Device) {
 
 /// Welche Taste welches Zeichen liefert, aus dem Tastaturlayout, das Mutter mitschickt.
 /// Feste Tastencodes wären falsch: Auf einer deutschen Tastatur sind Y und Z vertauscht.
-struct Keys(HashMap<(u32, u32), Key>);
+#[derive(Default)]
+struct Keys {
+    /// Layout und Zeichen
+    keys: HashMap<(u32, u32), Key>,
+    /// Umgekehrt: was Layout, Taste und Umschalttaste ergeben
+    symbols: HashMap<(u32, u32, bool), xkb::Keysym>,
+}
 
 #[derive(Clone, Copy)]
 struct Key {
@@ -325,7 +338,7 @@ impl Keys {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let map = xkb::Keymap::new_from_string(&context, text, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS)?;
         let shift = 1 << map.mod_get_index(xkb::MOD_NAME_SHIFT);
-        let mut keys = HashMap::new();
+        let mut this = Self::default();
         // Ebene 0 zuerst: Zeichen ohne Umschalttaste haben Vorrang.
         for level in 0..2 {
             for raw in map.min_keycode().raw()..=map.max_keycode().raw() {
@@ -342,12 +355,13 @@ impl Keys {
                         continue;
                     }
                     for symbol in map.key_get_syms_by_level(key, layout, level) {
-                        keys.entry((layout, symbol.raw())).or_insert(Key { code, shift: level == 1 });
+                        this.keys.entry((layout, symbol.raw())).or_insert(Key { code, shift: level == 1 });
+                        this.symbols.entry((layout, code, level == 1)).or_insert(*symbol);
                     }
                 }
             }
         }
-        Some(Self(keys))
+        Some(this)
     }
 
     /// Tastencodes in der Reihenfolge, in der sie gedrückt werden.
@@ -358,7 +372,7 @@ impl Keys {
         };
         let names: Vec<&str> = modifiers.split('+').filter(|m| !m.is_empty()).chain([key]).map(str::trim).collect();
         let find = |symbol: xkb::Keysym, name: &str| {
-            self.0
+            self.keys
                 .get(&(layout, symbol.raw()))
                 .copied()
                 .ok_or_else(|| format!("key {name:?} cannot be pressed directly on this keyboard layout"))
@@ -379,6 +393,65 @@ impl Keys {
             codes.push(key.code);
         }
         Ok(codes)
+    }
+
+    /// Geht die Tasten durch, wie sie gedrückt werden. Auch `r+m` tippt nämlich zwei Buchstaben.
+    fn strokes(&self, chord: &str, layout: u32) -> Result<Vec<Stroke>, String> {
+        use xkb::Keysym as K;
+        let (mut shift, mut ctrl, mut alt, mut hidden) = (false, false, false, false);
+        let mut strokes = Vec::new();
+        for code in self.chord(chord, layout)? {
+            let plain = self.symbols.get(&(layout, code, false)).copied().unwrap_or(K::NoSymbol);
+            let typed = self.symbols.get(&(layout, code, shift)).copied().unwrap_or(plain);
+            strokes.push(match plain {
+                K::Shift_L | K::Shift_R => {
+                    shift = true;
+                    Stroke::Other
+                }
+                K::Control_L | K::Control_R => {
+                    ctrl = true;
+                    Stroke::Other
+                }
+                K::Alt_L | K::Alt_R | K::Meta_L | K::Meta_R | K::Super_L | K::Super_R | K::Hyper_L | K::Hyper_R => {
+                    alt = true;
+                    Stroke::Other
+                }
+                K::ISO_Level3_Shift | K::ISO_Level5_Shift | K::Mode_switch | K::Multi_key => {
+                    hidden = true;
+                    Stroke::Other
+                }
+                K::Return | K::KP_Enter | K::ISO_Enter if ctrl || alt || shift => Stroke::Char('\n'),
+                K::Return | K::KP_Enter | K::ISO_Enter => Stroke::Enter,
+                K::BackSpace if ctrl || alt => Stroke::Word,
+                K::w if ctrl => Stroke::Word,
+                K::BackSpace => Stroke::Back,
+                K::h if ctrl => Stroke::Back,
+                K::Delete | K::KP_Delete => Stroke::Delete,
+                K::d if ctrl => Stroke::Delete,
+                K::Tab if !ctrl && !alt && !shift => Stroke::Tab,
+                K::i if ctrl => Stroke::Tab,
+                K::Insert | K::KP_Insert if shift => Stroke::Paste,
+                K::XF86_Paste => Stroke::Paste,
+                K::v if ctrl => Stroke::Paste,
+                // GNOME fragt danach nach der Nummer eines Unicode-Zeichens.
+                K::u if ctrl && shift => Stroke::Hidden,
+                _ if ctrl || alt => Stroke::Other,
+                _ => match typed.key_char() {
+                    // Mit Feststelltaste käme der andere Buchstabe heraus, für den Riegel zählt der gefährliche.
+                    Some(c) if !c.is_control() => {
+                        if hidden {
+                            Stroke::Hidden
+                        } else {
+                            Stroke::Char(c.to_ascii_lowercase())
+                        }
+                    }
+                    // Tote Tasten setzen sich erst mit der nächsten zu einem Zeichen zusammen.
+                    _ if (0xfe50..=0xfe93).contains(&typed.raw()) => Stroke::Hidden,
+                    _ => Stroke::Other,
+                },
+            });
+        }
+        Ok(strokes)
     }
 }
 
@@ -441,5 +514,41 @@ mod tests {
         assert_eq!(codes("PageDown").unwrap(), [109]);
         assert!(codes("ctrl+quatsch").is_err());
         assert!(codes("").is_err());
+    }
+
+    #[test]
+    fn strokes_for_the_guard() {
+        let keys = german();
+        let last = |chord| *keys.strokes(chord, 0).unwrap().last().unwrap();
+        for (chord, stroke) in [
+            ("a", Stroke::Char('a')),
+            ("R", Stroke::Char('r')),
+            ("/", Stroke::Char('/')),
+            ("shift+7", Stroke::Char('/')),
+            ("shift+minus", Stroke::Char('_')),
+            ("space", Stroke::Char(' ')),
+            ("KP_Divide", Stroke::Char('/')),
+            ("Enter", Stroke::Enter),
+            ("KP_Enter", Stroke::Enter),
+            ("shift+Enter", Stroke::Char('\n')),
+            ("BackSpace", Stroke::Back),
+            ("ctrl+h", Stroke::Back),
+            ("alt+BackSpace", Stroke::Word),
+            ("ctrl+w", Stroke::Word),
+            ("Delete", Stroke::Delete),
+            ("Tab", Stroke::Tab),
+            ("alt+Tab", Stroke::Other),
+            ("ctrl+v", Stroke::Paste),
+            ("ctrl+shift+v", Stroke::Paste),
+            ("shift+Insert", Stroke::Paste),
+            ("ctrl+shift+u", Stroke::Hidden),
+            ("ISO_Level3_Shift+q", Stroke::Hidden),
+            ("ctrl+c", Stroke::Other),
+            ("Left", Stroke::Other),
+            ("F5", Stroke::Other),
+        ] {
+            assert_eq!(last(chord), stroke, "{chord}");
+        }
+        assert_eq!(keys.strokes("r+m", 0).unwrap(), [Stroke::Char('r'), Stroke::Char('m')]);
     }
 }

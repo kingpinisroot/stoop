@@ -8,6 +8,8 @@ mod clipboard;
 #[cfg(all(feature = "capture", feature = "input"))]
 mod confirm;
 #[cfg(feature = "input")]
+mod guard;
+#[cfg(feature = "input")]
 mod input;
 mod kill;
 mod rpc;

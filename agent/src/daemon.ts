@@ -7,6 +7,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 export const NO_SESSION = -32001;
 export const KILLED = -32006;
+export const CANCELLED = -32008;
+export const BLOCKED = -32009;
 
 export type Status = { state: "idle" | "busy" | "active" | "killed"; killed_by: string | null };
 export type Shot = { mime: string; data: string; width: number; height: number; calm: boolean; capture_ms: number; encode_ms: number };
@@ -73,7 +75,7 @@ export async function openDaemon(log: string): Promise<{ daemon: Daemon; close: 
 
   // Aus dem Quellcode gestartet gilt der eigene Build, sonst der installierte.
   const source = import.meta.filename.endsWith(".ts");
-  const binary = source ? join(import.meta.dirname, "../../daemon/target/release/stoopd") : "stoopd";
+  const binary = source ? join(import.meta.dirname, "../../target/release/stoopd") : "stoopd";
   const out = openSync(log, "w", 0o600);
   // Nicht `detached`: So erreicht Ctrl+C im Terminal den Daemon auch dann, wenn der Agent hängt.
   const child = spawn(binary, { stdio: ["ignore", "ignore", out] });
@@ -86,6 +88,6 @@ export async function openDaemon(log: string): Promise<{ daemon: Daemon; close: 
     await sleep(30);
   }
   child.kill();
-  if (missing) throw new Error(`stoopd is missing. Run this first: ${source ? "cd daemon && cargo build --release" : "cargo install stoopd"}`);
+  if (missing) throw new Error(`stoopd is missing. Run this first: ${source ? "cargo build --release -p stoopd" : "cargo install stoopd"}`);
   throw new Error(`stoopd does not start, see ${log}`);
 }

@@ -1,16 +1,19 @@
 //! JSON-RPC 2.0 über einen Unix-Socket, ein JSON-Objekt pro Zeile.
 
-use std::{io, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 
-use crate::{log, session::Daemon};
+use crate::{
+    log,
+    session::{Client, Daemon},
+};
 
 const MAX_LINE: u64 = 1024 * 1024;
 
@@ -29,6 +32,8 @@ impl Error {
     pub const INPUT: i64 = -32005;
     pub const KILLED: i64 = -32006;
     pub const BUSY: i64 = -32007;
+    pub const CANCELLED: i64 = -32008;
+    pub const BLOCKED: i64 = -32009;
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         Self { code, message: message.into() }
@@ -49,8 +54,9 @@ pub fn args<T: DeserializeOwned>(params: Value) -> Result<T, Error> {
     serde_json::from_value(params).map_err(|e| Error::new(-32602, e.to_string()))
 }
 
-pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) -> io::Result<()> {
-    daemon.client(true);
+pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) {
+    let client = daemon.client();
+    drop(daemon);
     let (read, mut write) = stream.into_split();
     let (out, mut outbox) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
@@ -66,18 +72,20 @@ pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) -> io::Result<()> {
     // damit der Not-Aus auch während einer laufenden Aktion sofort greift.
     let (queue, mut actions) = mpsc::unbounded_channel::<Request>();
     let worker = tokio::spawn({
-        let (daemon, out) = (daemon.clone(), out.clone());
+        let (client, out) = (client.clone(), out.clone());
         async move {
             while let Some(request) = actions.recv().await {
-                answer(&daemon, request, &out).await;
+                answer(&client, request, &out).await;
             }
         }
     });
 
+    // Endet mit der Verbindung und damit auch ein offenes `daemon.wait`.
+    let connected = watch::Sender::new(());
     let mut reader = BufReader::new(read);
     loop {
         let mut line = Vec::new();
-        if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line).await? == 0 {
+        if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
             break;
         }
         if line.last() != Some(&b'\n') && line.len() as u64 == MAX_LINE {
@@ -104,22 +112,25 @@ pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) -> io::Result<()> {
             }
         };
         if request.method.starts_with("daemon.") || request.method.starts_with("safety.") {
-            let (daemon, out) = (daemon.clone(), out.clone());
-            tokio::spawn(async move { answer(&daemon, request, &out).await });
+            let (client, out, mut gone) = (client.clone(), out.clone(), connected.subscribe());
+            let waits = request.method == "daemon.wait";
+            tokio::spawn(async move {
+                tokio::select! { _ = answer(&client, request, &out) => {}, _ = gone.changed(), if waits => {} }
+            });
         } else {
+            client.uses_session();
             let _ = queue.send(request);
         }
     }
-    daemon.client(false);
-    drop((queue, out));
+    client.leave();
+    drop((queue, out, connected));
     let _ = worker.await;
     let _ = writer.await;
-    Ok(())
 }
 
-async fn answer(daemon: &Arc<Daemon>, request: Request, out: &mpsc::UnboundedSender<String>) {
+async fn answer(client: &Client, request: Request, out: &mpsc::UnboundedSender<String>) {
     let start = Instant::now();
-    let result = daemon.handle(&request.method, request.params).await;
+    let result = client.handle(&request.method, request.params).await;
     let ms = start.elapsed().as_millis();
     match &result {
         Ok(value) => log!("{} ok {ms} ms{}", request.method, timings(value)),
@@ -148,9 +159,9 @@ mod tests {
 
     use super::*;
 
-    struct Client(tokio::io::WriteHalf<UnixStream>, Lines<BufReader<tokio::io::ReadHalf<UnixStream>>>);
+    struct Peer(tokio::io::WriteHalf<UnixStream>, Lines<BufReader<tokio::io::ReadHalf<UnixStream>>>);
 
-    impl Client {
+    impl Peer {
         fn new(daemon: &Arc<Daemon>) -> Self {
             let (ours, theirs) = UnixStream::pair().unwrap();
             tokio::spawn(serve(theirs, daemon.clone()));
@@ -170,7 +181,7 @@ mod tests {
 
     #[tokio::test]
     async fn protocol_errors() {
-        let mut c = Client::new(&Daemon::new());
+        let mut c = Peer::new(&Daemon::new());
         let hello = c.call("daemon.hello", json!({})).await;
         assert_eq!((&hello["id"], &hello["result"]["state"]), (&json!(7), &json!("idle")));
         assert_eq!(c.call("quatsch", Value::Null).await["error"]["code"], -32601);
@@ -186,7 +197,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_line_ends_connection() {
-        let mut c = Client::new(&Daemon::new());
+        let mut c = Peer::new(&Daemon::new());
         assert_eq!(c.raw(&"x".repeat(MAX_LINE as usize + 1)).await["error"]["code"], -32600);
         assert!(c.1.next_line().await.is_ok_and(|line| line.is_none()));
     }
@@ -194,7 +205,7 @@ mod tests {
     #[tokio::test]
     async fn kill_locks_until_reset() {
         let daemon = Daemon::new();
-        let (mut a, mut b) = (Client::new(&daemon), Client::new(&daemon));
+        let (mut a, mut b) = (Peer::new(&daemon), Peer::new(&daemon));
         let killed = a.call("safety.kill", Value::Null).await;
         assert_eq!((&killed["result"]["state"], &killed["result"]["closed"]), (&json!("killed"), &json!(true)));
         for method in ["session.start", "capture.screenshot"] {
@@ -203,5 +214,43 @@ mod tests {
         assert_eq!(b.call("daemon.status", Value::Null).await["result"]["killed_by"], "safety.kill");
         assert_eq!(b.call("daemon.reset", Value::Null).await["result"]["state"], "idle");
         assert_eq!(b.call("capture.screenshot", json!({})).await["error"]["code"], Error::NO_SESSION);
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_old_connections_only() {
+        let daemon = Daemon::new();
+        let (mut agent, mut center) = (Peer::new(&daemon), Peer::new(&daemon));
+        assert_eq!(agent.call("capture.screenshot", json!({})).await["error"]["code"], Error::NO_SESSION);
+        assert_eq!(center.call("safety.cancel", Value::Null).await["result"]["stopped"], false);
+        for method in ["session.start", "session.stop", "capture.screenshot", "safety.confirm"] {
+            let params = if method == "safety.confirm" { json!({ "title": "", "text": "" }) } else { json!({}) };
+            assert_eq!(agent.call(method, params).await["error"]["code"], Error::CANCELLED, "{method}");
+        }
+        // Kein Schloss: Der nächste Agent darf sofort.
+        assert_eq!(center.call("daemon.status", Value::Null).await["result"]["state"], "idle");
+        assert_eq!(Peer::new(&daemon).call("capture.screenshot", json!({})).await["error"]["code"], Error::NO_SESSION);
+        // Der Not-Aus gilt für alle und geht vor.
+        center.call("safety.kill", Value::Null).await;
+        assert_eq!(agent.call("capture.screenshot", json!({})).await["error"]["code"], Error::KILLED);
+    }
+
+    #[tokio::test]
+    async fn wait_reports_changes_and_ends_with_the_connection() {
+        let daemon = Daemon::new();
+        let (mut a, mut b) = (Peer::new(&daemon), Peer::new(&daemon));
+        // Der Zustand ist schon ein anderer: sofortige Antwort.
+        assert_eq!(a.call("daemon.wait", json!({ "state": "killed" })).await["result"]["state"], "idle");
+        let waiting = tokio::spawn(async move { a.call("daemon.wait", json!({ "state": "idle" })).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        b.call("safety.kill", Value::Null).await;
+        assert_eq!(waiting.await.unwrap()["result"]["killed_by"], "safety.kill");
+
+        let mut c = Peer::new(&daemon);
+        c.0.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon.wait\",\"params\":{\"state\":\"killed\"}}\n").await.unwrap();
+        c.0.shutdown().await.unwrap();
+        // Ohne das Ende von `daemon.wait` bliebe die Verbindung für immer offen.
+        let end = tokio::time::timeout(std::time::Duration::from_secs(2), c.1.next_line()).await;
+        assert!(end.expect("the connection stays open").unwrap().is_none());
     }
 }

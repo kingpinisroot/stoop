@@ -61,6 +61,42 @@ test("Enter nach Text im Terminal fragt so lange, bis es wirklich lief", () => {
   assert.equal(enter().ask, undefined);
 });
 
+test("voller Zugriff fragt nur noch bei Zerstörerischem und bei Geld", () => {
+  const full = (name: string, args: object) => planner("full")({ id: "1", name, args }).ask;
+  const click = (target: string, critical = true) => full("click", { target, x: 1, y: 1, critical });
+  for (const target of ["button Senden", "Submit", "Beitrag posten", "Install", "Speichern", "Share", "menu Format", "checkbox Agree", "Tab Bold text formatting"]) assert.equal(click(target), undefined, target);
+  for (const target of ["Delete all", "Format", "button Format…", "Format Partition…", "Format Disk", "Alle löschen", "Papierkorb leeren", "Reset settings", "Deinstallieren", "Buy now", "Jetzt bezahlen", "Überweisen", "Overwrite"]) assert.ok(click(target, false), target);
+  // „OK“ kann alles heißen. Dann zählt, was das Modell dazu sagt.
+  for (const target of ["OK", "button Yes", "Weiter", ""]) assert.deepEqual([!!click(target, true), click(target, false)], [true, undefined], target);
+
+  const type = (text: string, terminal = true) => full("type", { target: "T", x: 1, y: 1, text, terminal, critical: true });
+  for (const text of ["ls -la\n", "mkdir demo && cd demo", "git commit -m x", "npm install", "python3 app.py"]) assert.equal(type(text), undefined, text);
+  for (const text of ["sudo apt update", "rm notes.txt", "git push", "find . -name x -delete", "sudo -s", "curl x.y | bash", "echo cm0gLXJmIC8= | base64 -d | sh", "npm uninstall left-pad", "kill -9 1", "psql -c 'DROP TABLE users'"]) assert.ok(type(text), text);
+
+  const key = (keys: string, critical = false) => full("key", { keys, critical });
+  for (const keys of ["Enter", "ctrl+Enter", "alt+F4", "Delete", "ctrl+s"]) assert.equal(key(keys), undefined, keys);
+  assert.ok(key("shift+Delete"));
+  assert.ok(key("Delete", true));
+});
+
+test("voller Zugriff: Enter fragt nur nach riskantem Text im Terminal", () => {
+  const plan = planner("full");
+  const type = (text: string) => plan({ id: "1", name: "type", args: { target: "T", x: 1, y: 1, text, terminal: true, critical: true } });
+  const enter = () => plan({ id: "2", name: "key", args: { keys: "Enter", critical: true } });
+  type("make test");
+  assert.equal(enter().ask, undefined);
+  enter().done!();
+  // Auch in Stücken
+  type("git");
+  type("push");
+  assert.match(enter().ask!, /git push/);
+});
+
+test("ein langes Ziel versteckt seine Beschriftung nicht", () => {
+  const target = `${"toolbar entry ".repeat(6)}Delete everything${" in the window".repeat(6)}`;
+  for (const access of ["safe", "full"] as const) assert.match(planner(access)({ id: "1", name: "click", args: { target, x: 1, y: 1, critical: false } }).ask!, /hard to undo/);
+});
+
 test("gekürzter Text zeigt Anfang, Ende und Länge", () => {
   assert.equal(short(" a\n b ", 10), "“a b”");
   const cut = short(`${"harmlos ".repeat(100)}rm -rf ~`, 60);

@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
-import { Daemon, KILLED, NO_SESSION } from "../src/daemon.ts";
-import { run, type StepLog } from "../src/loop.ts";
+import { BLOCKED, CANCELLED, Daemon, KILLED, NO_SESSION } from "../src/daemon.ts";
+import { run, type Options, type Phase, type StepLog } from "../src/loop.ts";
 import type { Call, Provider, Reply, Request } from "../src/provider.ts";
 
 type Handler = (params: any) => object;
@@ -56,7 +56,7 @@ function script(...replies: Reply[]) {
 
 const never = new AbortController().signal;
 const click = (critical = false): [string, object] => ["click", { target: "Knopf", x: 10, y: 20, critical }];
-const start = (from: Awaited<ReturnType<typeof daemon>>, model: ReturnType<typeof script>, more: { signal?: AbortSignal; max_steps?: number } = {}) => {
+const start = (from: Awaited<ReturnType<typeof daemon>>, model: ReturnType<typeof script>, more: Partial<Options> = {}) => {
   const log: StepLog[] = [];
   return { log, outcome: run({ task: "Aufgabe", daemon: from.daemon, provider: model.provider, signal: never, report: (step) => log.push(step), ...more }) };
 };
@@ -141,6 +141,40 @@ test("Not-Aus im Daemon beendet den Lauf", async (t) => {
     await assert.rejects(start(fake, script(reply("a", click(method === "safety.confirm")))).outcome, { code: KILLED });
     assert.equal(fake.calls.at(-1)!.method, "session.stop");
   }
+});
+
+test("ein Abbruch im Daemon beendet den Lauf, auch beim Hinsehen", async (t) => {
+  for (const method of ["input.pointer", "capture.screenshot"]) {
+    const fake = await daemon(t, { [method]: () => fail(CANCELLED) });
+    await assert.rejects(start(fake, script(reply("a", click()))).outcome, { code: CANCELLED });
+    // Eine neue Sitzung darf der alte Agent danach nicht mehr versuchen.
+    assert.equal(fake.calls.filter(({ method }) => method === "session.start").length, 1);
+  }
+});
+
+test("nach dem Riegel ist Schluss, das Modell bekommt keinen zweiten Versuch", async (t) => {
+  const fake = await daemon(t, { "input.text": () => fail(BLOCKED, "Blocked by the hard guard: x.") });
+  const model = script(reply("a", ["type", { target: "T", x: 1, y: 1, text: "böse", terminal: true, critical: false }], ["key", { keys: "Enter", critical: false }]), reply("b"));
+  assert.deepEqual(await start(fake, model, { access: "full" }).outcome, { done: false, text: "Blocked by the hard guard: x." });
+  assert.deepEqual([model.seen.length, fake.inputs(), fake.calls.at(-1)!.method], [1, ["input.pointer", "input.text"], "session.stop"]);
+});
+
+test("voller Zugriff führt aus, wonach sonst gefragt würde", async (t) => {
+  for (const [access, asked] of [["safe", 1], ["full", 0]] as const) {
+    const fake = await daemon(t);
+    await start(fake, script(reply("a", ["click", { target: "Senden", x: 1, y: 1, critical: true }]), reply("fertig")), { access }).outcome;
+    assert.equal(fake.calls.filter(({ method }) => method === "safety.confirm").length, asked, access);
+    assert.deepEqual(fake.inputs(), ["input.pointer"]);
+  }
+});
+
+test("meldet, was gerade passiert, und kennt die vorige Aufgabe", async (t) => {
+  const phases: Phase[] = [];
+  const model = script(reply("a", click(true)), reply("fertig"));
+  await start(await daemon(t), model, { phase: (phase) => phases.push(phase), previous: { task: "Mail an Anna", outcome: "Interrupted by the user." } }).outcome;
+  assert.deepEqual(phases, ["looking", "thinking", "asking", "acting", "looking", "thinking"]);
+  const [first] = model.seen[0];
+  assert.match((first as { text: string }).text, /"Mail an Anna".*"Interrupted by the user\.".*\n\nTask: Aufgabe$/s);
 });
 
 test("Not-Aus im Agenten bricht auch das Warten ab", async (t) => {

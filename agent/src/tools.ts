@@ -1,6 +1,9 @@
 // Werkzeuge für das Modell und die festen Regeln, wann vorher ein Mensch gefragt wird.
 import type { Call, Tool } from "./provider.ts";
 
+/** `safe` fragt bei allem Kritischen. `full` fragt nur noch bei Zerstörerischem und bei Geld. */
+export type Access = "safe" | "full";
+
 /** Ein geprüfter Aufruf. Mit `error` war er unbrauchbar, der Text geht dann an das Modell. */
 export type Step = {
   /** Für Menschen, im Terminal und in der Rückfrage. */
@@ -63,22 +66,41 @@ const CLICKS: Record<string, [string, string, number]> = {
 };
 const WHEEL: Record<string, [number, number]> = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
 
-/** Beschriftungen, bei denen immer gefragt wird. Das Modell stuft solche Klicks nicht zuverlässig als kritisch ein. */
-const TARGETS = new RegExp([
-  /löschen|entfernen|papierkorb|leeren|verwerfen|überschreiben|zurücksetzen|formatieren|kündigen|installieren/,
-  /senden\b|schicken\b|einreichen|veröffentlichen|freigeben|bestellen|bezahlen|überweisen|\b(posten|teilen|kaufen|buchen)\b/,
-  /\b(delete|remove|erase|trash|discard|overwrite|reset|send|submit|publish|share|buy|purchase|order|pay|checkout|(un)?install)\b/,
-].map((part) => part.source).join("|"), "i");
+const any = (...parts: RegExp[]) => new RegExp(parts.map((part) => part.source).join("|"), "i");
+
+/** Beschriftungen, bei denen auch mit vollem Zugriff gefragt wird: Es geht etwas verloren oder es kostet Geld. */
+const DESTRUCTIVE = any(
+  /löschen|entfernen|papierkorb|leeren|verwerfen|überschreiben|zurücksetzen|formatieren|kündigen|deinstallieren/,
+  /bestellen|bezahlen|überweisen|\b(kaufen|buchen)\b/,
+  /\b(delete|remove|erase|wipe|trash|discard|overwrite|reset|uninstall|buy|purchase|order|pay|checkout|transfer)\b/,
+  // Das Menü „Format“ einer Textverarbeitung ist harmlos, der Knopf nicht.
+  /\bformat\s+(disk|drive|partition|volume|usb|sd)\b|^\W*(button|knopf|schaltfläche)?\W*format\W*$/,
+);
+
+/** Dazu kommt ohne vollen Zugriff, was andere erreicht. Das Modell stuft solche Klicks nicht zuverlässig als kritisch ein. */
+const TARGETS = any(
+  DESTRUCTIVE,
+  /installieren|senden\b|schicken\b|einreichen|veröffentlichen|freigeben|\b(posten|teilen)\b/,
+  /\b(send|submit|publish|share|install)\b/,
+);
+
+/** Sagt nichts darüber, was passiert. Mit vollem Zugriff zählt dann, ob das Modell den Klick für kritisch hält. */
+const VAGUE = /^\W*(button|knopf|schaltfläche)?\W*(ok|okay|yes|ja|confirm|bestätigen|continue|weiter|fortfahren|proceed|apply|anwenden|allow|erlauben)\W*$/i;
 
 /** Befehle, bei denen immer gefragt wird, auch wenn das Modell kein Terminal gemeldet hat. */
-const COMMANDS = new RegExp([
-  /\b(sudo|doas|pkexec|mkfs|wipefs|shred|shutdown|reboot|poweroff|systemctl|killall|pkill)\b/,
-  /\brm\s+-|\bdd\s+\w+=|\bch(mod|own)\s|\bgit\s+(push|reset|clean)\b/,
-  /\b(curl|wget)\b.*\|\s*(sudo\s+)?\w*sh\b|>\s*\/(dev|etc)\//,
-].map((part) => part.source).join("|"), "i");
+const COMMANDS = any(
+  /\b(sudo|doas|pkexec|mkfs|wipefs|shred|shutdown|reboot|poweroff|systemctl|killall|pkill|userdel|usermod|crontab)\b/,
+  /\brm\s+\S|\bdd\s+\w+=|\bch(mod|own)\s|\bfind\b.*\s-(delete|exec|ok)|\bmv\b.*\s\/dev\/|\bkill\s+-?\d/,
+  /\bgit\s+(push|reset|clean|restore|checkout\s+(--|\.)|branch\s+-d|stash\s+(drop|clear))/,
+  /\b(apt|apt-get|dnf|pacman|snap|flatpak|pip3?|npm|cargo|docker|podman)\b.*\s(remove|purge|uninstall|autoremove|prune|rm|rmi|-R\w*)\b/,
+  /\b(drop\s+(table|database|schema)|delete\s+from|truncate\s+table)\b/,
+  // Was hier läuft, ist im Text nicht zu sehen.
+  /\|\s*(sudo\s+)?((ba|z|da|fi|k)?sh|python3?|perl|node)\b|\bbase64\s+(-d|--decode)|\beval\s|>\s*\/(dev|etc)\//,
+);
 
 /** Übersetzt Aufrufe in Schritte für den Daemon. Merkt sich, was in einem Terminal steht und noch nicht lief. */
-export function planner(): (call: Call) => Step {
+export function planner(access: Access = "safe"): (call: Call) => Step {
+  const full = access === "full";
   let command = "";
 
   return ({ name, args }) => {
@@ -95,9 +117,11 @@ export function planner(): (call: Call) => Step {
       case "click": {
         const { x, y } = a;
         const [verb, button, count] = CLICKS[a.kind] ?? CLICKS.left;
-        const rule = TARGETS.test(place) ? "This may be hard to undo." : undefined;
+        const target = String(a.target ?? "");
+        const rule = (full ? DESTRUCTIVE : TARGETS).test(target) ? "This may be hard to undo." : undefined;
+        const unclear = full ? (!target || VAGUE.test(target)) && flagged || undefined : unnamed ?? flagged;
         return {
-          label: `${verb} on ${place} at ${x},${y}`, at: [x, y], ask: rule ?? unnamed ?? flagged,
+          label: `${verb} on ${place} at ${x},${y}`, at: [x, y], ask: rule ?? unclear,
           run: [["input.pointer", { action: "click", x, y, button, count }]],
         };
       }
@@ -112,25 +136,28 @@ export function planner(): (call: Call) => Step {
         const has = (...names: string[]) => names.some((key) => keys.includes(key));
         const enter = has("enter", "return", "kp_enter"), ctrl = has("ctrl", "control", "strg"), alt = has("alt", "option");
         let rule: string | undefined;
-        if (enter && command) rule = `Runs in the terminal: ${short(command, 200)}`;
+        if (full) {
+          if (enter && COMMANDS.test(command)) rule = `Runs in the terminal: ${short(command, 200)}`;
+          else if (has("delete", "del", "kp_delete") && (flagged || has("shift"))) rule = "This often deletes something.";
+        } else if (enter && command) rule = `Runs in the terminal: ${short(command, 200)}`;
         else if (has("delete", "del", "kp_delete")) rule = "This often deletes something.";
         else if (enter && ctrl) rule = "This often sends something.";
         else if (alt && has("f4") || ctrl && has("q")) rule = "This closes a program.";
         else if (alt && has("f2")) rule = "This opens a prompt that runs commands.";
         // Erst nach dem Ausführen vergessen. Sonst käme ein abgelehntes Enter beim zweiten Versuch durch.
         const done = enter ? () => { command = ""; } : undefined;
-        return { label: `Press ${a.keys}`, ask: rule ?? flagged, run: [["input.key", { keys: a.keys }]], done };
+        return { label: `Press ${a.keys}`, ask: rule ?? (full ? undefined : flagged), run: [["input.key", { keys: a.keys }]], done };
       }
       case "type": {
         const { x, y } = a, text = String(a.text);
         if (a.terminal) command += `${text} `;
         let rule: string | undefined;
         if (COMMANDS.test(text)) rule = "The text contains a command that can change a lot.";
-        else if (a.terminal && text.includes("\n")) rule = "A line break can run the command in the terminal right away.";
+        else if (!full && a.terminal && text.includes("\n")) rule = "A line break can run the command in the terminal right away.";
         const run: Step["run"] = [["input.pointer", { action: "click", x, y }]];
         if (a.replace && !a.terminal) run.push(["input.key", { keys: "ctrl+a" }]);
         run.push(["input.text", { text: a.text, paste_keys: a.terminal ? "ctrl+shift+v" : "ctrl+v" }]);
-        return { label: `Type into ${place}: ${short(text, 100)}`, at: [x, y], ask: rule ?? unnamed ?? flagged, run };
+        return { label: `Type into ${place}: ${short(text, 100)}`, at: [x, y], ask: rule ?? (full ? undefined : unnamed ?? flagged), run };
       }
       case "wait": {
         const seconds = Math.min(Math.max(Number(a.seconds) || 1, 1), 10);
