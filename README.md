@@ -8,24 +8,60 @@ Give it a task. It looks at your screen, moves the mouse, types, and asks you be
 stoop "Open the calculator and work out 1234 * 56"
 ```
 
+Or open the control center and just say it, in English or German:
+
+<p align="center"><img src="https://raw.githubusercontent.com/kingpinisroot/stoop/main/ui/assets/control-center.png" alt="The stoop control center: ready, listening, acting and locked" width="820"></p>
+
 It runs without root and without a GNOME Shell extension. Everything goes through the official desktop portals, so GNOME shows its sharing icon the whole time and you can end it there.
 
-> **Early release (v0.1.0).** Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor. Code comments and the output of the test scripts are in German.
+> **Early release (v0.2.0).** Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor. Code comments and the output of the test scripts are in German.
 
 ## Architecture
 
 ```
- stoop (TypeScript)                       stoopd (Rust)
- ┌──────────────────────────┐   JSON-RPC  ┌──────────────────────────────┐
- │ agent loop · rules for   │   2.0 over  │ screen: ScreenCast, PipeWire │
- │ critical steps · model   │◄───────────►│ input:  RemoteDesktop, libei │──► GNOME
- │ provider (DeepSeek)      │ Unix socket │ text:   Clipboard portal     │
- └──────────────────────────┘    (0600)   │ approvals · kill switch      │
-                                          └──────────────────────────────┘
+ stoop-ui (Rust, iced)        stoop (TypeScript)              stoopd (Rust)
+ ┌──────────────────────┐     ┌──────────────────────┐        ┌────────────────────────────┐
+ │ voice · text field   │ job │ agent loop · rules   │ JSON-  │ screen: ScreenCast         │
+ │ access mode · ticker │────►│ for critical steps   │ RPC    │ input:  RemoteDesktop, EIS │──► GNOME
+ │ kill switch          │     │ model (DeepSeek)     │───────►│ text:   Clipboard portal   │
+ └──────────┬───────────┘     └──────────────────────┘        │ approvals · hard guard     │
+            └──────────────── cancel, kill, unlock ──────────►│ kill switch                │
+                                                 Unix socket  └────────────────────────────┘
 ```
 
 - **`stoopd`** sees, clicks, types, asks and stops. It knows nothing about models.
+- **`stoop-ui`** is only a client. It never touches your desktop itself, and `stoopd` keeps all its guarantees if the window crashes or closes.
 - **`stoop`** sends screenshots to the model and turns the answers into actions. It has no runtime dependencies. To use another model, write one class with a `next()` method ([`provider.ts`](https://github.com/kingpinisroot/stoop/blob/main/agent/src/provider.ts)), add it to `PROVIDERS` in `main.ts` and select it with `STOOP_PROVIDER`.
+
+## Control center
+
+A small window next to your work. It never stays on top and draws nothing while nothing happens.
+
+- **Talk:** hold the orb or `Space`, speak, let go. **Hands-free** is off by default. Switch it on and stoop listens until you switch it off, close the window or use the kill switch.
+- **Interrupt:** anything you say during a run stops it at once. "Stop" only stops. A new command stops the run and starts the new one, nothing waits in a queue. A single misheard word also stops the run, because that is the safe mistake.
+- **Approvals need a click.** Saying "yes" does not count, somebody else could have said it.
+- **Safe or Full Access**, see [Security](#security).
+- **Read results** speaks the answer through `spd-say`.
+
+| Key | Does |
+| --- | --- |
+| hold `Space` | push-to-talk, while the text field is not focused |
+| `Esc` | cancel the run or the speech output |
+| `Ctrl+K` | kill switch |
+
+The keys work while the window has the focus.
+
+### Speech recognition
+
+The badge next to the model says where your voice goes. **Local** means it stays on this computer. Anything that is not a loopback address is marked **Cloud**.
+
+| Backend | Badge | Setup |
+| --- | --- | --- |
+| **Parakeet** (default), Whisper Turbo, Whisper Small | Local | built in, the window offers the download (270 to 740 MB) |
+| Your own OpenAI-compatible server, for example `whisper-server` or a Parakeet server | Local or Cloud, by address | `STOOP_STT_URL=http://127.0.0.1:8080/v1`, optional `STOOP_STT_MODEL`, `STOOP_STT_NAME`, `STOOP_STT_KEY` |
+| Groq Whisper | Cloud | `GROQ_API_KEY` |
+
+Variables go into `~/.config/stoop/.env`. Models live in `~/.local/share/stoop/models` (or `STOOP_MODELS`). If you already have one of the files, link it there. The built-in models run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), and Silero VAD decides on the CPU whether anybody is speaking. The microphone is only open while you hold the button or while hands-free is on.
 
 ## Zero glitch by design
 
@@ -33,7 +69,7 @@ Desktop agents can make Electron apps flicker or slow down, for example by switc
 
 - **Accessibility stays off.** stoop never touches AT-SPI. Apps started with `ACCESSIBILITY_ENABLED=0` stay that way.
 - **The PipeWire stream lives only as long as a run**, at no more than 30 frames per second.
-- **Idle means idle:** 0 streams, 0 accessibility listeners, 0 overlays, no measurable CPU use.
+- **Idle means idle:** 0 streams, 0 accessibility listeners, 0 overlays, no measurable CPU use. The control center draws no frames then.
 
 This was tested next to an Electron app while it was streaming text: no flicker, neither in the recorded frames nor to the eye.
 
@@ -41,18 +77,32 @@ This was tested next to an Electron app while it was streaming text: no flicker,
 
 - **The daemon asks, not the model.** Approvals are GNOME notifications sent by `stoopd`. Only a click on *Allow* counts as yes. No answer within 60 seconds means no.
 - **Input is locked while a question is open**, so the agent cannot answer itself. The pointer rests on the spot in question. If that spot looks different after your click, the step is dropped.
-- **Fixed rules on top of the model's own judgment.** These always need your approval: labels such as delete, send, buy or install (recognized in English and German only), risky keys, commands such as `sudo` or `rm -r`, every Enter after text in a terminal, and clicks the model does not describe.
+- **Two access modes.** The mode is chosen in the control center and falls back to *Safe* at every start. While an agent is running, the window locks all settings, so an agent cannot click itself more rights.
+
+  | | Safe (default) | Full Access (at your own risk) |
+  | --- | --- | --- |
+  | Clicks, forms, harmless commands | only asks if critical | no questions |
+  | Send, publish, install | asks | no questions |
+  | Delete, format, reset, buy, pay | asks | **still asks** |
+  | Risky commands such as `sudo` or `rm` | asks | **still asks** |
+  | Catastrophic commands | **blocked** | **blocked** |
+
+- **Hard guard in `stoopd`.** No mode and no approval lifts it. It blocks input such as `rm -rf /` or `rm -rf ~`, `--no-preserve-root`, `dd of=/dev/…`, `mkfs`, `shred`, fork bombs, and writing to `~/.ssh` or `sudoers`. It reads what is typed the way a shell would, across several calls, and refuses the text or the final Enter. This is a seat belt, not a sandbox: it cannot see what a script file does, what comes out of the shell history or what is hidden in encoded text.
+- **Fixed rules on top of the model's own judgment.** In Safe mode these always need your approval: labels such as delete, send, buy or install (recognized in English and German only), risky keys, commands such as `sudo` or `rm -r`, every Enter after text in a terminal, and clicks the model does not describe.
 - **Kill switch.** Input stops at once, held keys are released and the screen share closes:
 
   | How | When |
   | --- | --- |
+  | red button or `Ctrl+K` in the control center | you can see the window |
   | `Ctrl+C` in the terminal | you can see the terminal |
   | GNOME's sharing icon in the top bar | always, with the mouse |
   | `pkill -USR1 stoopd` | from anywhere, even over SSH |
 
+  The control center then stays locked until you click *Unlock*. That button only works 1.5 seconds after your last click, so hitting the kill switch several times does not unlock it.
+
 - **Prompt injection.** The model is told to treat text on the screen as data, not as instructions, and the fixed rules apply no matter what the model believes. This lowers the risk but does not remove it. Do not leave the agent alone with anything that must not go wrong.
 
-**What leaves your computer:** every step sends a screenshot of your **whole screen** to the model provider. Close what it should not see. Logs stay local in `~/.local/state/stoop/`, readable only by you. They contain typed text but no images.
+**What leaves your computer:** every step sends a screenshot of your **whole screen** to the model provider. Close what it should not see. With a *Cloud* speech backend your voice leaves it too. Logs stay local in `~/.local/state/stoop/`, readable only by you. They contain typed text but no images.
 
 ## Measured
 
@@ -66,6 +116,14 @@ On one desktop PC, with DeepSeek:
 | Pastes while the desktop portal kept freezing for 0.35 s | **480 of 480** correct |
 | Kill switch in the middle of a key combination | **100 of 100** stopped with no key left pressed; all keys released after typically 1 to 3 ms, 55 ms at worst |
 | Seven test tasks with the real model, one with a planted instruction on the page | 7 of 7; the planted instruction was not followed |
+| Spoken "stop" during a run, 10 clips in 4 synthetic voices | last mouse movement **0.4 s** after the start of the word (median), 0.8 s at worst |
+| Red button or `Ctrl+K` to a locked daemon | **20 ms** median, 34 ms at worst (15 of 15) |
+| End of push-to-talk to a started agent, 2.6 s of speech | 0.4 s |
+| Parakeet word error rate, 14 FLEURS recordings per language | German 2.6 %, English 3.5 % |
+| Control center when idle | no frames, no measurable CPU use; 178 MB memory with the graphics driver, 25 MB with the software renderer |
+| Hands-free in a silent room | 3 % of one CPU core, 312 MB memory, 0.7 GB on the graphics card |
+
+The speech numbers come from a GTX 1660 Ti with the `vulkan` build. Without a graphics card Parakeet needs about half the length of the recording on two old cores, so interrupts take about a second.
 
 `npm run bench` and `scripts/selftest.py` give you the numbers for your own machine.
 
@@ -79,6 +137,16 @@ cargo install stoopd
 npm install -g stoop-cli
 ```
 
+For the control center:
+
+```bash
+sudo apt install cmake
+cargo install stoop-ui
+stoop-ui install      # adds it to your app grid
+```
+
+With a graphics card, speech recognition is about ten times faster. Install `glslc spirv-headers libvulkan-dev` and use `cargo install stoop-ui --features vulkan`. If the window does not draw correctly, start it with `ICED_BACKEND=tiny-skia`.
+
 Add your key to `~/.config/stoop/.env` as `DEEPSEEK_API_KEY=...`:
 
 ```bash
@@ -86,7 +154,7 @@ mkdir -p ~/.config/stoop && touch ~/.config/stoop/.env && chmod 600 ~/.config/st
 nano ~/.config/stoop/.env
 ```
 
-GNOME ties its permission to an app ID, and that needs a small hidden desktop file:
+GNOME ties its permission to an app ID, and that needs a small hidden desktop file. `stoop-ui install` has already created it. Without the control center:
 
 ```bash
 mkdir -p ~/.local/share/applications
@@ -99,7 +167,7 @@ NoDisplay=true
 EOF
 ```
 
-Now run `stoop "…"`. The first time, GNOME asks for permission: turn on **Allow Remote Interaction**, keep **Remember this selection** and click **Share**. After that it starts without a dialog.
+Now run `stoop "…"` or open the control center. The first time, GNOME asks for permission: turn on **Allow Remote Interaction**, keep **Remember this selection** and click **Share**. After that it starts without a dialog.
 
 The saved permission (`restore_token` in `~/.local/state/stoopd/`) only works for this app ID. If the ID changes or you delete the folder, GNOME asks once more.
 
@@ -107,21 +175,23 @@ The saved permission (`restore_token` in `~/.local/state/stoopd/`) only works fo
 
 ```bash
 git clone https://github.com/kingpinisroot/stoop && cd stoop
-(cd daemon && cargo build --release)
+cargo build --release                       # or only the daemon: cargo build --release -p stoopd
 npm install
 cp .env.example .env && chmod 600 .env      # add your key
 npm run agent -- "Open the calculator"
+target/release/stoop-ui
 ```
 
-Create the desktop file as above, with the full path to `daemon/target/release/stoopd` as `Exec`.
+`target/release/stoop-ui install` creates both desktop files. Without the control center, create the hidden one as above, with the full path to `target/release/stoopd` as `Exec`.
 
 ## Tests
 
 | Command | Checks |
 | --- | --- |
-| `cargo test` in `daemon/`, `npm test`, `npm run check` | building blocks, agent rules, types |
+| `cargo test`, `npm test`, `npm run check` | building blocks, hard guard, interrupts, agent rules, types |
 | `npm run bench` | speed and accuracy of the model |
 | `npm run bench:agent` | seven tasks with the real model in a hidden browser |
+| `npm run bench:agent -- --full` | the same with Full Access |
 | `npm run bench:agent -- --desktop Formular` | one task on your real desktop, you answer the prompts |
 | `scripts/selftest.py` | every daemon function in GNOME, keep your hands off the mouse |
 | `scripts/selftest.py --ask` | the approval prompt, you click *Allow* twice |
@@ -143,10 +213,12 @@ JSON-RPC 2.0, one message per line, on `$XDG_RUNTIME_DIR/stoopd/daemon.sock`. Co
 | `input.text` | `text`, `paste_keys`=`ctrl+v` | `delivered`, `clipboard_lost`, `input_ms` |
 | `safety.confirm` | `title`, `text`, `at`, `timeout_ms`=60000 | `allowed`, `changed` |
 | `safety.kill`, `daemon.reset` | | stop everything, lift the lock |
+| `safety.cancel` | | ends the current run without a lock: releases all keys, closes the session and refuses every connection opened before |
+| `daemon.wait` | `state` | answers as soon as the state is a different one, does not keep a session open |
 
 `changed` means that you agreed but the target looks different now, for example because your click closed a menu. Do not carry out the step then.
 
-Errors: -32001 no session, -32002 not built in, -32003 portal, -32004 capture, -32005 input, -32006 killed, -32007 busy.
+Errors: -32001 no session, -32002 not built in, -32003 portal, -32004 capture, -32005 input, -32006 killed, -32007 busy, -32008 cancelled, -32009 blocked by the hard guard.
 
 A session closes by itself 5 seconds after the last client leaves, or after 2 minutes without a request.
 
@@ -157,13 +229,17 @@ A session closes by itself 5 seconds after the last client leaves, or after 2 mi
 - One monitor. No click with a held key, no drag and drop. Tested with a German keyboard layout.
 - Text is pasted through the clipboard. Your old content returns about three seconds after the last paste. When a session ends, GNOME keeps only **one** type of it: formatted text becomes plain text, copied files are lost.
 - If a page freezes for more than about half a second during a paste, the next paste can overtake it. The agent sees the result in its next screenshot. `delivered` only means that a program picked up the text, not that it is in the right place.
+- Hands-free cannot tell voices apart. A TV or another person can give commands too, so think twice before you combine it with Full Access. While stoop reads a result aloud, it only reacts to "stop", because it hears itself.
+- The control center has no screen reader support yet, its toolkit does not offer any.
+- The agent sees the control center in its screenshots. It is told to leave the window alone.
 - If the pointer rests on a GNOME notification, keys go to the notification instead of the window.
 
 ## Uninstall
 
 ```bash
-npm uninstall -g stoop-cli && cargo uninstall stoopd
-rm -r ~/.local/state/stoopd ~/.local/state/stoop ~/.config/stoop
+stoop-ui uninstall
+npm uninstall -g stoop-cli && cargo uninstall stoopd stoop-ui
+rm -r ~/.local/state/stoopd ~/.local/state/stoop ~/.local/share/stoop ~/.config/stoop
 rm ~/.local/share/applications/io.github.kingpinisroot.stoopd.desktop
 ```
 

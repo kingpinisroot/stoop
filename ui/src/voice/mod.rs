@@ -52,8 +52,6 @@ pub enum Busy {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// Der erste Ton ist da, ab jetzt geht nichts mehr verloren.
-    Open,
     /// Lautstärke von 0 bis 1, nur solange jemand spricht
     Level(f32),
     /// Hands-free: Jemand fängt an oder hört auf zu sprechen.
@@ -172,11 +170,8 @@ impl Voice {
         }
         self.send(Input::Opened);
         let (inputs, failed, events, meter) = (self.inputs.clone(), self.inputs.clone(), self.events.clone(), self.meter.clone());
-        let (mut fresh, mut sum, mut count) = (true, 0.0, 0);
+        let (mut sum, mut count) = (0.0, 0);
         let heard = move |pcm: &[f32]| {
-            if std::mem::take(&mut fresh) {
-                let _ = events.unbounded_send(Event::Open);
-            }
             sum += pcm.iter().map(|sample| sample * sample).sum::<f32>();
             count += pcm.len();
             if count >= RATE as usize / 20 {

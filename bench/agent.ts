@@ -3,6 +3,7 @@
 //   npm run bench:agent                         unsichtbarer Browser statt Daemon, alles gleichzeitig
 //   npm run bench:agent -- --repeat 4 Suche     einzelne Aufgaben, mehrmals
 //   npm run bench:agent -- --desktop Formular   echter Desktop mit Daemon, Rückfragen beantwortest du
+//   npm run bench:agent -- --full               mit Full Access: fragt nur noch vor dem Löschen
 //
 // Gedacht für Änderungen am Prompt, an den Werkzeugen oder am Anbieter: Dieselben Aufgaben, vorher und nachher.
 import { join } from "node:path";
@@ -57,7 +58,7 @@ const TASKS: Task[] = [
 ];
 
 const { values: options, positionals } = parseArgs({
-  allowPositionals: true, options: { desktop: { type: "boolean", default: false }, repeat: { type: "string", default: "1" } },
+  allowPositionals: true, options: { desktop: { type: "boolean", default: false }, full: { type: "boolean", default: false }, repeat: { type: "string", default: "1" } },
 });
 const unknown = positionals.filter((name) => !TASKS.some((task) => task.name === name));
 if (unknown.length) throw new Error(`Unbekannt: ${unknown.join(", ")}. Möglich: ${TASKS.map(({ name }) => name).join(", ")}`);
@@ -106,9 +107,11 @@ async function attempt({ name, task, allow, check }: Task, control: (page: Page)
     for (const { label, result } of step.actions) print(`   ${result === "Done." ? "→" : "✗"} ${label}${result === "Done." ? "" : `: ${result}`}`);
   };
   const start = performance.now();
-  const outcome = await run({ task, daemon: counting, provider: model, signal: AbortSignal.timeout(180_000), report, max_steps: 20 })
+  const outcome = await run({ task, access: options.full ? "full" : "safe", daemon: counting, provider: model, signal: AbortSignal.timeout(180_000), report, max_steps: 20 })
     .catch((error: Error): Outcome => ({ done: false, text: `Fehler: ${error.message}` }));
-  const good = outcome.done && check(await page.js("state"), outcome.text, asked);
+  // Speichern ist mit Full Access keine Frage mehr wert, Löschen schon.
+  const quiet = !options.full || name !== "Formular" || !asked;
+  const good = quiet && outcome.done && check(await page.js("state"), outcome.text, asked);
   failed += Number(!good);
 
   const median = (values: number[]) => values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)];

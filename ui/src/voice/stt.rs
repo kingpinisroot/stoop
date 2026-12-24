@@ -121,7 +121,7 @@ impl Endpoint {
     fn new(url: &str, model: &str, key: Option<&str>) -> Self {
         let agent = ureq::Agent::config_builder()
             .user_agent("stoop-ui")
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_global(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
             // Ein Endpunkt auf diesem Rechner soll den Ton nicht über eine Weiterleitung nach außen geben.
             .max_redirects(0)

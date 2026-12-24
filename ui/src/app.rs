@@ -602,7 +602,6 @@ impl App {
     fn heard(&mut self, event: voice::Event) -> Task<Message> {
         use voice::Event;
         match event {
-            Event::Open => {}
             Event::Level(level) => self.orb.hear(level),
             Event::Hearing(on) => self.hearing = on,
             Event::Loading(on) => self.loading = on,
@@ -618,8 +617,11 @@ impl App {
             Event::OnlyClicks => self.note = Some("Only a click counts here. Choose Allow or Deny in the GNOME notification.".into()),
             Event::Failed(why) => {
                 self.voice.off();
+                // Wer sich auf ein gesprochenes „Stopp“ verlässt, soll keinen Agenten haben, der es nicht mehr hört.
+                let task = if self.hands_free { self.cancel() } else { Task::none() };
                 (self.hands_free, self.pressed, self.recording, self.hearing, self.decoding) = (false, false, false, false, false);
                 self.note = Some(why);
+                return task;
             }
             Event::Interrupt { text, .. } => {
                 let task = self.cancel();
@@ -872,6 +874,18 @@ mod tests {
         let _ = app.update(Message::Agent(first, agent::Event::End { result: Outcome::Cancelled, text: String::new() }));
         assert!(app.run.is_some());
         assert!(daemon.is_silent());
+    }
+
+    #[test]
+    fn a_deaf_hands_free_mode_stops_the_run() {
+        for (hands_free, runs) in [(true, false), (false, true)] {
+            let (mut app, mut daemon) = app();
+            start(&mut app, "Open the calculator");
+            app.hands_free = hands_free;
+            let _ = app.update(Message::Voice(voice::Event::Failed("The microphone is not available".into())));
+            assert!(app.run.is_some() == runs && !app.hands_free);
+            assert_eq!(daemon.is_silent(), runs);
+        }
     }
 
     #[test]
