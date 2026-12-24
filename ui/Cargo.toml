@@ -9,13 +9,13 @@ description = "Control center for stoop, the computer-use agent for GNOME Waylan
 keywords = ["computer-use", "gnome", "wayland", "voice", "agent"]
 categories = ["gui", "accessibility"]
 readme = "../README.md"
-include = ["assets/stoop.svg", "src/**", "LICENSE"]
+include = ["assets/icon-*.png", "src/**", "LICENSE"]
 
 [features]
 default = ["local-stt"]
-# Spracherkennung im eigenen Prozess (Parakeet, Whisper) und die Spracherkennung per VAD. Braucht CMake.
+# Speech recognition in this process (Parakeet, Whisper) and speech detection (VAD). Needs CMake.
 local-stt = ["dep:transcribe-cpp"]
-# Rechnet auf der Grafikkarte. Braucht zusätzlich glslc und die Vulkan-Header.
+# Computes on the graphics card. Also needs glslc and the Vulkan headers.
 vulkan = ["local-stt", "transcribe-cpp/vulkan"]
 
 [dependencies]
