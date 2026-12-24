@@ -32,26 +32,27 @@ const CRITICAL = {
     + "changes settings or permissions, or cannot easily be undone. The user is then asked first. If you are not sure: true.",
 };
 
-const tool = (name: string, description: string, properties: object): Tool => ({
-  name, description, parameters: { type: "object", properties, required: Object.keys(properties), additionalProperties: false },
+const action = (name: string, description: string, properties: object) => ({
+  type: "object", description, additionalProperties: false, required: ["action", ...Object.keys(properties)],
+  properties: { action: { type: "string", enum: [name] }, ...properties },
 });
 
-export const toolbox = (grid?: number) => [
-  tool("click", "Click at one point.", {
+const actions = (grid?: number) => [
+  action("click", "Click at one point.", {
     target: { type: "string", description: "What is at this point, with its visible label, for example: button Speichern" },
     ...point(grid),
     kind: { type: "string", enum: ["left", "double", "triple", "right", "middle"] },
     critical: CRITICAL,
   }),
-  tool("scroll", "Turn the mouse wheel over one point.", {
+  action("scroll", "Turn the mouse wheel over one point.", {
     ...point(grid),
     direction: { type: "string", enum: ["up", "down", "left", "right"] },
     amount: { type: "integer", minimum: 1, maximum: 30, description: "Wheel clicks. 5 is about half a page." },
   }),
-  tool("key", "Press one key or shortcut, for example Enter, Tab, Escape, BackSpace, PageDown, super, ctrl+l or ctrl+shift+t.", {
+  action("key", "Press one key or shortcut, for example Enter, Tab, Escape, BackSpace, PageDown, super, ctrl+l or ctrl+shift+t.", {
     keys: { type: "string" }, critical: CRITICAL,
   }),
-  tool("type", "Click a text field and paste text into it, both in one call. Does not press Enter.", {
+  action("type", "Click a text field and paste text into it, both in one action. Does not press Enter.", {
     target: { type: "string", description: "Where the text goes, with its visible label, for example: field E-Mail" },
     ...point(grid),
     replace: { type: "boolean", description: "true replaces what is in the field, false adds to it" },
@@ -59,8 +60,30 @@ export const toolbox = (grid?: number) => [
     terminal: { type: "boolean", description: "true if the text goes into a terminal window" },
     critical: CRITICAL,
   }),
-  tool("wait", "Wait, for example while a page loads.", { seconds: { type: "integer", minimum: 1, maximum: 10 } }),
+  action("wait", "Wait, for example while a page loads.", { seconds: { type: "integer", minimum: 1, maximum: 10 } }),
 ];
+
+/** Ein einziges Werkzeug mit einer Liste. Mehrere Aufrufe in einer Antwort schickt Gemini nie und DeepSeek nur manchmal. */
+export const toolbox = (grid?: number): Tool[] => [{
+  name: "act",
+  description: "Carry out one or more actions, in this order. Stops at the first one that fails. A new screenshot follows after the last one.",
+  parameters: {
+    type: "object", required: ["actions"], additionalProperties: false,
+    properties: { actions: { type: "array", minItems: 1, items: { anyOf: actions(grid) } } },
+  },
+}];
+
+/** Macht aus einem Aufruf von `act` einzelne Aktionen mit derselben ID. */
+export function unpack(call: Call): Call[] {
+  if (call.name !== "act") return [call];
+  const list = (call.args as { actions?: unknown } | null | undefined)?.actions;
+  if (!Array.isArray(list) || !list.length) return [{ ...call, args: undefined }];
+  return list.map((item) => {
+    if (typeof item !== "object" || item === null) return { ...call, args: undefined };
+    const { action, ...args } = item;
+    return { id: call.id, name: String(action), args };
+  });
+}
 
 const CLICKS: Record<string, [string, string, number]> = {
   left: ["Click", "left", 1], double: ["Double-click", "left", 2], triple: ["Triple-click", "left", 3],
@@ -191,7 +214,7 @@ export function planner(access: Access = "safe"): (call: Call) => Step {
         return { label: `Wait ${seconds} s`, seconds };
       }
       default:
-        return { label: name, error: `There is no tool named ${name}.` };
+        return { label: name, error: `There is no action named ${name}.` };
     }
   };
 }

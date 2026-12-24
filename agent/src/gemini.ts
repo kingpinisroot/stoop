@@ -19,7 +19,7 @@ const NOTE = {
     + "Also every fact you need later, for example the matches found so far, because older screenshots are removed.",
 };
 const RULE = "You can only reply with tool calls. Put the sentence that starts a reply into note. "
-  + "Where these instructions say to reply without a tool call, call done and put the reply into result.";
+  + "Where these instructions say to reply without calling act, call done and put the reply into result.";
 
 export class Gemini extends Chat {
   // Auch wenn man nach Pixeln fragt, antwortet Gemini in Tausendsteln.

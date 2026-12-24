@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { pixels, planner, short, toolbox } from "../src/tools.ts";
+import { pixels, planner, short, toolbox, unpack } from "../src/tools.ts";
 
 const plan = (name: string, args: unknown) => planner()({ id: "1", name, args });
 
@@ -116,11 +116,30 @@ test("gekürzter Text zeigt Anfang, Ende und Länge", () => {
   assert.match(cut, /^“harmlos .* \[…\] .*rm -rf ~” \(808 characters\)$/);
 });
 
-test("jedes Werkzeug beschreibt genau seine Felder", () => {
-  for (const { name, parameters } of toolbox() as { name: string; parameters: any }[]) {
-    assert.ok(parameters.required.every((key: string) => key in parameters.properties), name);
-    if (name !== "scroll" && name !== "wait") assert.ok(parameters.required.includes("critical"), name);
+test("jede Aktion beschreibt genau ihre Felder", () => {
+  const [act, ...rest] = toolbox() as { name: string; parameters: any }[];
+  assert.equal(rest.length, 0);
+  const actions = act.parameters.properties.actions.items.anyOf;
+  assert.deepEqual(actions.map(({ properties }: any) => properties.action.enum), [["click"], ["scroll"], ["key"], ["type"], ["wait"]]);
+  for (const { properties, required } of actions) {
+    const [name] = properties.action.enum;
+    assert.deepEqual(required, Object.keys(properties), name);
+    assert.equal(required.includes("critical"), name !== "scroll" && name !== "wait", name);
   }
+});
+
+test("zerlegt eine Liste in einzelne Aktionen mit derselben ID", () => {
+  const list = (args: unknown) => unpack({ id: "a", name: "act", args });
+  assert.deepEqual(list({ actions: [{ action: "click", x: 1 }, { action: "key", keys: "Enter" }] }), [
+    { id: "a", name: "click", args: { x: 1 } }, { id: "a", name: "key", args: { keys: "Enter" } },
+  ]);
+  // Unbrauchbares wird genau ein Fehler, statt still zu verschwinden.
+  for (const args of [undefined, null, {}, { actions: [] }, { actions: "click" }, { actions: [7] }, { actions: [null] }]) {
+    assert.deepEqual(list(args).map((call) => planner()(call).error), ["The arguments are not a valid JSON object."], JSON.stringify(args));
+  }
+  assert.match(planner()(list({ actions: [{ x: 1 }] })[0]).error!, /no action named undefined/);
+  const single = { id: "b", name: "click", args: { x: 1 } };
+  assert.deepEqual(unpack(single), [single]);
 });
 
 test("rechnet Tausendstel und Pixel eines kleineren Bildes in Pixel des Bildschirms um", () => {

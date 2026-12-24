@@ -5,7 +5,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { test, type TestContext } from "node:test";
+import { suite, test, type TestContext } from "node:test";
 import { BLOCKED, CANCELLED, Daemon, INVALID, KILLED, NO_SESSION } from "../src/daemon.ts";
 import { Pause, run, type Options, type Phase, type StepLog } from "../src/loop.ts";
 import { Busy, type Call, type Provider, type Reply, type Request } from "../src/provider.ts";
@@ -98,7 +98,7 @@ test("ein unbrauchbarer Aufruf verhindert die ganze Antwort", async (t) => {
   const model = script(reply("a", click(), ["quatsch", {}]), reply("fertig"));
   await start(fake, model).outcome;
   assert.deepEqual(fake.inputs(), []);
-  assert.match(results(model.seen[1])[1], /no tool named quatsch/);
+  assert.match(results(model.seen[1])[1], /no action named quatsch/);
 });
 
 test("fragt vor kritischen Schritten einmal für die ganze Antwort", async (t) => {
@@ -323,4 +323,68 @@ test("fordert Bilder in der Größe des Modells an und klickt auf dem ganzen Bil
 test("ein alter Daemon, der die Bildgröße nicht kennt, wird genannt", async (t) => {
   const fake = await daemon(t, { "capture.screenshot": () => fail(INVALID, "unknown field `max_pixels`") });
   await assert.rejects(start(fake, script()).outcome, /Update both/);
+});
+
+suite("mehrere Aktionen in einem Aufruf", () => {
+  const act = (...list: [string, object][]): [string, object] => ["act", { actions: list.map(([action, args]) => ({ action, ...args })) }];
+  const typed: [string, object] = ["type", { target: "Feld", x: 1, y: 1, text: "Hallo", terminal: false, critical: false }];
+  const enter: [string, object] = ["key", { keys: "Enter", critical: false }];
+
+  test("laufen der Reihe nach ab, bevor es ein neues Bild gibt", async (t) => {
+    const fake = await daemon(t), model = script(reply("a", act(click(), typed, enter)), reply("fertig"));
+    const { log, outcome } = start(fake, model);
+    assert.equal((await outcome).done, true);
+    assert.deepEqual(fake.calls.map(({ method }) => method), [
+      "session.start", "capture.screenshot", "input.pointer", "input.pointer", "input.text", "input.key", "capture.screenshot", "session.stop",
+    ]);
+    // Zu einem Aufruf gehört genau ein Ergebnis, sonst lehnt der Anbieter den Verlauf ab.
+    assert.deepEqual(results(model.seen[1]), ["All 3 actions done."]);
+    assert.deepEqual(log[0].actions.map(({ label }) => label.split(" ")[0]), ["Click", "Type", "Press"]);
+  });
+
+  test("nach einem Fehler sagt das Ergebnis, was lief und was nicht", async (t) => {
+    const fake = await daemon(t, { "input.text": () => ({ delivered: false }) }), model = script(reply("a", act(click(), typed, enter)), reply("fertig"));
+    await start(fake, model).outcome;
+    assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. Failed: there is no text field.*\n3\. Not executed/);
+    assert.ok(!fake.inputs().includes("input.key"));
+  });
+
+  test("eine kritische Aktion hält die ganze Liste an, bis der Nutzer zustimmt", async (t) => {
+    const fake = await daemon(t, { "safety.confirm": () => ({ allowed: false, changed: false }) });
+    const model = script(reply("a", act(typed, ["click", { target: "Senden", x: 5, y: 5, critical: true }])), reply("fertig"));
+    await start(fake, model).outcome;
+    assert.match(fake.calls.find(({ method }) => method === "safety.confirm")!.params.text, /Senden.*\nAlso: .*Type into/);
+    assert.deepEqual(fake.inputs(), []);
+  });
+
+  for (const [name, halt] of [
+    ["ein Abbruch", (stop: AbortController) => (stop.abort(new Error("cancelled")), {})],
+    ["der Not-Aus", () => fail(KILLED, "killed")],
+    ["der Abbruch im Daemon", () => fail(CANCELLED, "cancelled")],
+  ] as const) {
+    test(`${name} beendet den Lauf mitten in der Liste`, async (t) => {
+      const stop = new AbortController();
+      const fake = await daemon(t, { "input.text": () => halt(stop) }), model = script(reply("a", act(click(), typed, enter, click())), reply("nie"));
+      await assert.rejects(start(fake, model, { signal: stop.signal }).outcome);
+      assert.deepEqual(fake.inputs(), ["input.pointer", "input.pointer", "input.text"]);
+      assert.equal(model.seen.length, 1);
+      assert.equal(fake.calls.at(-1)!.method, "session.stop");
+    });
+  }
+
+  test("ein Abbruch beendet auch das Warten in der Liste sofort", async (t) => {
+    const stop = new AbortController(), begin = performance.now();
+    const fake = await daemon(t, { "input.pointer": () => (setTimeout(() => stop.abort(new Error("cancelled")), 50), {}) });
+    await assert.rejects(start(fake, script(reply("a", act(click(), ["wait", { seconds: 10 }], enter))), { signal: stop.signal }).outcome);
+    assert.ok(performance.now() - begin < 1000);
+    assert.deepEqual(fake.inputs(), ["input.pointer"]);
+  });
+
+  test("eine Pause lässt den Rest der Liste liegen", async (t) => {
+    const pause = new Pause();
+    const fake = await daemon(t, { "input.text": () => (pause.begin(), { delivered: true }) }), model = script(reply("a", act(typed, enter)), reply("fertig"));
+    await start(fake, model, { pause, phase: (phase) => { if (phase === "paused") setTimeout(() => pause.end(), 20); } }).outcome;
+    assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. .*user paused you here/);
+    assert.ok(!fake.inputs().includes("input.key"));
+  });
 });
