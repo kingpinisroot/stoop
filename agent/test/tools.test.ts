@@ -35,7 +35,7 @@ test("schreibt ohne Stelle dorthin, wo gerade geklickt wurde", () => {
   };
   const click: [string, object] = ["click", { target: "Feld", x: 7, y: 8, critical: false }];
   assert.deepEqual(after(click).run![0], ["input.pointer", { action: "click", x: 7, y: 8 }]);
-  // Nach einer Taste kann der Fokus woanders sein.
+  // After a key, the focus can be somewhere else.
   assert.ok(after(click, ["key", { keys: "Tab", critical: false }]).error);
 });
 
@@ -69,7 +69,7 @@ test("Enter nach Text im Terminal fragt so lange, bis es wirklich lief", () => {
   assert.equal(enter().ask, undefined);
   plan({ id: "1", name: "type", args: { target: "T", x: 1, y: 1, text: "make clean", terminal: true, critical: false } }).done!();
   assert.match(enter().ask!, /make clean/);
-  const again = enter(); // abgelehnt, also noch nicht ausgeführt
+  const again = enter(); // declined, so not run yet
   assert.match(again.ask!, /make clean/);
   again.done!();
   assert.equal(enter().ask, undefined);
@@ -80,7 +80,7 @@ test("voller Zugriff fragt nur noch bei Zerstörerischem und bei Geld", () => {
   const click = (target: string, critical = true) => full("click", { target, x: 1, y: 1, critical });
   for (const target of ["button Senden", "Submit", "Beitrag posten", "Install", "Speichern", "Share", "menu Format", "checkbox Agree", "Tab Bold text formatting"]) assert.equal(click(target), undefined, target);
   for (const target of ["Delete all", "Format", "button Format…", "Format Partition…", "Format Disk", "Alle löschen", "Papierkorb leeren", "Reset settings", "Deinstallieren", "Buy now", "Jetzt bezahlen", "Überweisen", "Overwrite"]) assert.ok(click(target, false), target);
-  // „OK“ kann alles heißen. Dann zählt, was das Modell dazu sagt.
+  // "OK" can mean anything. Then what the model says about it counts.
   for (const target of ["OK", "button Yes", "Weiter", ""]) assert.deepEqual([!!click(target, true), click(target, false)], [true, undefined], target);
 
   const type = (text: string, terminal = true) => full("type", { target: "T", x: 1, y: 1, text, terminal, critical: true });
@@ -100,7 +100,7 @@ test("voller Zugriff: Enter fragt nur nach riskantem Text im Terminal", () => {
   type("make test");
   assert.equal(enter().ask, undefined);
   enter().done!();
-  // Auch in Stücken
+  // Also in pieces
   type("git");
   type("push");
   assert.match(enter().ask!, /git push/);
@@ -134,7 +134,7 @@ test("zerlegt eine Liste in einzelne Aktionen mit derselben ID", () => {
   assert.deepEqual(list({ actions: [{ action: "click", x: 1 }, { action: "key", keys: "Enter" }] }), [
     { id: "a", name: "click", args: { x: 1 } }, { id: "a", name: "key", args: { keys: "Enter" } },
   ]);
-  // Unbrauchbares wird genau ein Fehler, statt still zu verschwinden.
+  // Unusable input becomes exactly one error, instead of disappearing silently.
   for (const args of [undefined, null, {}, { actions: [] }, { actions: "click" }, { actions: [7] }, { actions: [null] }]) {
     assert.deepEqual(list(args).map((call) => planner().plan(call).error), ["The arguments are not a valid JSON object."], JSON.stringify(args));
   }
@@ -149,10 +149,10 @@ test("rechnet Tausendstel und Pixel eines kleineren Bildes in Pixel des Bildschi
   assert.deepEqual(at({ x: 500, y: 500, kind: "left" }, 1000), { x: 800, y: 450, kind: "left" });
   assert.deepEqual([at({ x: 0, y: 0 }, 1000), at({ x: 1000, y: 1000 }, 1000), at({ x: 999, y: 999 }, 1000)], [{ x: 0, y: 0 }, { x: 1599, y: 899 }, { x: 1598, y: 899 }]);
   assert.deepEqual([at({ x: 1200, y: 5 }), at({ x: 0, y: 899 })], [{ x: 1200, y: 5 }, { x: 0, y: 899 }]);
-  // Halb so groß: Jedes Pixel steht für vier, getroffen wird die Mitte. Tausendstel hängen nicht an der Bildgröße.
+  // Half the size: each pixel stands for four, the center is hit. Thousandths do not depend on the picture size.
   assert.deepEqual([at({ x: 0, y: 449 }, undefined, 800, 450), at({ x: 799, y: 100 }, undefined, 800, 450)], [{ x: 1, y: 899 }, { x: 1599, y: 201 }]);
   assert.deepEqual(at({ x: 500, y: 500 }, 1000, 800, 450), { x: 800, y: 450 });
-  // Unsinn landet nie irgendwo auf dem Bildschirm, sondern wird abgelehnt.
+  // Nonsense never lands anywhere on the screen, it is rejected instead.
   for (const args of [at({ x: 1200, y: -5 }, 1000), at({ x: 1600, y: 900 }), at({ x: 900, y: 450 }, undefined, 800, 450)]) {
     assert.deepEqual(args, { x: NaN, y: NaN });
     assert.match(planner().plan({ id: "1", name: "type", args }).error!, /inside the screenshot/);
@@ -169,7 +169,7 @@ suite("was nur geplant war, gilt nicht als geschehen", () => {
   test("ein Enter vergisst nur, was davor getippt wurde", () => {
     for (const access of ["safe", "full"] as const) {
       const { begin, plan } = planner(access);
-      // Erst ist die ganze Liste geplant, dann läuft sie.
+      // First the whole list is planned, then it runs.
       [shell("cd app"), press("Enter"), shell("sudo make deploy")].map(plan).forEach(run);
       begin();
       assert.match(plan(press("Enter")).ask!, /“sudo make deploy”/, access);
@@ -223,11 +223,11 @@ suite("was nur geplant war, gilt nicht als geschehen", () => {
       return plan(type);
     };
     assert.deepEqual(next([field], 1).at, [1, 2]);
-    // Nicht gelaufen, nur zum Teil gelaufen, oder erst nach einer Rückfrage gelaufen
+    // Not run, only partly run, or run only after an approval prompt
     for (const [calls, done] of [[[field], 0], [[field, send], 1], [[send], 0], [[send], 1], [[field, press("Tab")], 2]] as [Call[], number][]) {
       assert.match(next(calls, done).error!, /inside the screenshot/, `${calls.length} geplant, ${done} gelaufen`);
     }
-    // Auch eine Antwort ohne Aktionen dazwischen macht den alten Fokus nicht wieder gültig.
+    // Even an answer without actions in between does not make the old focus valid again.
     const { begin, plan } = planner();
     [field].map(plan).forEach(run);
     begin();

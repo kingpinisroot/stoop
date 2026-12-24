@@ -1,5 +1,5 @@
-//! Einstellungen und Umgebungsvariablen. Full Access und Hands-free stehen hier bewusst nicht:
-//! Beide beginnen nach jedem Start ausgeschaltet.
+//! Settings and environment variables. Full Access and hands-free are deliberately not here:
+//! Both start turned off after every launch.
 
 use std::{env, fs, path::PathBuf};
 
@@ -21,7 +21,7 @@ impl Language {
         ["Auto", "DE", "EN"][self as usize]
     }
 
-    /// Kürzel für die Spracherkennung. Ohne Angabe erkennt sie die Sprache selbst.
+    /// Code for speech recognition. Without a code, it detects the language itself.
     pub fn code(self) -> Option<&'static str> {
         [None, Some("de"), Some("en")][self as usize]
     }
@@ -31,14 +31,14 @@ impl Language {
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
-    /// Kennung aus [`crate::voice::stt::Backend`].
+    /// Identifier from [`crate::voice::stt::Backend`].
     pub speech_model: String,
     pub speak_results: bool,
-    /// Solange hier nichts steht, gilt `STOOP_PROFILE`.
+    /// As long as nothing is set here, `STOOP_PROFILE` applies.
     pub turbo: Option<bool>,
 }
 
-/// Das Profil des Agenten mit dem schnellsten Modell.
+/// The agent profile with the fastest model.
 pub const TURBO: &str = "turbo";
 
 impl Settings {
@@ -63,13 +63,13 @@ fn path() -> PathBuf {
     folder("XDG_CONFIG_HOME", ".config").join("control-center.json")
 }
 
-/// Der Ordner von stoop unter einem der XDG-Verzeichnisse.
+/// The stoop folder under one of the XDG directories.
 pub fn folder(variable: &str, default: &str) -> PathBuf {
     let base = env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
     base.unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(default)).join("stoop")
 }
 
-/// Wert aus der Umgebung oder aus `~/.config/stoop/.env`, wie beim Agenten.
+/// Value from the environment or from `~/.config/stoop/.env`, as with the agent.
 pub fn secret(name: &str) -> Option<String> {
     let value = env::var(name).ok().or_else(|| {
         let file = fs::read_to_string(folder("XDG_CONFIG_HOME", ".config").join(".env")).ok()?;

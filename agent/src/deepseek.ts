@@ -1,8 +1,8 @@
-// DeepSeek im gemessenen Fast Path: ohne Thinking.
+// DeepSeek in the measured fast path: without thinking.
 import { Chat, type Connection } from "./chat.ts";
 
 export class DeepSeek extends Chat {
-  // Mit 1920x1080 traf das Modell 20 von 36 kleinen Zielen, mit 1600x900 31 und mit 1280x720 nur 24.
+  // With 1920x1080 the model hit 20 of 36 small targets, with 1600x900 31, and with 1280x720 only 24.
   override readonly picture = { max_pixels: 1600 * 900, quality: 80 };
 
   constructor(key: string, more: Connection = {}) {

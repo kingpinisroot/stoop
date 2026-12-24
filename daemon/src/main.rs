@@ -1,5 +1,5 @@
-//! Lokaler Dienst, über den der Agent den Bildschirm sieht und Maus und Tastatur bedient.
-//! Ein Unix-Socket nur für denselben Nutzer, kein Netzwerk.
+//! Local service through which the agent sees the screen and operates mouse and keyboard.
+//! A Unix socket for the same user only, no network.
 
 #[cfg(feature = "capture")]
 mod capture;
@@ -42,8 +42,8 @@ compile_error!("At least one of the features `capture` and `input` must be enabl
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// Protokoll auf stderr, mit Sekunden seit dem Start. Der Text entsteht vor der Zeitangabe, denn
-/// manche Aufrufer berechnen ihn erst beim Loggen.
+/// Log to stderr, with seconds since start. The text is built before the timestamp, because
+/// some callers only compute it when logging.
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {{
@@ -79,7 +79,7 @@ async fn main() -> io::Result<()> {
     };
     let _ = daemon.kill_now(reason).await;
     let _ = fs::remove_file(&path);
-    // Nicht auf hängende Threads warten: Die Sitzung ist zu, und Mutter räumt den Rest auf.
+    // Do not wait for hanging threads: the session is closed, and Mutter cleans up the rest.
     std::process::exit(0)
 }
 
@@ -98,7 +98,7 @@ async fn listen() -> io::Result<(UnixListener, PathBuf)> {
     let path = dir.join("daemon.sock");
     match UnixStream::connect(&path).await {
         Ok(_) => return Err(io::Error::new(io::ErrorKind::AddrInUse, "stoopd is already running")),
-        // Rest eines abgestürzten Daemons.
+        // Remnant of a crashed daemon.
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(&path)?,
         Err(_) => {}
     }

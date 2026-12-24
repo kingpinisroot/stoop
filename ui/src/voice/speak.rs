@@ -1,4 +1,4 @@
-//! Liest Ergebnisse über die Sprachausgabe des Systems vor (`spd-say`), lokal und ohne eigenes Modell.
+//! Reads results aloud through the system speech output (`spd-say`), locally and without its own model.
 
 use std::{process::Stdio, time::Duration};
 
@@ -8,18 +8,18 @@ use crate::settings::Language;
 
 use super::words::is_german;
 
-/// Längere Texte liest niemand gern zu Ende mit.
+/// Nobody likes to listen to longer texts to the end.
 const LONGEST: usize = 400;
 
 pub fn is_available() -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join("spd-say").exists()))
 }
 
-/// Kehrt zurück, wenn der Text gesprochen oder mit [`hush`] abgebrochen ist.
+/// Returns when the text has been spoken or cancelled with [`hush`].
 pub async fn say(text: String, language: Language) {
     let code = language.code().unwrap_or(if is_german(&text) { "de" } else { "en" });
     let short: String = text.chars().take(LONGEST).collect();
-    // Ohne Tonausgabe wartet `spd-say` für immer, und so lange hörte Hands-free nur auf „Stopp“.
+    // Without sound output, `spd-say` waits forever, and for that long hands-free only listened for "stop".
     let limit = Duration::from_millis(5000 + 100 * short.chars().count() as u64);
     let said = Command::new("spd-say").args(["--wait", "--language", code, "--", &short]).stdin(Stdio::null()).kill_on_drop(true).status();
     match timeout(limit, said).await {

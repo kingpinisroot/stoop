@@ -1,4 +1,4 @@
-//! Mikrofon über PipeWire. Der Strom lebt nur, solange jemand spricht oder Hands-free an ist.
+//! Microphone via PipeWire. The stream only lives while someone is speaking or hands-free is on.
 
 use std::{cell::RefCell, error::Error, rc::Rc, thread, time::Duration};
 
@@ -12,13 +12,13 @@ use pw::spa::{
     utils::{Direction, SpaTypes},
 };
 
-/// Alle Modelle erwarten 16 kHz mono.
+/// All models expect 16 kHz mono.
 pub const RATE: u32 = 16_000;
 
 pub struct Mic(pw::channel::Sender<()>);
 
 impl Mic {
-    /// `heard` bekommt den Ton in kleinen Stücken, `failed` höchstens einmal den Grund für ein Ende.
+    /// `heard` gets the sound in small chunks, `failed` gets the reason for an end at most once.
     pub fn open(heard: impl FnMut(&[f32]) + 'static + Send, failed: impl FnOnce(String) + Send + 'static) -> Self {
         let (quit, stop) = pw::channel::channel();
         let run = move || {
@@ -51,15 +51,15 @@ fn run(mut heard: impl FnMut(&[f32]) + 'static, stop: pw::channel::Receiver<()>)
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::MEDIA_ROLE => "Communication",
-            // So zeigt GNOME an, wer das Mikrofon benutzt.
+            // This is how GNOME shows who is using the microphone.
             *pw::keys::APP_NAME => "stoop",
             *pw::keys::NODE_LATENCY => "512/16000",
         },
     )?;
     let mut samples = Vec::new();
-    // Bricht der Strom von selbst ab, muss das jemand erfahren. Sonst wäre Hands-free taub, ohne es zu sagen.
+    // If the stream breaks on its own, someone must find out. Otherwise hands-free would be deaf without saying so.
     let broken = Rc::new(RefCell::new(None));
-    // Der Listener muss vor dem Stream fallen (pipewire-rs #123), deshalb steht er darunter.
+    // The listener must be dropped before the stream (pipewire-rs #123), so it is declared below.
     let _listener = stream
         .add_local_listener::<()>()
         .state_changed({
@@ -111,5 +111,5 @@ fn run(mut heard: impl FnMut(&[f32]) + 'static, stop: pw::channel::Receiver<()>)
     Ok(stream.disconnect()?)
 }
 
-/// So lange darf es dauern, bis der erste Ton kommt.
+/// This long may pass until the first sound arrives.
 pub const PATIENCE: Duration = Duration::from_secs(2);

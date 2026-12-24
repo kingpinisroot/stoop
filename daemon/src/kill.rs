@@ -1,8 +1,8 @@
-//! Not-Aus. In jedem Build enthalten, unabhängig von Features.
+//! Kill switch. Included in every build, regardless of features.
 //!
-//! [`Kill::trigger`] ist der einzige Eingang. RPC `safety.kill`, Signale und das Ende der
-//! Freigabe durch GNOME rufen ihn auf; ein GlobalShortcuts- oder evdev-Watcher würde dasselbe tun.
-//! Danach bleibt der Daemon gesperrt, bis `daemon.reset` kommt.
+//! [`Kill::trigger`] is the only entry point. RPC `safety.kill`, signals and the end of the
+//! permission granted by GNOME call it; a GlobalShortcuts or evdev watcher would do the same.
+//! After that the daemon stays locked until `daemon.reset` comes.
 
 use std::time::Instant;
 use tokio::sync::watch;

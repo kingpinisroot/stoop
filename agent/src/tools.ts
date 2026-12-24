@@ -1,28 +1,28 @@
-// Werkzeuge für das Modell und die festen Regeln, wann vorher ein Mensch gefragt wird.
+// Tools for the model and the fixed rules for when a human is asked first.
 import type { Shot } from "./daemon.ts";
 import { Items } from "./partial.ts";
 import type { Call, Listen, Tool } from "./provider.ts";
 
-/** `safe` fragt bei allem Kritischen. `full` fragt nur noch bei Zerstörerischem und bei Geld. */
+/** `safe` asks for anything critical. `full` only asks for destructive things and money. */
 export type Access = "safe" | "full";
 
-/** Ein geprüfter Aufruf. Mit `error` war er unbrauchbar, der Text geht dann an das Modell. */
+/** A checked call. With `error` it was unusable, the text then goes to the model. */
 export type Step = {
-  /** Für Menschen, im Terminal und in der Rückfrage. */
+  /** For humans, in the terminal and in the approval prompt. */
   label: string;
   error?: string;
-  /** Warum vorher gefragt wird. Ohne Grund läuft der Schritt sofort. */
+  /** Why it asks first. Without a reason the step runs right away. */
   ask?: string;
-  /** Stelle eines Klicks, damit der Zeiger sie bei der Rückfrage zeigen kann. */
+  /** Spot of a click, so the pointer can show it in the approval prompt. */
   at?: [number, number];
-  /** Aufrufe an den Daemon, der Reihe nach. */
+  /** Calls to the daemon, in order. */
   run?: [method: string, params: object][];
   seconds?: number;
-  /** Läuft, nachdem der Schritt wirklich ausgeführt wurde. */
+  /** Runs after the step was actually carried out. */
   done?: () => void;
 };
 
-/** Pixel, oder mit `grid` Teile der Bildbreite und -höhe. */
+/** Pixels, or with `grid` parts of the picture width and height. */
 const point = (grid?: number) => ({
   x: { type: "integer", description: grid ? `From 0 at the left edge of the screenshot to ${grid} at the right edge` : "Pixels from the left edge of the screenshot" },
   y: { type: "integer", description: grid ? `From 0 at the top edge of the screenshot to ${grid} at the bottom edge` : "Pixels from the top edge of the screenshot" },
@@ -64,7 +64,7 @@ const actions = (grid?: number) => [
   action("wait", "Wait, for example while a page loads.", { seconds: { type: "integer", minimum: 1, maximum: 10 } }),
 ];
 
-/** Ein einziges Werkzeug mit einer Liste. Mehrere Aufrufe in einer Antwort schickt Gemini nie und DeepSeek nur manchmal. */
+/** One single tool with a list. Gemini never sends several calls in one answer, and DeepSeek only sometimes. */
 export const toolbox = (grid?: number): Tool[] => [{
   name: "act",
   description: "Carry out one or more actions, in this order. Stops at the first one that fails. A new screenshot follows after the last one.",
@@ -74,7 +74,7 @@ export const toolbox = (grid?: number): Tool[] => [{
   },
 }];
 
-/** Macht aus einem Aufruf von `act` einzelne Aktionen mit derselben ID. */
+/** Turns one call of `act` into single actions with the same ID. */
 export function unpack(call: Call): Call[] {
   if (call.name !== "act") return [call];
   const list = (call.args as { actions?: unknown } | null | undefined)?.actions;
@@ -89,8 +89,9 @@ function single(id: string, item: unknown): Call {
 }
 
 /**
- * Wie `unpack`, aber für eine Antwort, die noch ankommt: liefert jede Aktion, sobald sie vollständig ist. Ruft das
- * Modell etwas anderes auf als `act`, wartet ab da alles auf die ganze Antwort, damit die Reihenfolge stimmt.
+ * Like `unpack`, but for an answer that is still arriving: returns each action as soon as it is complete.
+ * If the model calls something other than `act`, from then on everything waits for the whole answer, so that
+ * the order is right.
  */
 export function unpacker(): (...piece: Parameters<Listen>) => Call[] {
   const lists = new Map<string, Items>();
@@ -111,37 +112,40 @@ const WHEEL: Record<string, [number, number]> = { up: [0, -1], down: [0, 1], lef
 
 const any = (...parts: RegExp[]) => new RegExp(parts.map((part) => part.source).join("|"), "i");
 
-/** Beschriftungen, bei denen auch mit vollem Zugriff gefragt wird: Es geht etwas verloren oder es kostet Geld. */
+/** Labels that are asked about even with full access: something gets lost or it costs money. */
 const DESTRUCTIVE = any(
   /löschen|entfernen|papierkorb|leeren|verwerfen|überschreiben|zurücksetzen|formatieren|kündigen|deinstallieren/,
   /bestellen|bezahlen|überweisen|\b(kaufen|buchen)\b/,
   /\b(delete|remove|erase|wipe|trash|discard|overwrite|reset|uninstall|buy|purchase|order|pay|checkout|transfer)\b/,
-  // Das Menü „Format“ einer Textverarbeitung ist harmlos, der Knopf nicht.
+  // The "Format" menu of a word processor is harmless, the button is not.
   /\bformat\s+(disk|drive|partition|volume|usb|sd)\b|^\W*(button|knopf|schaltfläche)?\W*format\W*$/,
 );
 
-/** Dazu kommt ohne vollen Zugriff, was andere erreicht. Das Modell stuft solche Klicks nicht zuverlässig als kritisch ein. */
+/** On top of that, without full access, anything that reaches others is asked about. The model does not
+ * reliably rate such clicks as critical. */
 const TARGETS = any(
   DESTRUCTIVE,
   /installieren|senden\b|schicken\b|einreichen|veröffentlichen|freigeben|\b(posten|teilen)\b/,
   /\b(send|submit|publish|share|install)\b/,
 );
 
-/** Sagt nichts darüber, was passiert. Mit vollem Zugriff zählt dann, ob das Modell den Klick für kritisch hält. */
+/** Says nothing about what happens. With full access, whether the model considers the click critical then
+ * counts. */
 const VAGUE = /^\W*(button|knopf|schaltfläche)?\W*(ok|okay|yes|ja|confirm|bestätigen|continue|weiter|fortfahren|proceed|apply|anwenden|allow|erlauben)\W*$/i;
 
-/** Befehle, bei denen immer gefragt wird, auch wenn das Modell kein Terminal gemeldet hat. */
+/** Commands that are always asked about, even if the model did not report a terminal. */
 const COMMANDS = any(
   /\b(sudo|doas|pkexec|mkfs|wipefs|shred|shutdown|reboot|poweroff|systemctl|killall|pkill|userdel|usermod|crontab)\b/,
   /\brm\s+\S|\bdd\s+\w+=|\bch(mod|own)\s|\bfind\b.*\s-(delete|exec|ok)|\bmv\b.*\s\/dev\/|\bkill\s+-?\d/,
   /\bgit\s+(push|reset|clean|restore|checkout\s+(--|\.)|branch\s+-d|stash\s+(drop|clear))/,
   /\b(apt|apt-get|dnf|pacman|snap|flatpak|pip3?|npm|cargo|docker|podman)\b.*\s(remove|purge|uninstall|autoremove|prune|rm|rmi|-R\w*)\b/,
   /\b(drop\s+(table|database|schema)|delete\s+from|truncate\s+table)\b/,
-  // Was hier läuft, ist im Text nicht zu sehen.
+  // What runs here is not visible in the text.
   /\|\s*(sudo\s+)?((ba|z|da|fi|k)?sh|python3?|perl|node)\b|\bbase64\s+(-d|--decode)|\beval\s|>\s*\/(dev|etc)\//,
 );
 
-/** Rechnet Stellen im Bild in Pixel des Bildschirms um. Was außerhalb liegt, wird zu NaN und damit abgelehnt. */
+/** Converts positions in the picture into pixels of the screen. What lies outside becomes NaN and is
+ * rejected that way. */
 export function pixels(call: Call, grid: number | undefined, shot: Pick<Shot, "width" | "height" | "image_width" | "image_height">): Call {
   if (typeof call.args !== "object" || call.args === null) return call;
   const args = { ...call.args } as Record<string, unknown>;
@@ -149,30 +153,31 @@ export function pixels(call: Call, grid: number | undefined, shot: Pick<Shot, "w
     const value = args[axis];
     if (typeof value !== "number") continue;
     if (value < 0 || (grid ? value > grid : value >= shown)) args[axis] = NaN;
-    // Der äußerste Wert meint noch das letzte Pixel.
+    // The outermost value still means the last pixel.
     else if (grid) args[axis] = Math.min(Math.round(value * size / grid), size - 1);
-    // Ein Pixel im kleinen Bild steht für eine Fläche, gemeint ist ihre Mitte.
+    // One pixel in the small picture stands for an area, the model means its center.
     else args[axis] = Math.floor((value + 0.5) * size / shown);
   }
   return { ...call, args };
 }
 
 /**
- * Übersetzt Aufrufe in Schritte für den Daemon. Geplant wird eine ganze Liste, bevor der erste Schritt läuft. Was nur
- * geplant war und dann ausfiel, darf hier deshalb nie als geschehen gelten.
+ * Translates calls into steps for the daemon. A whole list is planned before the first step runs. What was
+ * only planned and then dropped must therefore never count as done here.
  */
 export function planner(access: Access = "safe") {
   const full = access === "full";
-  /** Texte, die in einem Terminal stehen können, ohne dass ein Enter sie ausgeführt hat. */
+  /** Texts that can be in a terminal without Enter having run them. */
   let typed: { text: string }[] = [];
-  /** Ob die letzte Stelle, an der wirklich geklickt oder getippt wurde, das Terminal war. */
+  /** Whether the last spot that was really clicked or typed in was the terminal. */
   let inside = false;
-  /** Dort liegt nach allem bisher Geplanten der Fokus, und dort lag er nach dem letzten Schritt, der wirklich lief. */
+  /** The focus is there after everything planned so far, and it was there after the last step that really ran. */
   let focus: Step["at"], clicked: Step["at"];
   let planned = 0, ran = 0;
 
   return {
-    /** Eine neue Antwort des Modells beginnt. Lief die letzte nicht ganz durch, weiß niemand, wo der Fokus liegt. */
+    /** A new answer of the model begins. If the last one did not run to the end, nobody knows where the focus
+     * is. */
     begin() {
       if (planned !== ran) [clicked, inside] = [undefined, false];
       focus = clicked;
@@ -180,7 +185,7 @@ export function planner(access: Access = "safe") {
     },
     plan({ name, args }: Call): Step {
       const step = describe(name, args), { done } = step;
-      // Wo erst jemand zustimmen musste, wird nicht noch einmal geklickt, nur weil das Modell die Stelle weglässt.
+      // If someone had to approve the spot, it is not clicked again just because the model leaves it out.
       const at = focus = step.ask ? undefined : step.at;
       planned++;
       return {
@@ -198,16 +203,16 @@ export function planner(access: Access = "safe") {
   function describe(name: string, args: unknown): Step {
     if (typeof args !== "object" || args === null) return { label: name, error: "The arguments are not a valid JSON object." };
     const a = { ...args } as Record<string, any>;
-    // Nach einem Klick ins Feld lässt das Modell die Stelle beim Schreiben gern weg.
+    // After a click into a field, the model likes to leave out the spot when typing.
     if (name === "type" && a.x === undefined && a.y === undefined && focus) [a.x, a.y] = focus;
     if (["click", "scroll", "type"].includes(name)) {
       if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { label: name, error: "x and y must both be numbers inside the screenshot. Say where on it this is." };
       a.x = Math.round(a.x), a.y = Math.round(a.y);
     }
-    // Fehlt die Angabe, zählt der Schritt als kritisch.
+    // If the entry is missing, the step counts as critical.
     const flagged = a.critical === false ? undefined : "The model marks this as critical.";
-    // Ohne Beschriftung greifen die festen Regeln nicht, dann entscheidest du. Den Aufruf abzuweisen hilft nicht:
-    // Das Modell lässt sie etwa bei jedem vierten kritischen Klick weg und schickt danach oft genau dasselbe wieder.
+    // Without a label the fixed rules do not apply, then you decide. Rejecting the call does not help:
+    // The model leaves it out on about every fourth critical click and then often sends exactly the same again.
     const place = a.target ? short(String(a.target), 60) : "an unnamed spot";
     const unnamed = a.target ? undefined : "The model does not say what is there.";
 
@@ -230,11 +235,11 @@ export function planner(access: Access = "safe") {
         return { label: `Scroll ${direction} ${amount}x`, run: [["input.pointer", { action: "scroll", x, y, dx: dx * amount, dy: dy * amount }]] };
       }
       case "key": {
-        // Der Daemon kennt auch Namen wie `Control_L`.
+        // The daemon also knows names like `Control_L`.
         const keys = String(a.keys).toLowerCase().split("+").map((key) => key.trim().replace(/_[lr]$/, ""));
         const has = (...names: string[]) => names.some((key) => keys.includes(key));
         const enter = has("enter", "return", "kp_enter", "iso_enter", "linefeed"), ctrl = has("ctrl", "control", "strg"), alt = has("alt", "option");
-        // Auch diese drei schicken in einer Shell die Zeile ab.
+        // These three also submit the line in a shell.
         const runs = enter || ctrl && has("j", "m", "o");
         const lines = [...typed], command = lines.map(({ text }) => text).join(" ");
         let rule: string | undefined;
@@ -246,9 +251,9 @@ export function planner(access: Access = "safe") {
         else if (enter && ctrl) rule = "This often sends something.";
         else if (alt && has("f4") || ctrl && has("q")) rule = "This closes a program.";
         else if (alt && has("f2")) rule = "This opens a prompt that runs commands.";
-        // Erst nach dem Ausführen vergessen, sonst käme ein abgelehntes Enter beim zweiten Versuch durch. Und nur, was
-        // davor getippt war: Der Text dahinter ist schon geplant, steht dann aber noch im Terminal. Ein Enter in einem
-        // anderen Fenster hat ihn auch nicht ausgeführt.
+        // Forget only after running, otherwise a declined Enter would get through on the second try. And only
+        // what was typed before: the text after it is already planned, but then still sits in the terminal. An
+        // Enter in another window did not run it either.
         const done = enter ? () => { if (inside) typed = typed.filter((line) => !lines.includes(line)); } : undefined;
         return { label: `Press ${a.keys}`, ask: rule ?? (full ? undefined : flagged), run: [["input.key", { keys: a.keys }]], done };
       }
@@ -273,7 +278,7 @@ export function planner(access: Access = "safe") {
   }
 }
 
-/** Anfang und Ende in einer Zeile. Was fehlt, wird genannt, damit niemand etwas Ungesehenes erlaubt. */
+/** Beginning and end in one line. What is missing is named, so nobody allows something unseen. */
 export function short(text: string, max: number): string {
   const line = text.trim().replace(/\s+/g, " ");
   if (line.length <= max) return `“${line}”`;

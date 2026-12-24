@@ -1,4 +1,4 @@
-//! Startet den Agenten (`stoop --json`) für eine Aufgabe und liest seine Meldungen.
+//! Starts the agent (`stoop --json`) for a task and reads its messages.
 
 use std::{
     env,
@@ -19,7 +19,7 @@ use tokio::{
 
 use crate::settings;
 
-/// So lange darf ein abgebrochener Agent noch aufräumen.
+/// How long a cancelled agent may still clean up.
 const GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,9 +33,9 @@ pub enum Access {
 pub struct Job {
     pub task: String,
     pub access: Access,
-    /// Vorige Aufgabe und wie sie endete.
+    /// Previous task and how it ended.
     pub previous: Option<(String, String)>,
-    /// Mit dem schnellsten Modell statt mit dem eingestellten.
+    /// With the fastest model instead of the configured one.
     pub turbo: bool,
 }
 
@@ -44,7 +44,7 @@ pub struct Job {
 pub enum Phase {
     Looking,
     Thinking,
-    /// Der Anbieter nimmt gerade keine Anfrage an.
+    /// The provider is not accepting requests right now.
     Waiting,
     Acting,
     Asking,
@@ -78,18 +78,18 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wish {
     Run,
-    /// Zwischen zwei Eingaben ruhen
+    /// Rest between two inputs
     Rest,
     Cancel,
     Kill,
 }
 
-/// Hält den Agenten an. Fällt der Griff weg, endet der Agent ebenfalls.
+/// Stops the agent. If the handle is dropped, the agent ends too.
 #[derive(Debug)]
 pub struct Handle(watch::Sender<Wish>);
 
 impl Handle {
-    /// Nach einem Abbruch gibt es kein Zurück.
+    /// There is no way back after a cancel.
     fn wish(&self, wish: Wish) {
         self.0.send_if_modified(|now| !matches!(now, Wish::Cancel | Wish::Kill) && std::mem::replace(now, wish) != wish);
     }
@@ -102,13 +102,13 @@ impl Handle {
         self.wish(Wish::Cancel);
     }
 
-    /// Beendet den Prozess, ohne ihm Zeit zu lassen.
+    /// Ends the process without giving it time.
     pub fn kill(&self) {
         self.0.send_replace(Wish::Kill);
     }
 }
 
-/// Der Strom endet immer mit genau einem [`Event::End`].
+/// The stream always ends with exactly one [`Event::End`].
 pub fn start(job: Job) -> (Handle, impl Stream<Item = Event> + Send + 'static) {
     let (wish, wishes) = watch::channel(Wish::Run);
     let stream = iced::stream::channel(64, async move |mut out: Sender<Event>| {
@@ -123,7 +123,7 @@ async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event
     let mut child = Command::new(&program)
         .args(args)
         .arg("--json")
-        // Auch das leere Wort zählt mehr als eine Zeile in `.env`.
+        // Even the empty value takes precedence over a line in `.env`.
         .env("STOOP_PROFILE", if job.turbo { settings::TURBO } else { "" })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -139,7 +139,7 @@ async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
     let mut errors = child.stderr.take().expect("stderr is piped");
-    // Mitlesen, sonst bliebe der Agent an einer vollen Pipe hängen.
+    // Read along, otherwise the agent would hang on a full pipe.
     let errors = tokio::spawn(async move {
         let mut text = Vec::new();
         let _ = (&mut errors).take(64 * 1024).read_to_end(&mut text).await;
@@ -148,7 +148,7 @@ async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event
     });
     let previous = job.previous.map(|(task, outcome)| json!({ "task": task, "outcome": outcome }));
     let access = if job.access == Access::Full { "full" } else { "safe" };
-    // Die Aufgabe geht über stdin, in der Prozessliste könnte sie jeder lesen.
+    // The task goes via stdin because anyone could read it in the process list.
     let request = json!({ "task": job.task, "access": access, "previous": previous });
     let _ = stdin.write_all(format!("{request}\n").as_bytes()).await;
 
@@ -171,7 +171,7 @@ async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event
                         let _ = child.kill().await;
                         return Ok(cancelled());
                     }
-                    // Fällt der Griff weg, endet der Lauf auch.
+                    // If the handle is dropped, the run ends too.
                     _ if !connected => b"cancel\n",
                     Wish::Cancel => b"cancel\n",
                     Wish::Rest => b"pause\n",
@@ -200,7 +200,8 @@ fn cancelled() -> Event {
     Event::End { result: Outcome::Cancelled, text: "Cancelled.".into() }
 }
 
-/// Im Quellcode-Ordner der Agent von dort, sonst das installierte `stoop`. `STOOP_AGENT` hat Vorrang.
+/// In the source folder, the agent runs from there, otherwise the installed `stoop`. `STOOP_AGENT` takes
+/// precedence.
 fn command() -> (PathBuf, Vec<String>) {
     if let Ok(own) = env::var("STOOP_AGENT") {
         let mut words = own.split_whitespace().map(str::to_owned);
@@ -229,7 +230,7 @@ mod tests {
         assert_eq!(read(r#"{"type":"end","result":"done","text":"b"}"#), Event::End { result: Outcome::Done, text: "b".into() });
     }
 
-    /// Ein Test für alles, denn `STOOP_AGENT` gilt für den ganzen Prozess.
+    /// One test for everything, because `STOOP_AGENT` applies to the whole process.
     #[tokio::test]
     async fn runs_cancels_and_kills_a_process() {
         let folder = env::temp_dir().join(format!("stoop-ui-test-{}", std::process::id()));
@@ -237,7 +238,7 @@ mod tests {
         let run = async |script: &str, stop: fn(&Handle)| {
             let file = folder.join("agent.sh");
             std::fs::write(&file, script).unwrap();
-            // SAFETY: Kein anderer Test in dieser Datei liest oder schreibt die Umgebung.
+            // SAFETY: No other test in this file reads or writes the environment.
             unsafe { env::set_var("STOOP_AGENT", format!("sh {}", file.display())) };
             let (handle, events) = start(Job { task: "Test".into(), access: Access::Full, previous: None, turbo: false });
             let mut events = Box::pin(events);
@@ -254,7 +255,7 @@ mod tests {
         let end = |result, text: &str| Event::End { result, text: text.into() };
         let phase = r#"echo '{"type":"phase","phase":"acting"}'"#;
 
-        // Der Auftrag kommt an, und zwar über stdin.
+        // The job arrives over stdin.
         let (seen, _) = run(
             r#"read -r job; case "$job" in *'"access":"full"'*'"task":"Test"'*) echo '{"type":"end","result":"done","text":"ok"}';; esac"#,
             |_| {},
@@ -268,7 +269,7 @@ mod tests {
         );
         let (seen, took) = run(&polite, Handle::cancel).await;
         assert_eq!((seen.last(), took < GRACE), (Some(&end(Outcome::Cancelled, "x")), true));
-        // Pause und Weiter gehen durch, ein Abbruch danach auch.
+        // Pause and resume go through, and a cancel after them too.
         let resting = format!(
             "read -r job; {phase}; read -r a; read -r b; read -r c; echo \"{{\\\"type\\\":\\\"end\\\",\\\"result\\\":\\\"cancelled\\\",\\\"text\\\":\\\"$a $b $c\\\"}}\""
         );

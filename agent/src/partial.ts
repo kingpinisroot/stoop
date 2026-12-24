@@ -1,14 +1,15 @@
-// Findet in JSON, das noch ankommt, die Elemente einer Liste, die schon vollständig sind.
+// Finds in JSON that is still arriving the items of a list that are already complete.
 
-/** Für `{"…": …, "<key>": [{…}, {…}]}`. Alles andere übergeht es. Ob das Ganze gültig ist, prüft es nicht. */
+/** For `{"…": …, "<key>": [{…}, {…}]}`. It ignores everything else. It does not check whether the whole
+ * thing is valid. */
 export class Items {
   #key: string;
   #text = "";
   #read = 0;
   #depth = 0;
-  /** Beginn des Strings, in dem wir gerade stecken. */
+  /** Start of the string we are currently in. */
   #string = -1;
-  /** Letzter String auf der obersten Ebene, in der Liste der Name davor. */
+  /** Last string on the top level; for the list, the name before it. */
   #name = "";
   #listed = false;
   #start = -1;
@@ -17,7 +18,7 @@ export class Items {
     this.#key = key;
   }
 
-  /** Nimmt das nächste Stück und liefert, was dadurch fertig wurde. */
+  /** Takes the next piece and returns what became complete through it. */
   push(piece: string): unknown[] {
     const found: unknown[] = [];
     this.#text += piece;
@@ -25,7 +26,7 @@ export class Items {
       const at = this.#read, letter = this.#text[at];
       if (this.#string >= 0) {
         if (letter === "\\") {
-          if (at + 1 === this.#text.length) break; // Was maskiert ist, kommt erst mit dem nächsten Stück.
+          if (at + 1 === this.#text.length) break; // What is escaped only arrives with the next piece.
           this.#read++;
         } else if (letter === '"') {
           if (this.#depth === 1) this.#name = this.#text.slice(this.#string + 1, at);
@@ -42,7 +43,7 @@ export class Items {
           try {
             found.push(JSON.parse(this.#text.slice(this.#start, at + 1)));
           } catch {
-            this.#listed = false; // Ab hier stimmt etwas nicht. Das Ende der Antwort klärt es.
+            this.#listed = false; // Something is wrong from here on. The end of the reply clears it up.
           }
         }
         this.#depth--;

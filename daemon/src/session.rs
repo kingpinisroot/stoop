@@ -1,5 +1,5 @@
-//! Eine Sitzung ist eine Portal-Freigabe mit Bildstrom und Eingabe. Sie lebt so lange wie eine
-//! Aufgabe. Ohne Sitzung hält der Daemon nichts offen: keinen Strom, keinen Timer, kein Portal.
+//! A session is a portal permission with a picture stream and input. It lives as long as a
+//! task. Without a session the daemon holds nothing open: no stream, no timer, no portal.
 
 use std::{
     collections::HashSet,
@@ -46,10 +46,10 @@ const IDLE_WITHOUT_REQUEST: Duration = Duration::from_secs(120);
 pub struct Daemon {
     pub kill: Kill,
     active: watch::Sender<Option<Arc<Active>>>,
-    /// Aufbau und Abbau einer Sitzung schließen sich gegenseitig aus.
+    /// Setting up and tearing down a session exclude each other.
     lifecycle: Mutex<()>,
     usage: std::sync::Mutex<Usage>,
-    /// `safety.cancel`: Verbindungen mit einer kleineren Nummer dürfen nichts mehr tun.
+    /// `safety.cancel`: connections with a smaller number may do nothing anymore.
     cancelled: watch::Sender<u64>,
     #[cfg(feature = "input")]
     guard: std::sync::Mutex<Guard>,
@@ -57,12 +57,12 @@ pub struct Daemon {
 
 struct Usage {
     next: u64,
-    /// Verbindungen, die eine Sitzung nutzen. Wer nur zusieht wie das Control Center, zählt nicht.
+    /// Connections that use a session. Those that only watch, like the Control Center, do not count.
     users: HashSet<u64>,
     last: Instant,
 }
 
-/// Eine Verbindung zum Socket.
+/// A connection to the socket.
 #[derive(Clone)]
 pub struct Client {
     id: u64,
@@ -70,13 +70,13 @@ pub struct Client {
 }
 
 struct Active {
-    /// Nummer der Verbindung, die die Sitzung gestartet hat.
+    /// Number of the connection that started the session.
     client: u64,
     portal: Portal,
     parts: Parts,
-    /// Nur eine Eingabe gleichzeitig, auch bei mehreren Clients.
+    /// Only one input at a time, even with several clients.
     turn: Mutex<()>,
-    /// Ende der letzten Eingabe, die noch auf keinem Screenshot zu sehen war.
+    /// End of the last input that was not yet visible on any screenshot.
     acted: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -106,15 +106,15 @@ impl Default for Want {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Screenshot {
-    /// So lange darf sich nichts mehr bewegt haben.
+    /// Nothing may have moved for this long.
     calm_ms: u64,
-    /// So lange wird nach einer Eingabe höchstens auf eine Reaktion gewartet.
+    /// The longest wait for a reaction after an input.
     react_ms: u64,
-    /// Danach kommt das Bild auch dann, wenn sich noch etwas bewegt.
+    /// After that the picture comes even if something still moves.
     timeout_ms: u64,
-    /// Hat der Bildschirm mehr Pixel, wird das Bild verkleinert.
+    /// If the screen has more pixels, the picture is shrunk.
     max_pixels: u32,
-    /// JPEG-Qualität von 1 bis 100.
+    /// JPEG quality from 1 to 100.
     quality: u8,
 }
 
@@ -150,7 +150,7 @@ enum Pointer {
     },
 }
 
-/// Der Zustand, den der Client schon kennt.
+/// The state that the client already knows.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Seen {
@@ -179,7 +179,7 @@ struct Keys {
 #[serde(deny_unknown_fields)]
 struct Text {
     text: String,
-    /// Terminals brauchen `ctrl+shift+v`.
+    /// Terminals need `ctrl+shift+v`.
     #[serde(default = "paste_keys")]
     paste_keys: String,
 }
@@ -195,7 +195,7 @@ fn paste_keys() -> String {
 struct Confirm {
     title: String,
     text: String,
-    /// Ziel eines Klicks. Der Zeiger fährt vor der Frage dorthin, damit du siehst, worum es geht.
+    /// Target of a click. The pointer moves there before the question so you can see what it is about.
     at: Option<(f64, f64)>,
     #[serde(default = "a_minute")]
     timeout_ms: u64,
@@ -219,7 +219,7 @@ impl Client {
         self.daemon.handle(self.id, method, params).await
     }
 
-    /// Ab jetzt hängt eine Sitzung auch an dieser Verbindung, außer sie wurde abgebrochen.
+    /// From now on this connection also counts as a session user, unless it was cancelled.
     pub fn uses_session(&self) {
         let mut usage = self.daemon.usage.lock().unwrap();
         if self.id >= *self.daemon.cancelled.borrow() {
@@ -232,7 +232,7 @@ impl Client {
         !self.daemon.usage.lock().unwrap().users.is_empty()
     }
 
-    /// Die Verbindung ist getrennt. Aktionen, die noch laufen, halten die Sitzung nicht offen.
+    /// The connection is gone. Actions still running do not keep the session open.
     pub fn leave(&self) {
         let mut usage = self.daemon.usage.lock().unwrap();
         if usage.users.remove(&self.id) {
@@ -261,7 +261,7 @@ impl Daemon {
     }
 
     async fn handle(self: &Arc<Self>, client: u64, method: &str, params: Value) -> Result<Value, Error> {
-        // Diese beiden zählen nicht als Nutzung.
+        // These two do not count as usage.
         if method == "daemon.wait" {
             return self.changed(args(params)?).await;
         } else if method == "desktop.notify" {
@@ -275,7 +275,7 @@ impl Daemon {
             "safety.cancel" => self.cancel().await,
             "safety.confirm" => self.confirm(client, params).await,
             "session.start" => self.start(client, args(params)?).await,
-            // Sonst schlösse ein abgebrochener Agent beim Aufräumen die Sitzung seines Nachfolgers.
+            // Otherwise a cancelled agent would close its successor's session while cleaning up.
             "session.stop" if client < *self.cancelled.borrow() => Err(cancelled_error()),
             "session.stop" => {
                 let start = Instant::now();
@@ -305,11 +305,11 @@ impl Daemon {
         self.usage.lock().unwrap().last = Instant::now();
     }
 
-    /// Antwortet, sobald der Zustand nicht mehr `state` ist. So braucht ein Zuschauer keinen Timer.
+    /// Answers as soon as the state is no longer `state`. So a watcher needs no timer.
     async fn changed(&self, Seen { state }: Seen) -> Result<Value, Error> {
         let (mut kill, mut active) = (self.kill.watch(), self.active.subscribe());
         loop {
-            // Während des Aufbaus und Abbaus gilt noch der alte Zustand.
+            // During setup and teardown the old state still applies.
             let now = match (kill.borrow_and_update().is_some(), active.borrow_and_update().is_some()) {
                 (true, _) => "killed",
                 (_, true) => "active",
@@ -317,7 +317,7 @@ impl Daemon {
             };
             if now != state {
                 let mut status = self.status();
-                status["state"] = now.into(); // Nie `busy`, sonst fragte der Client sofort wieder.
+                status["state"] = now.into(); // Never `busy`, otherwise the client would ask again right away.
                 return Ok(status);
             }
             tokio::select! { _ = kill.changed() => {}, _ = active.changed() => {} }
@@ -344,7 +344,7 @@ impl Daemon {
         })
     }
 
-    /// Löst den Not-Aus aus und wartet, bis die Sitzung wirklich zu ist.
+    /// Triggers the kill switch and waits until the session is really closed.
     pub async fn kill_now(&self, reason: &str) -> Result<Value, Error> {
         self.kill.trigger(reason);
         let since = self.kill.since().unwrap_or_else(Instant::now);
@@ -356,9 +356,9 @@ impl Daemon {
         Ok(json!({ "state": "killed", "closed": closed, "kill_ms": ms(since) }))
     }
 
-    /// Bricht die laufende Aktion ab und schließt die Sitzung, ohne den Daemon zu sperren. Alle bisherigen
-    /// Verbindungen verlieren damit ihr Recht zu handeln. Der alte Agent kann also nicht weitermachen,
-    /// ein neuer sofort anfangen.
+    /// Cancels the running action and closes the session without locking the daemon. All previous
+    /// connections lose their right to act. The old agent thus cannot continue, and a new one can
+    /// start at once.
     async fn cancel(&self) -> Result<Value, Error> {
         let start = Instant::now();
         let limit = {
@@ -367,7 +367,7 @@ impl Daemon {
             usage.users.clear();
             usage.next
         };
-        // Ein Aufbau, der noch läuft, bricht von selbst ab.
+        // A setup still running aborts on its own.
         drop(self.lifecycle.lock().await);
         let old = self.active.borrow().clone().filter(|active| active.client < limit);
         let stopped = match old {
@@ -377,7 +377,7 @@ impl Daemon {
         Ok(json!({ "stopped": stopped, "cancel_ms": ms(start) }))
     }
 
-    /// Wartet, bis dieser Client nichts mehr tun darf, und liefert den Grund.
+    /// Waits until this client may do nothing anymore and returns the reason.
     async fn revoked(&self, client: u64) -> Error {
         let mut cancelled = self.cancelled.subscribe();
         tokio::select! {
@@ -400,7 +400,7 @@ impl Daemon {
         Error::new(Error::KILLED, format!("Kill switch active ({}), continue with daemon.reset", self.kill.reason().unwrap_or_default()))
     }
 
-    /// Ob dieser Client noch handeln darf.
+    /// Whether this client may still act.
     fn allowed(&self, client: u64) -> Result<(), Error> {
         if self.kill.reason().is_some() {
             return Err(self.killed());
@@ -447,7 +447,7 @@ impl Daemon {
         Ok(info)
     }
 
-    /// Schließt die Sitzung, wenn der Not-Aus kommt, GNOME sie beendet oder niemand sie mehr nutzt.
+    /// Closes the session when the kill switch comes, GNOME ends it, or nobody uses it anymore.
     async fn supervise(self: Arc<Self>, active: Arc<Active>) {
         let mut current = self.active.subscribe();
         let broken = tokio::select! {
@@ -461,9 +461,9 @@ impl Daemon {
                 None
             }
         };
-        // Ein unerwartetes Ende sperrt den Daemon. Sonst könnte der Agent mit dem gespeicherten Token
-        // gleich weitermachen, obwohl du in GNOME auf „Beenden“ geklickt hast. Beim normalen Abbau
-        // endet der Strom auch, aber dann ist die Sitzung schon nicht mehr die aktuelle.
+        // An unexpected end locks the daemon. Otherwise the agent could continue right away with the saved
+        // token even though you ended the sharing in GNOME. During normal teardown the stream also ends,
+        // but then the session is no longer the current one.
         if let Some(reason) = broken.filter(|_| self.is_current(&active)) {
             self.kill.trigger(reason);
         }
@@ -487,7 +487,7 @@ impl Daemon {
         }
     }
 
-    /// `only` schützt eine inzwischen neu gestartete Sitzung vor dem Aufräumen der alten.
+    /// `only` protects a session restarted in the meantime from the cleanup of the old one.
     async fn stop(&self, only: Option<&Arc<Active>>) -> bool {
         let _busy = self.lifecycle.lock().await;
         if only.is_some_and(|only| !self.is_current(only)) {
@@ -495,7 +495,7 @@ impl Daemon {
         }
         let Some(active) = self.active.send_replace(None) else { return false };
         let start = Instant::now();
-        // Eine laufende Eingabe endet zuerst. Beim Not-Aus ist das sofort der Fall.
+        // A running input ends first. With the kill switch that happens immediately.
         let _turn = timeout(Duration::from_secs(3), active.turn.lock()).await;
         #[cfg(feature = "input")]
         if let Some(clipboard) = &active.parts.clipboard {
@@ -577,7 +577,7 @@ impl Daemon {
                 "input.key" => {
                     let Keys { keys } = args(params)?;
                     let strokes = input.strokes(&keys).map_err(|e| Error::new(Error::INPUT, e))?;
-                    // Bis zum Tastendruck darf niemand die geprüfte Zwischenablage austauschen.
+                    // Until the key press nobody may swap out the checked clipboard.
                     let mut _held = None;
                     if strokes.contains(&Stroke::Paste)
                         && let Some(clipboard) = parts.clipboard.as_ref()
@@ -609,7 +609,7 @@ impl Daemon {
             }
             .map_err(|e| Error::new(Error::INPUT, e))
         };
-        // Beim Not-Aus fällt `action` mitten im Ablauf weg und lässt dabei alle Tasten los.
+        // On the kill switch `action` is dropped in the middle of the sequence and releases all keys.
         tokio::select! {
             biased;
             why = self.revoked(client) => return Err(why),
@@ -631,11 +631,11 @@ impl Daemon {
         Err(disabled())
     }
 
-    /// Fragt dich mit einer GNOME-Meldung um Erlaubnis. Solange sie offen ist, ruht jede Eingabe,
-    /// der Agent kann sie also nicht selbst wegklicken.
+    /// Asks you for permission with a GNOME notification. While it is open, all input rests,
+    /// so the agent cannot click it away itself.
     ///
-    /// `changed` heißt: Am Zielpunkt ist nach der Antwort etwas anderes zu sehen als bei der Frage.
-    /// Das passiert leicht, denn der Klick auf die Meldung schließt zum Beispiel offene Menüs.
+    /// `changed` means: at the target point something else is visible after the answer than at the question.
+    /// That happens easily, because the click on the notification closes open menus, for example.
     #[cfg(all(feature = "capture", feature = "input"))]
     async fn confirm(&self, client: u64, params: Value) -> Result<Value, Error> {
         let Confirm { title, text, at, timeout_ms } = args(params)?;
@@ -659,17 +659,18 @@ impl Daemon {
         let asked = async {
             let before = look().await?;
             let allowed = confirm::ask(&title, &text, end).await.map_err(|e| Error::new(Error::PORTAL, e.to_string()))?;
-            // Unter dem Zeiger hält die Meldung die Tastatur. Springt er weg, bevor sie zu ist, bleibt sie dort hängen.
+            // Under the pointer the notification holds the keyboard. If the pointer jumps away
+            // before the notification is gone, it stays stuck there.
             calm().await?;
             let mut changed = allowed;
-            // Nach dem Klick wandert die Hand oft noch kurz weiter, dann fehlt der Zeiger am Ziel.
+            // After the click the hand often drifts a little further, then the pointer is missing at the target.
             for _ in 0..3 {
                 changed = changed && differs(&before, &look().await?);
             }
             Ok(json!({ "allowed": allowed, "changed": changed }))
         };
         let result = asked.await;
-        // Not-Aus, Abbruch oder Sitzungsende während der Frage gehen jeder Antwort vor.
+        // Kill switch, cancellation or session end during the question take precedence over any answer.
         self.session(client)?;
         result
     }
@@ -681,7 +682,7 @@ impl Daemon {
 }
 
 impl Parts {
-    /// Koordinaten sind Pixel im Screenshot. Hier werden daraus Anteile der Bildgröße.
+    /// Coordinates are pixels in the screenshot. Here they become fractions of the picture size.
     #[cfg(feature = "input")]
     fn at(&self, x: f64, y: f64) -> Result<(f64, f64), Error> {
         let (width, height) = self.size().ok_or_else(|| Error::new(Error::INPUT, "The screen size is not known yet"))?;
@@ -731,7 +732,7 @@ impl Parts {
     }
 }
 
-/// Mit Eingabe ist es eine RemoteDesktop-Sitzung, die den Bildstrom mitträgt, sonst nur ScreenCast.
+/// With input it is a RemoteDesktop session that carries the picture stream, otherwise only a ScreenCast.
 enum Portal {
     #[cfg(feature = "capture")]
     Capture(Session<Screencast>),
@@ -753,7 +754,7 @@ impl Portal {
         Err(disabled())
     }
 
-    /// Kehrt zurück, wenn GNOME die Sitzung von sich aus beendet.
+    /// Returns when GNOME ends the session on its own.
     async fn closed(&self) {
         let signal = match self {
             #[cfg(feature = "capture")]
@@ -786,7 +787,7 @@ impl Portal {
         }
     }
 
-    #[allow(unused_variables)] // `want` ist nur mit Eingabe von Bedeutung.
+    #[allow(unused_variables)] // `want` only matters with input.
     async fn connect(&self, want: Want, kill: &Kill, start: Instant) -> Result<(Parts, Value), Error> {
         match self {
             #[cfg(feature = "capture")]
@@ -814,12 +815,12 @@ async fn connect_capture(session: &Session<Screencast>, kill: &Kill, start: Inst
     let fd = cast.open_pipe_wire_remote(session, Default::default()).await?;
     let capture = Capture::start(fd, node, kill.clone()).await.map_err(|e| Error::new(Error::CAPTURE, e))?;
     let info = info(capture.size(), token.is_some(), false, portal_ms, start);
-    #[allow(clippy::needless_update)] // Ohne das Feature `input` gibt es keine weiteren Felder.
+    #[allow(clippy::needless_update)] // Without the `input` feature there are no other fields.
     Ok((Parts { capture: Some(capture), ..Default::default() }, info))
 }
 
 #[cfg(feature = "input")]
-#[allow(unused_variables)] // `kill` braucht nur der Bildstrom.
+#[allow(unused_variables)] // Only the picture stream needs `kill`.
 async fn connect_control(
     session: &Arc<Session<RemoteDesktop>>,
     with_capture: bool,
@@ -829,7 +830,7 @@ async fn connect_control(
     let remote = RemoteDesktop::new().await?;
     let name = if with_capture { "control" } else { "input" };
     let token = token::load(name);
-    // Bei gemischten Sitzungen gehört das Token zu den Geräten. Für die Bildquelle lehnt das Portal es ab.
+    // In mixed sessions the token belongs to the devices. For the screen source the portal rejects it.
     let devices = SelectDevicesOptions::default()
         .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
         .set_persist_mode(PersistMode::ExplicitlyRevoked)
@@ -842,7 +843,7 @@ async fn connect_control(
     let clipboard = Clipboard::request(session.clone()).await?;
     let started = remote.start(session, None, Default::default()).await?.response()?;
     let controls = started.devices().contains(DeviceType::KEYBOARD | DeviceType::POINTER);
-    // Eine unvollständige Freigabe nicht speichern, sonst käme der Dialog nie wieder.
+    // Do not save an incomplete permission, otherwise the dialog would never come back.
     let complete = controls && started.is_clipboard_enabled();
     token::store(name, started.restore_token().filter(|_| complete));
     if !controls {
@@ -869,7 +870,7 @@ fn info(size: Option<(u32, u32)>, token: bool, clipboard: bool, portal_ms: Value
     json!({ "width": width, "height": height, "token_used": token, "clipboard": clipboard, "portal_ms": portal_ms, "start_ms": ms(start) })
 }
 
-/// Meldet dem Portal eine feste App-ID, damit das gespeicherte Token unabhängig vom Startort gilt.
+/// Reports a fixed app ID to the portal so the saved token applies regardless of where it was started.
 async fn register() {
     static DONE: OnceCell<()> = OnceCell::const_new();
     DONE.get_or_init(|| async {
@@ -888,7 +889,7 @@ fn is_same(now: &Option<Arc<Active>>, active: &Arc<Active>) -> bool {
     now.as_ref().is_some_and(|now| Arc::ptr_eq(now, active))
 }
 
-/// Millisekunden mit einer Nachkommastelle.
+/// Milliseconds with one decimal place.
 fn ms(since: Instant) -> Value {
     json!((since.elapsed().as_secs_f64() * 10_000.0).round() / 10.0)
 }

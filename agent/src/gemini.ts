@@ -1,9 +1,9 @@
-// Gemini über Googles OpenAI-kompatible Schnittstelle.
+// Gemini through Google's OpenAI-compatible interface.
 import { Chat, type Connection } from "./chat.ts";
 import type { Reply, Request, Tool } from "./provider.ts";
 
-// Ohne Pflicht zum Aufruf kündigt das Modell oft nur an, was es tun will, und das sähe aus wie das Ergebnis.
-// Mit ihr schreibt es keinen Text mehr. Den Satz zum Schritt gibt es deshalb in `note` an.
+// Without the requirement to call a tool, the model often only announces what it wants to do, and that would
+// look like the result. With it, it writes no more text. That is why the sentence about the step goes into `note`.
 const DONE: Tool = {
   name: "done",
   description: "End the task. Only call this when it is finished or cannot be done, for example because the user declined, never together with another tool and never to announce a next step. "
@@ -22,17 +22,17 @@ const RULE = "You can only reply with tool calls. Put the sentence that starts a
   + "Where these instructions say to reply without calling act, call done and put the reply into result.";
 
 export class Gemini extends Chat {
-  // Auch wenn man nach Pixeln fragt, antwortet Gemini in Tausendsteln.
+  // Even when you ask for pixels, Gemini answers in thousandths.
   override readonly grid = 1000;
-  // Google berechnet jedes Bild gleich, ein kleineres spart also nur etwas Zeit beim Hochladen. Mit 1280x720 zielte das
-  // Modell in einem Formular aber bis zu 23 Pixel daneben (20 von 24 Treffern), damit traf es 24 von 24.
+  // Google charges the same for every picture, so a smaller one only saves some upload time. With 1280x720 the
+  // model aimed up to 23 pixels off in a form (20 of 24 hits), with this it hit 24 of 24.
   override readonly picture = { max_pixels: 1920 * 1080, quality: 80 };
 
   constructor(key: string, more: Connection = {}) {
     super({
       name: "Gemini", key, base: "https://generativelanguage.googleapis.com/v1beta/openai", ...more, pictures_from_user: true,
       options: {
-        // Ganz abschalten lässt sich das Nachdenken nicht, `minimal` kommt dem am nächsten.
+        // Thinking cannot be switched off completely, `minimal` comes closest.
         model: "gemini-3.5-flash-lite", reasoning_effort: "minimal", tool_choice: "required", stream_options: { include_usage: true },
       },
     });
@@ -50,7 +50,7 @@ export class Gemini extends Chat {
     });
     const done = reply.calls.find(({ name }) => name === DONE.name);
     if (done && !calls.length) return { ...reply, calls, text: String((done.args as { result?: unknown } | undefined)?.result ?? "") };
-    // Kommt noch etwas anderes, ist es nicht zu Ende. Ein Aufruf ohne Ergebnis darf nicht im Verlauf stehen.
+    // If anything else arrives, it is not finished. A call without a result must not stay in the history.
     const raw = reply.raw as { tool_calls?: { function: { name: string } }[] };
     return { ...reply, calls, text: [...said].join(" "), raw: done ? { ...raw, tool_calls: raw.tool_calls?.filter((call) => call.function.name !== DONE.name) } : raw };
   }

@@ -16,7 +16,7 @@ Or open the control center and just say it, in English or German:
 
 It runs without root and without a GNOME Shell extension. Everything goes through the official desktop portals, so GNOME shows its sharing icon the whole time and you can end it there.
 
-> **Early release (v0.3.0).** Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor. Code comments and the output of the test scripts are in German.
+> **Early release (v0.3.0).** Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor. The output of the test scripts is in German.
 
 ## Architecture
 

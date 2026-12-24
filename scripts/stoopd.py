@@ -1,4 +1,4 @@
-"""Gemeinsames für die Testskripte: Socket-Client und Blick auf PipeWire und Barrierefreiheit."""
+"""Shared for the test scripts: socket client and a look at PipeWire and accessibility."""
 
 import json
 import os
@@ -47,7 +47,7 @@ class Client:
 
 
 def start_daemon(log):
-    """Startet den Daemon und wartet, bis er antwortet. Läuft schon einer, bricht er selbst ab."""
+    """Starts the daemon and waits until it answers. If one is already running, it aborts by itself."""
     process = subprocess.Popen([BINARY], stderr=open(log, "w"))
     for _ in range(100):
         if process.poll() is not None:
@@ -62,7 +62,7 @@ def start_daemon(log):
 
 
 def video_nodes():
-    """Alle PipeWire-Nodes, die Bild liefern oder empfangen. Im Leerlauf muss die Liste leer sein."""
+    """All PipeWire nodes that deliver or receive pictures. When idle, the list must be empty."""
     nodes = []
     for item in json.loads(subprocess.check_output(["pw-dump"])):
         props = (item.get("info") or {}).get("props") or {}
@@ -72,7 +72,7 @@ def video_nodes():
 
 
 def accessibility():
-    """Zustand der Barrierefreiheit in der Sitzung. Der Daemon darf ihn nie ändern."""
+    """Accessibility state in the session. The daemon must never change it."""
     out = subprocess.check_output(
         ["busctl", "--user", "get-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled", "ScreenReaderEnabled"], text=True
     )

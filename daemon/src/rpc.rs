@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 über einen Unix-Socket, ein JSON-Objekt pro Zeile.
+//! JSON-RPC 2.0 over a Unix socket, one JSON object per line.
 
 use std::{sync::Arc, time::Instant};
 
@@ -23,7 +23,7 @@ pub struct Error {
     message: String,
 }
 
-#[allow(dead_code)] // Builds mit nur einem Feature brauchen nicht alle Codes.
+#[allow(dead_code)] // Builds with only one feature do not need all codes.
 impl Error {
     pub const NO_SESSION: i64 = -32001;
     pub const DISABLED: i64 = -32002;
@@ -68,8 +68,8 @@ pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) {
         }
     });
 
-    // Aktionen laufen in Sende-Reihenfolge. Nur `daemon.*` und `safety.*` überholen sie,
-    // damit der Not-Aus auch während einer laufenden Aktion sofort greift.
+    // Actions run in the order they are sent. Only `daemon.*` and `safety.*` overtake them,
+    // so the kill switch takes effect right away even during a running action.
     let (queue, mut actions) = mpsc::unbounded_channel::<Request>();
     let worker = tokio::spawn({
         let (client, out) = (client.clone(), out.clone());
@@ -80,7 +80,7 @@ pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) {
         }
     });
 
-    // Endet mit der Verbindung und damit auch ein offenes `daemon.wait`.
+    // Ends with the connection, and thereby also ends an open `daemon.wait`.
     let connected = watch::Sender::new(());
     let mut reader = BufReader::new(read);
     loop {
@@ -118,7 +118,7 @@ pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) {
                 tokio::select! { _ = answer(&client, request, &out) => {}, _ = gone.changed(), if waits => {} }
             });
         } else {
-            // Wer nur eine Meldung zeigt, hält damit keine Sitzung offen.
+            // Showing only a notification does not keep a session open.
             if !request.method.starts_with("desktop.") {
                 client.uses_session();
             }
@@ -146,7 +146,7 @@ async fn answer(client: &Client, request: Request, out: &mpsc::UnboundedSender<S
     });
 }
 
-/// Nur die Zeitfelder fürs Log. Bild- und Textinhalte landen dort nie.
+/// Only the timing fields for the log. Picture and text content never end up there.
 fn timings(result: &Value) -> String {
     let fields = result.as_object().into_iter().flatten().filter(|(key, _)| key.ends_with("_ms"));
     fields.map(|(key, value)| format!(" {key}={value}")).collect()
@@ -193,7 +193,7 @@ mod tests {
         assert_eq!(c.raw("{kaputt").await["error"]["code"], -32700);
         let wrong = c.raw(r#"{"id":"a","method":"daemon.hello"}"#).await;
         assert_eq!((&wrong["id"], &wrong["error"]["code"]), (&json!("a"), &json!(-32600)));
-        // Eine Notification bekommt keine Antwort, die nächste Zeile gehört zur nächsten Anfrage.
+        // A notification gets no answer, the next line belongs to the next request.
         c.0.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"daemon.status\"}\n").await.unwrap();
         assert_eq!(c.call("daemon.status", Value::Null).await["id"], 7);
     }
@@ -239,10 +239,10 @@ mod tests {
             let params = if method == "safety.confirm" { json!({ "title": "", "text": "" }) } else { json!({}) };
             assert_eq!(agent.call(method, params).await["error"]["code"], Error::CANCELLED, "{method}");
         }
-        // Kein Schloss: Der nächste Agent darf sofort.
+        // No lock: the next agent may start right away.
         assert_eq!(center.call("daemon.status", Value::Null).await["result"]["state"], "idle");
         assert_eq!(Peer::new(&daemon).call("capture.screenshot", json!({})).await["error"]["code"], Error::NO_SESSION);
-        // Der Not-Aus gilt für alle und geht vor.
+        // The kill switch applies to all and takes precedence.
         center.call("safety.kill", Value::Null).await;
         assert_eq!(agent.call("capture.screenshot", json!({})).await["error"]["code"], Error::KILLED);
     }
@@ -251,7 +251,7 @@ mod tests {
     async fn wait_reports_changes_and_ends_with_the_connection() {
         let daemon = Daemon::new();
         let (mut a, mut b) = (Peer::new(&daemon), Peer::new(&daemon));
-        // Der Zustand ist schon ein anderer: sofortige Antwort.
+        // The state is already different: immediate answer.
         assert_eq!(a.call("daemon.wait", json!({ "state": "killed" })).await["result"]["state"], "idle");
         let waiting = tokio::spawn(async move { a.call("daemon.wait", json!({ "state": "idle" })).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -262,7 +262,7 @@ mod tests {
         let mut c = Peer::new(&daemon);
         c.0.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon.wait\",\"params\":{\"state\":\"killed\"}}\n").await.unwrap();
         c.0.shutdown().await.unwrap();
-        // Ohne das Ende von `daemon.wait` bliebe die Verbindung für immer offen.
+        // Without the end of `daemon.wait` the connection would stay open forever.
         let end = tokio::time::timeout(std::time::Duration::from_secs(2), c.1.next_line()).await;
         assert!(end.expect("the connection stays open").unwrap().is_none());
     }

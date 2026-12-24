@@ -1,14 +1,14 @@
-// Was der Agent von einem Modell-Anbieter braucht. API-Formate kennt nur die jeweilige Umsetzung.
+// What the agent needs from a model provider. Only each implementation knows the API formats.
 
 export type Tool = { name: string; description: string; parameters: object };
 export type Image = { mime: string; data: string };
 
-/** `args` ist `undefined`, wenn das Modell kein gültiges JSON geschickt hat. */
+/** `args` is `undefined` when the model did not send valid JSON. */
 export type Call = { id: string; name: string; args: unknown };
 
 export type Turn =
   | { role: "user"; text: string; image?: Image }
-  /** `raw` ist die Antwort im Format des Anbieters. Sie geht unverändert zurück, samt Signaturen und Ähnlichem. */
+  /** `raw` is the answer in the provider's format. It goes back unchanged, including signatures and the like. */
   | { role: "assistant"; raw: unknown }
   | { role: "tool"; id: string; text: string; image?: Image };
 
@@ -18,13 +18,14 @@ export type Reply = {
   text: string;
   calls: Call[];
   raw: unknown;
-  /** Bis zum ersten Zeichen und bis zum Ende der Antwort, mit allen Wiederholungen. */
+  /** Up to the first character and up to the end of the answer, with all retries. */
   ttft_ms: number;
   total_ms: number;
   tokens: { input: number; cached: number; output: number };
 };
 
-/** Der Anbieter nimmt gerade nichts an und nennt eine Wartezeit. Der Ablauf wartet und schickt dann ein frisches Bild. */
+/** The provider is not accepting anything right now and says how long to wait. The flow waits and then sends
+ * a fresh picture. */
 export class Busy extends Error {
   readonly seconds: number;
 
@@ -34,14 +35,14 @@ export class Busy extends Error {
   }
 }
 
-/** Bekommt die Argumente eines Aufrufs in Stücken, während die Antwort noch ankommt. */
+/** Gets the arguments of a call in pieces while the answer is still arriving. */
 export type Listen = (id: string, name: string, piece: string) => void;
 
 export interface Provider {
-  /** In so viele Teile zerlegt das Modell Breite und Höhe des Bildes. Ohne Angabe nennt es Pixel. */
+  /** The model splits width and height of the picture into this many parts. Without it, it names pixels. */
   readonly grid?: number;
-  /** So viel Bild verträgt das Modell gut. Der Daemon verkleinert, was darüber liegt. */
+  /** The model handles pictures up to this size well. The daemon shrinks anything larger. */
   readonly picture?: { max_pixels: number; quality: number };
-  /** Hat `listen` schon etwas bekommen, versucht es ein Anbieter nach einem Fehler nicht selbst noch einmal. */
+  /** Once `listen` has received something, a provider does not try again by itself after an error. */
   next(request: Request, signal: AbortSignal, listen?: Listen): Promise<Reply>;
 }

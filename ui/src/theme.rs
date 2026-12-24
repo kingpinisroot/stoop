@@ -1,4 +1,4 @@
-//! Farben und Formen. Flächen heben sich nur durch ihre Helligkeit voneinander ab, nicht durch Rahmen.
+//! Colors and shapes. Surfaces are only distinguished from each other by brightness, not by borders.
 
 use iced::{
     Background, Border, Color, Font, Shadow, Theme,
@@ -38,7 +38,7 @@ pub fn card(_: &Theme) -> container::Style {
     container::Style { background: Some(SURFACE.into()), border: rounded(14), ..Default::default() }
 }
 
-/// Kleines Schild. Die Farbe steht nie allein, darin steht immer auch ein Wort.
+/// Small badge. The color is never alone, there is always a word in it too.
 pub fn badge(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(color.scale_alpha(0.16).into()),
@@ -48,7 +48,7 @@ pub fn badge(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Knopf aus einer Fläche, einer helleren beim Zeigen und einer Schriftfarbe.
+/// Button from a surface, a lighter one on hover and a text color.
 pub fn fill(normal: Color, hovered: Color, text: Color, radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (background, text) = match status {
@@ -70,7 +70,7 @@ pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
     let focused = matches!(status, text_input::Status::Focused { .. });
     text_input::Style {
         background: SURFACE.into(),
-        // Der Rahmen erscheint nur mit dem Tastaturfokus.
+        // The border only appears with keyboard focus.
         border: Border { color: if focused { ACCENT } else { Color::TRANSPARENT }, width: 1.5, radius: 12.into() },
         icon: MUTED,
         placeholder: MUTED,

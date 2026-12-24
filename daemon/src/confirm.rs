@@ -1,7 +1,7 @@
-//! Rückfrage beim Menschen: eine GNOME-Meldung mit den Knöpfen „Erlauben“ und „Ablehnen“.
+//! Question to the human: a GNOME notification with the buttons "Allow" and "Deny".
 //!
-//! Anders als ein Dialogfenster nimmt sie dem Fenster darunter den Fokus nicht weg. `notify-send`
-//! scheidet aus: Ubuntus AppArmor-Profil lässt es nicht nach Knöpfen fragen, sie fehlen dann.
+//! Unlike a dialog window it does not take the focus away from the window below. `notify-send`
+//! is out: Ubuntu's AppArmor profile does not let it ask for buttons, so they are missing.
 
 use std::{
     collections::HashMap,
@@ -12,16 +12,16 @@ use ashpd::zbus::{Connection, Proxy, Result, Variant};
 use futures_util::StreamExt;
 
 const NAME: &str = "org.freedesktop.Notifications";
-/// Die App-ID des Control Centers, passend zu seinem Starter in der App-Übersicht
+/// The app ID of the Control Center, matching its launcher in the app grid
 const CENTER: &str = "io.github.kingpinisroot.stoop";
 
-/// Nur ein Klick auf „Erlauben“ gilt als Ja. Endet vorher `stop`, verschwindet die Meldung wieder.
+/// Only a click on "Allow" counts as yes. If `stop` ends first, the notification disappears again.
 pub async fn ask(title: &str, text: &str, stop: impl Future<Output = ()>) -> Result<bool> {
     let bus = Connection::session().await?;
     let server = Proxy::new(&bus, NAME, "/org/freedesktop/Notifications", NAME).await?;
-    // Ein gemeinsamer Strom hält die Reihenfolge: Auf den Klick folgt sofort das Schließen.
+    // A shared stream keeps the order: the click is followed immediately by the close.
     let mut signals = server.receive_all_signals().await?;
-    // Kein `desktop-entry`: GNOME hielte den Klick sonst für einen App-Start und nähme dem Fenster den Fokus.
+    // No `desktop-entry`: otherwise GNOME would take the click for an app launch and take the focus from the window.
     let urgent = HashMap::from([("urgency", Variant::from(2u8))]);
     let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let actions = ["allow", "Allow", "deny", "Deny"];
@@ -49,10 +49,10 @@ pub async fn ask(title: &str, text: &str, stop: impl Future<Output = ()>) -> Res
     }
 }
 
-/// Zeigt eine Meldung ohne Knöpfe, ein Klick darauf holt das Control Center nach vorn. Eine neue ersetzt die alte, ein
-/// leerer Text nimmt sie weg.
+/// Shows a notification without buttons, a click on it brings the Control Center to the front. A new one
+/// replaces the old one, an empty text removes it.
 pub async fn show(title: &str, text: &str) -> Result<()> {
-    // GNOME räumt eine Meldung ab, sobald die Verbindung ihres Absenders endet.
+    // GNOME clears a notification as soon as the connection of its sender ends.
     static BUS: tokio::sync::OnceCell<Connection> = tokio::sync::OnceCell::const_new();
     static LAST: AtomicU32 = AtomicU32::new(0);
     let bus = BUS.get_or_try_init(Connection::session).await?;

@@ -1,4 +1,4 @@
-//! Aufbau des Fensters, von oben nach unten.
+//! Layout of the window, from top to bottom.
 
 use iced::{
     Alignment, Color, Element, Length, Padding, Pixels,
@@ -58,7 +58,7 @@ fn header<'a>() -> View<'a> {
 
 fn state(app: &App) -> View<'_> {
     let title = text(app.title()).size(20).font(BOLD).color(tone(app.mood()));
-    // Immer Platz für zwei Zeilen, damit darunter nichts springt.
+    // Always room for two lines so nothing jumps below.
     let hint = container(text(app.hint()).size(SMALL).color(MUTED).center().width(Length::Fill)).height(36).clip(true);
     column![title, hint].spacing(4).align_x(Alignment::Center).width(Length::Fill).into()
 }
@@ -101,7 +101,7 @@ fn voice(app: &App) -> View<'_> {
         .placeholder("No speech model")
         .style(theme::picker)
         .menu_style(theme::menu);
-    // `pick_list` kennt kein „gesperrt“, deshalb steht dann nur der Name da.
+    // `pick_list` has no "locked" state, so only the name is shown then.
     let picker: View = if free {
         picker.into()
     } else {
@@ -121,7 +121,7 @@ fn voice(app: &App) -> View<'_> {
             .on_press_maybe(free.then_some(Message::Language(language)))
             .into()
     });
-    // Hands-free lässt sich auch während eines Laufs abschalten, aber nicht einschalten.
+    // Hands-free can be turned off during a run too, but not on.
     let hands_free = toggle("Hands-free", app.hands_free, Message::HandsFree, free || app.hands_free);
     let speak = toggle("Read results", app.settings.speak_results && app.can_speak, Message::Speak, free && app.can_speak);
     let rows = column![
@@ -136,7 +136,7 @@ fn badge<'a>(label: &'a str, color: Color) -> View<'a> {
 }
 
 const TICKER: f32 = 104.0;
-/// Eine Zeile im Ticker. Vier davon sind ganz zu sehen, keine halb.
+/// One line in the ticker. Four of them are fully visible, none half.
 const LINE: Pixels = Pixels(21.0);
 
 fn ticker(app: &App) -> View<'_> {
@@ -220,7 +220,7 @@ fn command(app: &App) -> View<'_> {
     };
     let (normal, hovered, color) = if message.is_some() { (ACCENT, TEXT, BASE) } else { (SURFACE, SURFACE, MUTED) };
     let send = button(icon.view(20.0, color)).padding(12).style(theme::fill(normal, hovered, color, 12.0)).on_press_maybe(message);
-    // Einen fremden Lauf kann stoop nur beenden.
+    // stoop can only end a foreign run.
     let pause = (app.run.is_some() || app.paused).then(|| {
         let icon = if app.paused { Icon::Play } else { Icon::Pause };
         button(icon.view(20.0, TEXT)).padding(12).style(theme::fill(RAISED, HOVER, TEXT, 12.0)).on_press(Message::Pause(!app.paused))
@@ -228,7 +228,7 @@ fn command(app: &App) -> View<'_> {
     row![field, pause, send].spacing(8).align_y(Alignment::Center).into()
 }
 
-/// Bleibt immer an derselben Stelle, damit man ihn blind findet.
+/// Always stays in the same place so you can find it blindly.
 fn kill(app: &App) -> View<'_> {
     let big = |icon: Icon, label, normal: Color, hovered: Color, color: Color| {
         let content = row![icon.view(18.0, color), text(label).size(15).font(BOLD)].spacing(8).align_y(Alignment::Center);

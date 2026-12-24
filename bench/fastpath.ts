@@ -1,8 +1,8 @@
-// Fast-Path-Benchmark: Wie schnell kommt eine ausführbare Klick-Aktion zurück, und trifft sie?
-// Aufruf: npm run bench
+// Fast-path benchmark: How fast does an executable click action come back, and does it hit?
+// Call: npm run bench
 //
-// 1. Trefferquote: alle Ziele in allen Varianten, parallel.
-// 2. Latenz: Thinking aus/low abwechselnd und nacheinander, damit sich Uploads nicht bremsen.
+// 1. Hit rate: all targets in all variants, in parallel.
+// 2. Latency: thinking off/low alternating and one after another, so uploads do not slow each other down.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -48,7 +48,7 @@ async function ask(phase: string, v: Variant, target: number): Promise<Run> {
     } }],
     messages: [
       { role: "system", content: `You operate a Linux desktop. The screenshot is ${width}x${height} pixels. Call the click tool exactly once, aiming at the center of the requested element. Do not answer with text.` },
-      // Die ID steht vor dem Bild, damit es wie im echten Loop nicht aus dem Prompt-Cache kommt.
+      // The ID comes before the picture so that, as in the real loop, it does not come from the prompt cache.
       { role: "user", content: [{ type: "text", text: `[step ${crypto.randomUUID()}] ${t.task}` }, { type: "image_url", image_url: { url: image(t.image, v.ext) } }] },
     ],
   });

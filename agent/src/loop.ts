@@ -1,4 +1,4 @@
-// Der Ablauf: Bild holen, Modell fragen, Eingaben ausführen, von vorn.
+// The flow: get a picture, ask the model, carry out the inputs, start again.
 import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BLOCKED, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError, type Daemon, type Shot } from "./daemon.ts";
@@ -13,7 +13,8 @@ export type StepLog = {
   encode_ms: number;
   ttft_ms: number;
   model_ms: number;
-  /** Eingaben samt Warten, ohne die Zeit, in der eine Rückfrage offen war. Was davon lief, während die Antwort noch kam, steckt auch in `model_ms`. */
+  /** Inputs including waiting, without the time an approval prompt was open. What ran while the answer
+   * was still coming is also included in `model_ms`. */
   input_ms: number;
   confirm_ms: number;
   total_ms: number;
@@ -22,11 +23,12 @@ export type StepLog = {
 
 export type Phase = "looking" | "thinking" | "waiting" | "acting" | "asking" | "paused";
 
-/** Lässt einen Lauf zwischen zwei Eingaben ruhen. Solange gehört der Desktop dem Nutzer, auch ohne offene Aufnahme. */
+/** Lets a run rest between two inputs. During that time the desktop belongs to the user, even without an
+ * open capture. */
 export class Pause {
   #events = new EventEmitter();
   on = false;
-  /** Wie oft schon pausiert wurde. So fällt auch eine Pause auf, die beim Nachsehen längst vorbei ist. */
+  /** How often it was paused already. This way a pause that is already over when you check is noticed too. */
   count = 0;
 
   begin() {
@@ -47,11 +49,11 @@ export class Pause {
 export type Options = {
   task: string;
   access?: Access;
-  /** Die Aufgabe davor und wie sie endete, falls sich die neue auf sie bezieht. */
+  /** The task before this one and how it ended, in case the new one refers to it. */
   previous?: { task: string; outcome: string };
   daemon: Pick<Daemon, "call">;
   provider: Provider;
-  /** Not-Aus. Bricht die Anfrage an das Modell ab, den Daemon stoppt der Aufrufer selbst. */
+  /** Kill switch. Aborts the request to the model; the caller stops the daemon itself. */
   signal: AbortSignal;
   pause?: Pause;
   report: (step: StepLog) => void;
@@ -61,16 +63,17 @@ export type Options = {
 
 export type Outcome = { done: boolean; text: string };
 
-/** So viele der letzten Bilder sieht das Modell. Mit nur einem läuft es beim Blättern in Listen im Kreis (bench/agent.ts). */
+/** The model sees this many of the latest pictures. With only one, it goes in circles when paging through
+ * lists (bench/agent.ts). */
 const PICTURES = 2;
 
-/** So viele Antworten in Folge dürfen scheitern oder abgelehnt werden. Danach dreht sich das Modell nur noch im Kreis. */
+/** This many answers in a row may fail or be declined. After that the model only goes in circles. */
 const FAILURES = 5;
 
-/** So nah an einer abgelehnten Stelle, in Pixeln, wird noch einmal gefragt. */
+/** Within this many pixels of a declined spot, it asks again. */
 const NEAR = 40;
 
-/** So oft wartet ein Schritt auf einen Anbieter, der gerade nichts annimmt. */
+/** How often a step waits for a provider that is not accepting anything right now. */
 const WAITS = 3;
 
 const system = ({ image_width: width, image_height: height }: Shot, grid?: number) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of the whole screen, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. ${grid
@@ -132,7 +135,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       const failure = acted.actions.find(({ result }) => result !== DONE && result !== PAUSED);
       failures = failure ? failures + 1 : 0;
       if (failure && failures === FAILURES) return { done: false, text: `Gave up after ${FAILURES} failed attempts. The last one: ${failure.label}: ${failure.result}` };
-      // Ohne Thinking dreht sich das Modell gern im Kreis, denn die alten Bilder sieht es nicht mehr.
+      // Without thinking, the model tends to go in circles, since it no longer sees the old pictures.
       const same = JSON.stringify(reply.calls.map(({ name, args }) => [name, args]));
       const times = (tried.get(same) ?? 0) + 1;
       tried.set(same, times);
@@ -141,14 +144,15 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     }
     return { done: false, text: `Not finished after ${max_steps} steps.` };
   } catch (error) {
-    // Hier endet der Lauf. Sonst suchte das Modell nach einem anderen Weg zum selben Ziel.
+    // The run ends here. Otherwise the model would look for another way to the same goal.
     if (error instanceof RpcError && error.code === BLOCKED) return { done: false, text: error.message };
     throw error;
   } finally {
     await daemon.call("session.stop").catch(() => {});
   }
 
-  /** Nach einer Pause oder wenn der Anbieter erst Luft holen muss, ist das Bild alt. Also von vorn, mit einem neuen. */
+  /** After a pause or when the provider first has to catch its breath, the picture is old. So start over
+   * with a new one. */
   async function think(step: number) {
     for (let waited = 0; ; waited++) {
       if (pause.on) await rest();
@@ -172,7 +176,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
           phase("waiting");
           await sleep(error.seconds * 1000, undefined, { signal });
         } else if (batch.heard && !signal.aborted) {
-          // Noch einmal dieselbe Frage hieße, dieselben Aktionen noch einmal auszuführen.
+          // Asking the same question again would mean carrying out the same actions again.
           eager = false;
           const actions = batch.answers.map((result, i) => ({ label: batch.steps[i].label, result })), turn = turns.at(-1)!;
           if (actions.length && turn.role !== "assistant") {
@@ -190,8 +194,9 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   }
 
   /**
-   * Die Aktionen einer Antwort. Was nicht kritisch ist, läuft schon, während der Rest noch ankommt. Ab der ersten
-   * kritischen oder unbrauchbaren Aktion wartet alles auf die ganze Antwort, denn der Nutzer soll sie vollständig sehen.
+   * The actions of one reply. What is not critical runs already while the rest is still arriving. From the
+   * first critical or unusable action on, everything waits for the whole reply, because the user should see it
+   * complete.
    */
   function begin(shot: Shot, pauses: number) {
     const calls: Call[] = [], steps: Step[] = [], answers: string[] = [];
@@ -205,19 +210,20 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
         batch.heard = true;
         for (const call of unpacked(...piece)) if (!waiting) add(call);
       }) as Listen,
-      /** Wartet, bis die laufende Aktion fertig ist. Danach kommt nichts mehr von selbst dazu. */
+      /** Waits until the running action is done. After that, nothing more is added by itself. */
       settled: async () => {
         waiting = true;
         await running;
         if (thrown) throw thrown.error;
       },
-      /** Ob es seit dem Bild eine Pause gab. Der Nutzer kann darin alles verändert haben. */
+      /** Whether there was a pause since the picture. The user may have changed anything during it. */
       paused: () => pause.count !== pauses,
-      /** Ergänzt, was die fertige Antwort noch enthält. */
+      /** Adds what the finished reply still contains. */
       complete: (all: Call[]) => {
         const early = [...calls], ids = new Set(early.map(({ id }) => id));
         if (early.every((call, i) => JSON.stringify(call) === JSON.stringify(all[i]))) return all.slice(early.length).forEach(take);
-        // Am Ende steht dort etwas anderes, als schon lief, etwa weil die Antwort abgeschnitten ist. Dann läuft nichts weiter.
+        // In the end it says something other than what already ran, for example because the reply was cut
+        // off. Then nothing else runs.
         [{ ...early.at(-1)!, args: undefined }, ...all.filter(({ id }) => !ids.has(id))].forEach(take);
       },
       ids: () => calls.map(({ id }) => id),
@@ -226,7 +232,8 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
 
     function take(call: Call): Step {
       const step = plan(pixels(call, grid, shot));
-      // Nach einem Nein klickt ein Modell gern dieselbe Stelle noch einmal an und nennt sie anders, etwa „Abbrechen“.
+      // After the user says no, the model likes to click the same spot again and name it differently, for
+      // example "Cancel".
       if (step.at && declined.some(([x, y]) => Math.hypot(x - step.at![0], y - step.at![1]) < NEAR)) step.ask ??= "You declined something at this spot before.";
       calls.push(call);
       steps.push(step);
@@ -237,7 +244,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       const step = take(call);
       if (step.error || step.ask) return void (waiting = true);
       running = running.then(async () => {
-        // Wer hier einmal aussetzt, setzt immer aus: Weder ein Fehler noch eine Pause verschwinden wieder.
+        // Once set here, it always skips: neither an error nor a pause goes away again.
         if (thrown || batch.paused() || answers.length && answers.at(-1) !== DONE) return;
         phase("acting");
         const start = performance.now();
@@ -252,7 +259,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     }
   }
 
-  /** In der Pause läuft auch keine Aufnahme. Das nächste Bild öffnet die Sitzung wieder. */
+  /** During a pause no capture runs either. The next picture opens the session again. */
   async function rest() {
     phase("paused");
     await daemon.call("session.stop");
@@ -265,14 +272,16 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       return await daemon.call<Shot>("capture.screenshot", picture);
     } catch (error) {
       if (error instanceof RpcError && error.code === INVALID) throw new Error(`stoopd does not fit to this version of stoop. Update both. (${error.message})`);
-      // Nach zwei Minuten ohne Anfrage schließt der Daemon die Sitzung, etwa wenn das Modell so lange hängt.
+      // After two minutes without a request the daemon closes the session, for example when the model
+      // hangs that long.
       if (!(error instanceof RpcError) || error.code !== NO_SESSION) throw error;
       await daemon.call("session.start");
       return daemon.call<Shot>("capture.screenshot", picture);
     }
   }
 
-  /** Hängt das Bild an die letzte Nachricht. Ältere fallen weg, alles davor bleibt für den Prompt-Cache gleich. */
+  /** Attaches the picture to the last message. Older ones drop out, everything before stays the same for
+   * the prompt cache. */
   function show(shot: Shot) {
     const turn = turns.at(-1)!;
     if (turn.role === "assistant") throw new Error("A reply of the model must be followed by a result");
@@ -283,7 +292,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     for (const old of shown.slice(0, -PICTURES)) delete (old as { image?: Image }).image;
   }
 
-  /** Führt der Reihe nach aus, was noch offen ist. Klappt etwas nicht, bleibt alles danach liegen. */
+  /** Carries out one after another what is still open. If something fails, everything after it is left undone. */
   async function act(reply: Reply, batch: ReturnType<typeof begin>) {
     batch.complete(reply.calls.flatMap(unpack));
     const { steps, answers } = batch, open = steps.slice(answers.length), ids = batch.ids();
@@ -308,7 +317,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     };
   }
 
-  /** Fragt den Menschen, falls ein Schritt kritisch ist. Liefert den Grund, warum nichts ausgeführt werden darf. */
+  /** Asks the human if a step is critical. Returns the reason why nothing may be carried out. */
   async function ask(steps: Step[], said: string): Promise<string> {
     const critical = steps.filter((step) => step.ask), others = steps.filter((step) => !step.ask);
     if (!critical.length) return "";
@@ -323,11 +332,11 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     return !answer.allowed ? DECLINED : answer.changed ? CHANGED : "";
   }
 
-  /** Liefert den Grund, falls es nicht geklappt hat. */
+  /** Returns the reason if it did not work. */
   async function execute({ seconds, run = [], done }: Step, paused: () => boolean): Promise<string> {
     if (seconds) await sleep(seconds * 1000, undefined, { signal });
     for (const [method, params] of run) {
-      // Auch zwischen dem Klick ins Feld und dem Text kann jemand „Pause“ sagen.
+      // Someone can say "Pause" between the click into the field and the text, too.
       if (paused()) return PAUSED;
       const result = await attempt<{ delivered?: boolean }>(method, params);
       if (typeof result === "string") return `Failed: ${result}`;
@@ -337,7 +346,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     return "";
   }
 
-  /** Eine Absage des Daemons kommt als Text zurück. Not-Aus, Abbruch, Riegel und Verbindungsende beenden den Lauf. */
+  /** A refusal from the daemon comes back as text. Kill switch, cancel, guard and connection end stop the run. */
   async function attempt<T>(method: string, params?: object): Promise<T | string> {
     signal.throwIfAborted();
     try {
@@ -349,7 +358,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   }
 }
 
-/** Ein Aufruf bekommt genau eine Antwort, auch wenn er mehrere Aktionen enthielt. */
+/** One call gets exactly one answer, even if it contained several actions. */
 function summary(answers: string[]): string {
   if (answers.length === 1) return answers[0];
   if (answers.every((text) => text === DONE)) return `All ${answers.length} actions done.`;

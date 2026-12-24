@@ -1,7 +1,7 @@
-//! Bildstrom über PipeWire. Er lebt genau so lange wie die Portal-Sitzung.
+//! Picture stream over PipeWire. It lives exactly as long as the portal session.
 //!
-//! Angeboten werden nur Formate ohne DMA-BUF-Modifier. Mutter liefert dann MemFd-Puffer; DMA-BUF
-//! ist auf NVIDIA ohne Explicit Sync fehleranfällig (Mutter #5119).
+//! Only formats without DMA-BUF modifiers are offered. Mutter then delivers MemFd buffers; DMA-BUF
+//! is error-prone on NVIDIA without explicit sync (Mutter #5119).
 
 use std::{
     os::fd::OwnedFd,
@@ -27,12 +27,12 @@ use tokio::{sync::watch, time::timeout};
 use crate::{kill::Kill, log};
 
 const MAX_FPS: u32 = 30;
-/// Ändern sich von einem Bild zum nächsten nur so wenige Pixel, gilt das Bild als ruhig.
-/// Sonst hielte schon ein blinkender Textcursor jeden Screenshot auf.
+/// If only so few pixels change from one picture to the next, the picture counts as calm.
+/// Otherwise a blinking text cursor alone would hold up every screenshot.
 const CALM_PIXELS: usize = 600;
 
 pub struct Frame {
-    /// Seit wann sich nichts Nennenswertes mehr bewegt hat.
+    /// Since when nothing notable has moved.
     calm_since: Instant,
     pub width: u32,
     pub height: u32,
@@ -41,7 +41,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Das Bild als JPEG mit höchstens so vielen Pixeln, dazu seine Breite und Höhe.
+    /// The picture as JPEG with at most this many pixels, plus its width and height.
     pub fn jpeg(&self, quality: u8, max_pixels: u32) -> Result<(Vec<u8>, u32, u32), String> {
         let (width, height) = fit(self.width, self.height, max_pixels);
         let small;
@@ -56,7 +56,7 @@ impl Frame {
         Ok((out, width, height))
     }
 
-    /// Die 120x60 Pixel um einen Punkt, am Bildrand entsprechend weniger.
+    /// The 120x60 pixels around a point, less at the edge of the picture.
     #[cfg(feature = "input")]
     pub fn around(&self, x: u32, y: u32) -> Vec<[u8; 4]> {
         let rows = y.saturating_sub(30)..(y + 30).min(self.height);
@@ -66,7 +66,7 @@ impl Frame {
     }
 }
 
-/// Die größte Größe im selben Seitenverhältnis mit höchstens `max_pixels`. Vergrößert wird nie.
+/// The largest size in the same aspect ratio with at most `max_pixels`. It never enlarges.
 fn fit(width: u32, height: u32, max_pixels: u32) -> (u32, u32) {
     let scale = (f64::from(max_pixels) / (f64::from(width) * f64::from(height))).sqrt();
     if scale >= 1.0 {
@@ -76,8 +76,8 @@ fn fit(width: u32, height: u32, max_pixels: u32) -> (u32, u32) {
     (side(width), side(height))
 }
 
-/// Verkleinert ein Bild mit vier Bytes je Pixel. Jedes neue Pixel ist der Mittelwert der Fläche, die es
-/// bedeckt. Nur Pixel wegzulassen würde dünne Schrift zerreißen.
+/// Shrinks a picture with four bytes per pixel. Each new pixel is the average of the area it
+/// covers. Dropping pixels would tear apart thin text.
 fn shrink(data: &[u8], (width, height): (usize, usize), (to_width, to_height): (usize, usize)) -> Vec<u8> {
     let (columns, rows) = (shares(width, to_width), shares(height, to_height));
     let mut out = Vec::with_capacity(to_width * to_height * 4);
@@ -103,11 +103,11 @@ fn shrink(data: &[u8], (width, height): (usize, usize), (to_width, to_height): (
     out
 }
 
-/// Für jedes neue Pixel einer Achse: das erste alte darunter und wie viel es und die folgenden beitragen.
-/// Die Anteile ergeben zusammen immer 256, sonst würde das Bild heller oder dunkler.
+/// For each new pixel of an axis: the first old pixel under it and how much it and the following ones contribute.
+/// The shares always add up to 256, otherwise the picture would get lighter or darker.
 fn shares(from: usize, to: usize) -> Vec<(usize, Vec<u16>)> {
     let share = |new: usize| {
-        // In Einheiten von 1/to eines alten Pixels, so geht alles in ganzen Zahlen auf.
+        // In units of 1/to of an old pixel, so everything works out in integers.
         let (start, end) = (new * from, (new + 1) * from);
         let old = start / to..end.div_ceil(to);
         let covered = |until: usize| ((until * to).clamp(start, end) - start) * 256 / from;
@@ -116,14 +116,14 @@ fn shares(from: usize, to: usize) -> Vec<(usize, Vec<u16>)> {
     (0..to).map(share).collect()
 }
 
-/// Ob zwei Ausschnitte Verschiedenes zeigen. Ein Prozent Unterschied ist noch erlaubt, zum Beispiel
-/// für einen blinkenden Textcursor.
+/// Whether two cutouts show something different. One percent difference is still allowed, for example
+/// for a blinking text cursor.
 #[cfg(feature = "input")]
 pub fn differs(before: &[[u8; 4]], now: &[[u8; 4]]) -> bool {
     before.len() != now.len() || before.iter().zip(now).filter(|(a, b)| a != b).count() * 100 > before.len()
 }
 
-/// Wie lange ein Screenshot auf ein ruhiges Bild wartet.
+/// How long a screenshot waits for a calm picture.
 pub struct Wait {
     pub calm: Duration,
     pub react: Duration,
@@ -139,7 +139,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Startet den Strom und wartet auf das erste Bild.
+    /// Starts the stream and waits for the first picture.
     pub async fn start(fd: OwnedFd, node: u32, kill: Kill) -> Result<Self, String> {
         let (tx, frames) = watch::channel(None);
         let (quit, quit_rx) = pw::channel::channel();
@@ -173,7 +173,7 @@ impl Capture {
         }
     }
 
-    /// Kehrt zurück, sobald der Bildstrom endet.
+    /// Returns as soon as the picture stream ends.
     pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
         let mut frames = self.frames.clone();
         async move { while frames.changed().await.is_ok() {} }
@@ -183,9 +183,9 @@ impl Capture {
         self.frames.borrow().as_ref().map(|f| (f.width, f.height))
     }
 
-    /// Neuestes Bild, sobald sich `calm` lang nichts mehr bewegt hat. Der zweite Wert sagt, ob das vor
-    /// `max` der Fall war. Kam vorher eine Eingabe, muss sich seitdem auch etwas verändert haben oder
-    /// `react` vergangen sein. Sonst zeigte das Bild manchmal noch den Stand vor dem Klick.
+    /// Newest picture, once nothing has moved for `calm`. The second value says whether that happened
+    /// before `max`. If input came before, something must have changed since then or `react` must have
+    /// passed. Otherwise the picture sometimes still showed the state before the click.
     pub async fn frame(&self, input: Option<Instant>, wait: &Wait) -> Result<(Arc<Frame>, bool), String> {
         let mut frames = self.frames.clone();
         let start = Instant::now();
@@ -234,14 +234,14 @@ fn run(fd: OwnedFd, node: u32, frames: Frames, quit: pw::channel::Receiver<()>) 
             *pw::keys::MEDIA_TYPE => "Video",
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::MEDIA_ROLE => "Screen",
-            // Nie auf eine Webcam ausweichen, wenn der Bildschirm-Node verschwindet.
+            // Never fall back to a webcam when the screen node disappears.
             "node.dont-fallback" => "true",
             "node.dont-reconnect" => "true",
         },
     )?;
 
-    // Die Reihenfolge ist wichtig: Der Listener muss vor dem Stream fallen (pipewire-rs #123).
-    // Rust gibt lokale Variablen rückwärts frei, deshalb steht er darunter.
+    // The order matters: the listener must be dropped before the stream (pipewire-rs #123).
+    // Rust drops local variables in reverse order, so it sits below.
     let mut spare = Vec::new();
     let _listener = stream
         .add_local_listener_with_user_data(VideoInfoRaw::default())
@@ -263,7 +263,7 @@ fn run(fd: OwnedFd, node: u32, frames: Frames, quit: pw::channel::Receiver<()>) 
             }
         })
         .process(move |stream, format| {
-            // Nur das neueste Bild zählt, ältere gehen beim Überschreiben sofort zurück.
+            // Only the newest picture counts, older ones are returned right away when overwritten.
             let mut newest = None;
             while let Some(buffer) = stream.dequeue_buffer() {
                 newest = Some(buffer);
@@ -293,7 +293,7 @@ fn run(fd: OwnedFd, node: u32, frames: Frames, quit: pw::channel::Receiver<()>) 
     stream.disconnect()
 }
 
-/// `spare` ist der Speicher des vorletzten Bildes, damit nicht jedes Bild 6 MB neu anfordert.
+/// `spare` is the memory of the second-to-last picture, so not every picture requests 6 MB anew.
 fn store(data: &mut pw::spa::buffer::Data, format: &VideoInfoRaw, frames: &Frames, spare: &mut Vec<u8>) {
     let kind = data.type_();
     let chunk = data.chunk();
@@ -325,7 +325,7 @@ fn store(data: &mut pw::spa::buffer::Data, format: &VideoInfoRaw, frames: &Frame
     };
     let old = frames.send_replace(Some(Arc::new(Frame { calm_since, width, height, color, data: pixels })));
     match old {
-        // Liest gerade noch jemand das alte Bild, gibt es beim nächsten Mal neuen Speicher.
+        // If someone is still reading the old picture, the next frame allocates new memory.
         Some(old) => *spare = Arc::try_unwrap(old).map(|f| f.data).unwrap_or_default(),
         None => log!("PipeWire: first frame, buffer {kind:?}"),
     }
@@ -423,11 +423,11 @@ mod tests {
     #[test]
     fn shrinking_averages_the_covered_area() {
         let pixels = |values: &[u8]| values.iter().flat_map(|v| [*v; 4]).collect::<Vec<_>>();
-        // Drei auf zwei: Das mittlere Pixel geht je zur Hälfte an beide.
+        // Three to two: the middle pixel goes half to each.
         assert_eq!(shares(3, 2), [(0, vec![170, 86]), (1, vec![85, 171])]);
         assert_eq!(shrink(&pixels(&[0, 90, 180]), (3, 1), (2, 1)), pixels(&[30, 150]));
         assert_eq!(shrink(&pixels(&[0, 90, 180]), (1, 3), (1, 2)), pixels(&[30, 150]));
-        // Einfarbige Flächen behalten ihre Farbe genau, auch ganz weiße.
+        // Solid areas keep their color exactly, even fully white ones.
         for color in [0, 77, 255] {
             assert_eq!(shrink(&pixels(&[color; 192 * 108]), (192, 108), (137, 77)), pixels(&[color; 137 * 77]));
         }
@@ -439,7 +439,7 @@ mod tests {
         let (width, height) = (300, 200);
         let page = |menu: bool| {
             let mut data = vec![250; width * height * 4];
-            // Ein Menü mit einem Rahmen und etwas Schrift über einer leeren Seite.
+            // A menu with a frame and some text over an empty page.
             for (x, y) in (0..width).flat_map(|x| (0..height).map(move |y| (x, y))) {
                 if menu && (x == 20 || y == 95 || (105..112).contains(&y) && (110..150).contains(&x) && x % 3 == 0) {
                     data[(y * width + x) * 4] = 40;
@@ -470,14 +470,14 @@ mod tests {
         assert!(settled && within(start, 80, 230));
         assert_eq!(&frame.jpeg(85, u32::MAX).unwrap().0[..2], [0xff, 0xd8]);
 
-        // Nach einer Eingabe ohne Wirkung wird länger gewartet, nach einer Reaktion nicht.
+        // After input without effect it waits longer, after a reaction it does not.
         let start = Instant::now();
         assert!(capture.frame(Some(start), &wait).await.unwrap().1 && within(start, 250, 400));
         let start = Instant::now();
         tx.send_replace(picture());
         assert!(capture.frame(Some(start), &wait).await.unwrap().1 && within(start, 80, 230));
 
-        // Solange sich etwas bewegt, kommt das Bild erst nach dem Zeitlimit.
+        // As long as something moves, the picture only comes after the time limit.
         let moving = tokio::spawn(async move {
             loop {
                 tx.send_replace(picture());

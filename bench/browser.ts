@@ -1,4 +1,4 @@
-// Ein Browser mit Wegwerf-Profil, gesteuert über DevTools.
+// A browser with a throwaway profile, controlled through DevTools.
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 export type Page = { cdp: (method: string, params?: object) => Promise<any>; js: (expression: string) => Promise<any> };
 
-/** Ohne `visible` zeichnet er unsichtbar und genau so groß wie angegeben. */
+/** Without `visible` it draws invisibly and exactly as large as given. */
 export async function openBrowser({ visible = false, width = 1600, height = 900 } = {}) {
   const profile = mkdtempSync(join(tmpdir(), "stoop-browser-"));
   const flags = visible ? ["--start-maximized"] : ["--headless=new", "--disable-gpu"];
@@ -29,7 +29,7 @@ export async function openBrowser({ visible = false, width = 1600, height = 900 
     const [port, path] = readFileSync(file, "utf8").split("\n");
     const boss = await connect(`ws://127.0.0.1:${port}${path}`);
 
-    /** Jede Seite bekommt ein eigenes Fenster, sonst zeichnet der Browser nur die vorderste. */
+    /** Every page gets its own window, otherwise the browser only draws the frontmost one. */
     const open = async (url: string): Promise<Page> => {
       const { targetId } = await boss("Target.createTarget", { url: "about:blank", newWindow: true });
       const cdp = await connect(`ws://127.0.0.1:${port}/devtools/page/${targetId}`);

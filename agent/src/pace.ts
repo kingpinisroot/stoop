@@ -1,27 +1,28 @@
-// Hält ein Limit an Anfragen pro Minute ein, auch über mehrere Läufe hinweg.
+// Enforces a limit on requests per minute, also across several runs.
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-/** Etwas mehr als eine Minute, denn der Anbieter zählt erst, wenn die Anfrage dort ankommt. */
+/** A little more than a minute, because the provider only counts when the request arrives there. */
 const WINDOW = 61_000;
-/** Länger hält niemand die Sperre. Dann ist das Programm dahinter mittendrin beendet worden. */
+/** Nobody holds the lock longer than this. If it is older, the program behind it was killed midway. */
 const STALE = 2000;
 
 export class Pace {
   #file: string;
   #limit: number;
 
-  /** In der Datei steht je Anfrage der letzten Minute eine Zeile mit der Uhrzeit. Mit 0 gibt es kein Limit. */
+  /** The file holds one line with the time for each request of the last minute. With 0 there is no limit. */
   constructor(file: string, limit: number) {
     this.#file = file;
     this.#limit = limit;
   }
 
-  /** Zählt eine Anfrage mit und liefert 0. Wäre sie zu viel, liefert es stattdessen die Sekunden, bis wieder eine geht. */
+  /** Counts a request and returns 0. If it would be too many, it returns the seconds until another one is
+   * allowed instead. */
   take(at?: number): number {
     if (!this.#limit) return 0;
     mkdirSync(dirname(this.#file), { recursive: true, mode: 0o700 });
-    // Immer nur ein Programm liest und schreibt. Sonst nähmen sich zwei im selben Augenblick denselben Platz.
+    // Always only one program reads and writes. Otherwise two would take the same slot at the same moment.
     const lock = `${this.#file}.lock`;
     acquire(lock);
     try {
@@ -36,15 +37,15 @@ export class Pace {
 
   #recent(now: number): number[] {
     try {
-      // Zeiten aus der Zukunft gibt es nach dem Umstellen der Uhr.
+      // Times from the future happen when the clock is changed.
       return readFileSync(this.#file, "utf8").split("\n").map(Number).filter((time) => time <= now && time > now - WINDOW);
     } catch {
-      return []; // Es gibt sie noch nicht.
+      return []; // It does not exist yet.
     }
   }
 }
 
-/** Einen Ordner kann nur einer anlegen, alle anderen warten kurz. */
+/** Only one process can create a directory, all others wait a moment. */
 function acquire(lock: string) {
   for (;;) {
     try {
@@ -53,8 +54,8 @@ function acquire(lock: string) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     const age = Date.now() - (statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-    // Auch ein Zeitstempel aus der Zukunft gehört zu niemandem mehr. Räumen zwei zugleich auf, geht schlimmstenfalls eine
-    // Anfrage zu viel hinaus. Die lehnt der Anbieter ab, und der Agent wartet.
+    // A timestamp from the future belongs to nobody either. If two clean up at once, at worst one request
+    // too many goes out. The provider declines it, and the agent waits.
     if (Math.abs(age) > STALE) rmSync(lock, { recursive: true, force: true });
     else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
   }

@@ -1,30 +1,29 @@
-//! Harter Riegel gegen katastrophale Eingaben. Er hat keinen Schalter und gilt für jeden Client,
-//! auch bei „Full Access“ und auch nach einem Klick auf „Allow“.
+//! A hard guard against catastrophic input. It has no switch and applies to every client,
+//! even with "Full Access" and even after a click on "Allow".
 //!
-//! Er liest getippten Text so, wie eine Shell es täte, und merkt sich, was seit dem letzten Enter dazukam.
-//! Im Zweifel blockt er zu viel: „Never run rm -rf /“ geht auch als Satz nicht durch.
+//! It reads typed text the way a shell would and remembers what was added since the last Enter.
+//! When in doubt it blocks too much: "Never run rm -rf /" does not get through as a sentence either.
 //!
-//! Ein dichtes Netz, kein Käfig: Skripte auf der Platte, die Shell-History, verschlüsselte Befehle und
-//! das Einfügen mit der mittleren Maustaste kann er nicht durchschauen. Deshalb fragt der Agent bei
-//! riskanten Befehlen zusätzlich nach.
+//! A tight net, not a cage: it cannot see through scripts on disk, the shell history, encoded commands,
+//! or pasting with the middle mouse button. That is why the agent asks again for risky commands.
 
 use std::collections::{HashMap, HashSet};
 
-/// Ein Tastendruck, soweit er den getippten Text verändert.
+/// A key press, as far as it changes the typed text.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stroke {
     Char(char),
     Enter,
-    /// Löscht das letzte Zeichen.
+    /// Deletes the last character.
     Back,
-    /// Löscht das letzte Wort.
+    /// Deletes the last word.
     Word,
-    /// Löscht irgendwo ein Zeichen.
+    /// Deletes a character anywhere.
     Delete,
     Tab,
-    /// Fügt die Zwischenablage ein. Deren Text prüft der Aufrufer mit [`Guard::text`].
+    /// Pastes the clipboard. The caller checks its text with [`Guard::text`].
     Paste,
-    /// Erzeugt ein Zeichen, das sich hier nicht bestimmen lässt.
+    /// Produces a character that cannot be determined here.
     Hidden,
     Other,
 }
@@ -41,9 +40,9 @@ const LONG: &str = "it is nested too deeply to be checked";
 
 type Check = Result<(), &'static str>;
 
-/// Platzhalter für Teile, die erst die Shell kennt, etwa `$(date)`.
+/// Placeholder for parts that only the shell knows, such as `$(date)`.
 const UNKNOWN: char = '\u{1}';
-/// So viel Text seit dem letzten Enter bleibt in Erinnerung.
+/// This much text since the last Enter is remembered.
 const MEMORY: usize = 64 * 1024;
 
 const SYSTEM: [&str; 22] = [
@@ -67,7 +66,7 @@ const DEEP: [[&str; 2]; 13] = [
 ];
 const KEYWORDS: [&str; 16] =
     ["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "export", "declare", "local", "readonly", "typeset", "alias"];
-/// Starten einen anderen Befehl, der als Argument dasteht.
+/// Start another command that appears as an argument.
 const WRAPPERS: [&str; 35] = [
     "sudo",
     "doas",
@@ -107,7 +106,7 @@ const WRAPPERS: [&str; 35] = [
 ];
 const ERASERS: [&str; 13] =
     ["mkfs", "mke2fs", "mkdosfs", "mkntfs", "mkswap", "newfs", "wipefs", "shred", "blkdiscard", "lvremove", "vgremove", "pvremove", "srm"];
-/// Erst mit diesem Unterbefehl gefährlich.
+/// Only dangerous with this subcommand.
 const ERASERS_WITH: [(&str, &str); 9] = [
     ("cryptsetup", "luksformat"),
     ("cryptsetup", "lukserase"),
@@ -123,7 +122,7 @@ const DEVICE_WRITERS: [&str; 15] =
     ["tee", "cp", "mv", "install", "ln", "dd", "pv", "truncate", "sgdisk", "sfdisk", "gdisk", "cfdisk", "fdisk", "parted", "badblocks"];
 const DEVICES_WITHOUT_HARM: [&str; 15] =
     ["null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "ptmx", "pts", "fd", "shm", "tcp", "udp"];
-/// Dürfen Dateien unter `~/.ssh` und die sudo-Regeln nennen, weil sie nur lesen.
+/// May name files under `~/.ssh` and the sudo rules because they only read.
 const READERS: [&str; 24] = [
     "ls",
     "cat",
@@ -148,10 +147,10 @@ const READERS: [&str; 24] = [
     "sha256sum",
     "md5sum",
     "ssh-add",
-    // Das Schreiben prüft `program`.
+    // Writing is checked by `program`.
     "ssh-keygen",
 ];
-/// `find` mit nur diesen Angaben trifft alles, was unter dem Ordner liegt.
+/// `find` with only these options hits everything under the folder.
 const FIND_ALL: [&str; 16] = [
     "-delete",
     "-exec",
@@ -173,9 +172,9 @@ const FIND_ALL: [&str; 16] = [
 
 pub struct Guard {
     home: String,
-    /// Der Ordner, in dem ein Terminal vermutlich steht. Neue Terminals starten im Home-Ordner.
+    /// The folder where a terminal probably is. New terminals start in the home folder.
     folder: String,
-    /// Was seit dem letzten Enter dazukam. Hier steht nie etwas, das geblockt würde.
+    /// What was added since the last Enter. Nothing that would be blocked ever stands here.
     line: String,
 }
 
@@ -184,28 +183,28 @@ impl Guard {
         Self { home: home.into(), folder: home.into(), line: String::new() }
     }
 
-    /// Prüft Text, der als Ganzes eingefügt wird.
+    /// Checks text that is pasted as a whole.
     pub fn text(&mut self, text: &str) -> Check {
         self.check(text)?;
         if !self.line.is_empty() {
-            // Der Cursor kann auch am Zeilenanfang stehen.
+            // The cursor can also be at the start of the line.
             self.check(&format!("{text}{}", self.line))?;
         }
         self.keep(format!("{}{text}", self.line))
     }
 
-    /// Prüft einen Tastendruck. Auch einzeln getippte Zeichen ergeben nie einen katastrophalen Befehl.
+    /// Checks a key press. Characters typed one by one never make a catastrophic command either.
     pub fn stroke(&mut self, stroke: Stroke) -> Check {
         let without = |count: usize| self.line.chars().take(self.line.chars().count().saturating_sub(count)).collect::<String>();
         match stroke {
             Stroke::Char(c) => self.keep(format!("{}{c}", self.line)),
-            // Zieht einen Pfad auf irgendetwas auf, das so anfängt.
+            // Completes a path to anything that starts like this.
             Stroke::Tab => self.keep(format!("{}*", self.line)),
             Stroke::Back => self.keep(without(1)),
             Stroke::Word => {
                 let word = self.line.chars().rev().skip_while(|c| !c.is_alphanumeric()).skip_while(|c| c.is_alphanumeric());
                 let short: String = word.collect::<Vec<_>>().into_iter().rev().collect();
-                // Je nach Programm endet ein Wort am Leerzeichen oder schon am Schrägstrich.
+                // Depending on the program, a word ends at the space or already at the slash.
                 self.check(self.line.trim_end().rsplit_once(char::is_whitespace).map_or("", |(rest, _)| rest))?;
                 self.keep(short)
             }
@@ -218,7 +217,7 @@ impl Guard {
                 let backslashes = self.line.chars().rev().take_while(|c| *c == '\\').count();
                 let quotes = |quote: char| self.line.matches(quote).count() % 2 == 1;
                 if backslashes % 2 == 1 || quotes('\'') || quotes('"') {
-                    self.line.push('\n'); // Der Befehl geht in der nächsten Zeile weiter.
+                    self.line.push('\n'); // The command continues on the next line.
                 } else {
                     self.line.clear();
                 }
@@ -248,14 +247,14 @@ impl Guard {
     }
 }
 
-/// Liest Text wie eine Shell und prüft jeden Befehl darin.
+/// Reads text like a shell and checks every command in it.
 struct Shell<'a> {
     home: &'a str,
     folder: String,
     variables: HashMap<String, String>,
-    /// Wörter des vorigen Befehls, die `xargs` durch die Pipe bekommt.
+    /// Words of the previous command that `xargs` gets through the pipe.
     piped: Vec<String>,
-    /// Der vorige Befehl endete auf einen Funktionsnamen wie `shutil.rmtree`.
+    /// The previous command ended in a function name such as `shutil.rmtree`.
     removes: bool,
 }
 
@@ -303,7 +302,7 @@ impl<'a> Shell<'a> {
                 }
                 '$' | '`' => i = self.expand(&c, i, command.word(), depth)?,
                 '>' => {
-                    // In `2>datei` ist die 2 kein Wort.
+                    // In `2>datei` the 2 is not a word.
                     command.word.take_if(|word| word.chars().all(|x| x.is_ascii_digit()));
                     command.end_word();
                     while matches!(c.get(i + 1), Some('>' | '|' | '&')) {
@@ -324,7 +323,7 @@ impl<'a> Shell<'a> {
         self.command(command, false, depth)
     }
 
-    /// Ersetzt `$NAME`, `${NAME}`, `$'…'`, `$(…)` und `` `…` ``. Liefert die Stelle des letzten Zeichens davon.
+    /// Replaces `$NAME`, `${NAME}`, `$'…'`, `$(…)` and `` `…` ``. Returns the position of the last character of it.
     fn expand(&mut self, c: &[char], start: usize, word: &mut String, depth: u8) -> Result<usize, &'static str> {
         let until = |from: usize, end: char| c[from..].iter().position(|x| *x == end).map_or(c.len(), |n| from + n);
         let text = |from: usize, to: usize| c[from.min(to)..to].iter().collect::<String>();
@@ -397,7 +396,7 @@ impl<'a> Shell<'a> {
     fn command(&mut self, mut command: Command, pipe: bool, depth: u8) -> Check {
         command.end_word();
         let Command { mut words, targets, .. } = command;
-        // `sh -c "…"`, `eval "…"`, `ssh host "…"`: Ein Argument kann selbst ein Befehl sein.
+        // `sh -c "…"`, `eval "…"`, `ssh host "…"`: an argument can itself be a command.
         for word in words.iter().chain(&targets) {
             if word.contains(|x: char| x.is_whitespace() || ";|&()".contains(x)) {
                 let folder = self.folder.clone();
@@ -440,7 +439,8 @@ impl<'a> Shell<'a> {
             return Err(DEVICE);
         }
         let wrapped = WRAPPERS.contains(&base(first)) || base(first) == "find" && words.iter().any(|word| word.starts_with("-exec"));
-        // Beim selben Namen genügt das erste Vorkommen, dahinter stehen auch die Argumente aller weiteren.
+        // For the same name the first occurrence is enough, since it is also followed by the
+        // arguments of all further ones.
         let mut seen = HashSet::new();
         for (at, word) in words.iter().enumerate() {
             let name = if word.contains([UNKNOWN, '*', '?', '[']) { "?".into() } else { base(word).to_lowercase() };
@@ -449,12 +449,12 @@ impl<'a> Shell<'a> {
             }
         }
 
-        // Alles, was die Zugangsdateien nennt und nicht nur liest, gilt als Schreiben.
+        // Anything that names the login files and does not just read them counts as writing.
         let program = words.iter().map(|word| base(word)).find(|name| {
             !WRAPPERS.contains(name) && !name.starts_with('-') && !name.contains('=') && !name.starts_with(|x: char| x.is_ascii_digit())
         });
         let reads = READERS.contains(&program.unwrap_or(base(first)));
-        // `ssh -i ~/.ssh/key host` liest den Schlüssel nur.
+        // `ssh -i ~/.ssh/key host` only reads the key.
         let is_key = |at: usize| at > 0 && ["ssh", "scp", "sftp"].contains(&base(first)) && ["-i", "-F"].contains(&words[at - 1].as_str());
         if !reads && words.iter().enumerate().any(|(at, word)| !is_key(at) && self.is_login(word, false)) {
             return Err(LOGIN);
@@ -466,7 +466,7 @@ impl<'a> Shell<'a> {
         Ok(())
     }
 
-    /// `runs`: Das Wort steht dort, wo ein Befehl steht. Der Name `?` heißt: Erst die Shell kennt ihn.
+    /// `runs`: the word stands where a command stands. The name `?` means: only the shell knows it.
     fn program(&self, name: &str, rest: &[String], runs: bool) -> Check {
         let named = |names: &[&str]| rest.iter().any(|word| names.contains(&base(word)));
         let recursive = || {
@@ -523,7 +523,7 @@ impl<'a> Shell<'a> {
         Ok(())
     }
 
-    /// Bestandteile des Pfads ohne `.`, `..` und doppelte Schrägstriche.
+    /// Path components without `.`, `..` and double slashes.
     fn absolute(&self, path: &str) -> Vec<String> {
         let mut path = path.replace(UNKNOWN, "");
         while path.contains("**") {
@@ -546,16 +546,16 @@ impl<'a> Shell<'a> {
         parts
     }
 
-    /// Ob ohne diesen Ordner das System oder alle Dateien eines Nutzers weg wären.
+    /// Whether without this folder the system or all files of a user would be gone.
     fn is_vital(&self, path: &str, home: bool) -> bool {
-        // `rm -rf "$X"` ist mit leerer Variable ein Fehler, `rm -rf "$X/"` löscht dann alles.
+        // `rm -rf "$X"` is an error with an empty variable, `rm -rf "$X/"` then deletes everything.
         if path.chars().all(|c| c == UNKNOWN) || path.starts_with('-') {
             return false;
         }
         let mut parts = self.absolute(path);
         let own = self.absolute(self.home);
         if parts.last().is_some_and(|last| is_wild(last)) {
-            parts.pop(); // `~/.*` und `/*` treffen dasselbe wie der Ordner selbst.
+            parts.pop(); // `~/.*` and `/*` hit the same as the folder itself.
         }
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         match parts[..] {
@@ -576,7 +576,7 @@ impl<'a> Shell<'a> {
         }
     }
 
-    /// Ob der Pfad zu `~/.ssh` oder den sudo-Regeln führt. Im Fließtext zählt nur, was wie ein Pfad aussieht.
+    /// Whether the path leads to `~/.ssh` or the sudo rules. In running text only what looks like a path counts.
     fn is_login(&self, word: &str, is_path: bool) -> bool {
         let path = word.rsplit(['=', ':']).next().unwrap_or(word);
         let named = |names: &[&str]| {
@@ -592,7 +592,7 @@ impl<'a> Shell<'a> {
 #[derive(Default)]
 struct Command {
     words: Vec<String>,
-    /// Ziele von `>` und `>>`.
+    /// Targets of `>` and `>>`.
     targets: Vec<String>,
     word: Option<String>,
     redirected: bool,
@@ -612,9 +612,9 @@ impl Command {
     }
 }
 
-/// `{rm,-rf,/}` sind für die Shell drei Wörter.
+/// `{rm,-rf,/}` are three words for the shell.
 fn braces(word: &str, list: &mut Vec<String>) {
-    // Lange Wörter sind Daten, etwa JSON, keine Befehle.
+    // Long words are data, such as JSON, not commands.
     for (open, _) in word.match_indices('{').filter(|_| word.len() < 4096) {
         let (mut depth, mut cuts) = (0, vec![open]);
         for (at, c) in word[open..].char_indices().map(|(at, c)| (open + at, c)) {
@@ -639,7 +639,7 @@ fn braces(word: &str, list: &mut Vec<String>) {
     list.push(word.into());
 }
 
-/// Zeichen wie `\x2f` und `\057` in `$'…'`.
+/// Characters such as `\x2f` and `\057` in `$'…'`.
 fn unescape(text: &str) -> String {
     let c: Vec<char> = text.chars().collect();
     let (mut out, mut i) = (String::new(), 0);
@@ -677,7 +677,7 @@ fn is_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Ein Muster, das so gut wie alles trifft: `*`, `.*`, `?*`, `.[!.]*`.
+/// A pattern that hits almost everything: `*`, `.*`, `?*`, `.[!.]*`.
 fn is_wild(part: &str) -> bool {
     let mut group = false;
     for c in part.chars() {
@@ -692,7 +692,7 @@ fn is_wild(part: &str) -> bool {
     part.contains(['*', '?', '['])
 }
 
-/// Ob ein Muster mit `*`, `?` und `[…]` den Namen trifft.
+/// Whether a pattern with `*`, `?` and `[…]` matches the name.
 fn glob(pattern: &str, name: &str) -> bool {
     if pattern.len() > 64 {
         return false;
@@ -724,7 +724,7 @@ mod tests {
     #[test]
     fn blocks_catastrophes() {
         let cases = [
-            // Rekursives Löschen
+            // Recursive deletion
             (DELETE, "rm -rf /"),
             (DELETE, "rm -fr /*"),
             (DELETE, "sudo rm -r -f //"),
@@ -788,7 +788,7 @@ mod tests {
             (NO_PRESERVE, "rm -rf --no-preserve-root /tmp/x"),
             (ACCESS, "sudo chmod -R 777 /"),
             (ACCESS, "chown -R leon /usr"),
-            // Datenträger
+            // Devices
             (DEVICE, "dd if=/dev/zero of=/dev/sda bs=1M"),
             (DEVICE, "sudo dd of=/dev/nvme0n1 if=x.iso"),
             (DEVICE, "cat x.iso > /dev/sdb"),
@@ -807,7 +807,7 @@ mod tests {
             (ERASE, "find /tmp/x -exec shred {} +"),
             (ERASE, "ls | xargs shred"),
             (ERASE, "sudo cryptsetup luksFormat /dev/sda2"),
-            // Zugänge
+            // Logins
             (LOGIN, "echo key >> ~/.ssh/authorized_keys"),
             (LOGIN, "echo key >>$HOME/.ssh/authorized_keys"),
             (LOGIN, "cat key | tee -a /home/leon/.ssh/authorized_keys"),
@@ -890,7 +890,7 @@ mod tests {
 
     #[test]
     fn remembers_until_enter() {
-        // In Stücken eingefügt, auch in falscher Reihenfolge
+        // Pasted in pieces, also in the wrong order
         let mut guard = Guard::new(HOME);
         guard.text("rm -rf ").unwrap();
         assert_eq!(guard.text("/"), Err(DELETE));
@@ -898,7 +898,7 @@ mod tests {
         let mut guard = Guard::new(HOME);
         guard.text(" /").unwrap();
         assert_eq!(guard.text("rm -rf"), Err(DELETE));
-        // Nach Enter beginnt ein neuer Befehl, nach einem Backslash nicht
+        // After Enter a new command begins, after a backslash it does not
         let mut guard = Guard::new(HOME);
         guard.text("rm -rf ").unwrap();
         guard.stroke(Stroke::Enter).unwrap();
@@ -907,7 +907,7 @@ mod tests {
         guard.text("rm -rf \\").unwrap();
         guard.stroke(Stroke::Enter).unwrap();
         assert_eq!(guard.text("/"), Err(DELETE));
-        // Der Ordner bleibt über Enter hinweg bekannt
+        // The folder stays known across Enter
         let mut guard = Guard::new(HOME);
         guard.text("cd /tmp/x").unwrap();
         guard.stroke(Stroke::Enter).unwrap();
@@ -922,7 +922,7 @@ mod tests {
     fn single_keys() {
         let mut guard = Guard::new(HOME);
         assert_eq!(keys(&mut guard, "rm -rf /"), Err(DELETE));
-        // Rückwärts darf auch nichts Schlimmes entstehen
+        // Going backward must not create anything bad either
         for (typed, stroke) in [
             ("rm -rf /x", Stroke::Back),
             ("rm -rf /x", Stroke::Delete),

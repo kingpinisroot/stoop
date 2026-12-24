@@ -23,13 +23,13 @@ async function main(): Promise<number> {
   const turbo = process.argv[2] === "--turbo";
   if (turbo) process.env.STOOP_PROFILE = "turbo";
   const task = process.argv.slice(turbo ? 3 : 2).join(" ").trim();
-  // Auch `--help` landet hier, statt als Aufgabe auf dem Desktop.
+  // `--help` lands here too, instead of becoming a task on the desktop.
   if (!task || task.startsWith("-")) throw new Error('Usage: stoop [--turbo] "Open the calculator"');
   const { choice, provider, log, write } = prepare();
   const { daemon, close } = await openDaemon(join(STATE, "stoopd.log"));
   const emergency = (cause: string) => {
     stop.abort(new Error(cause));
-    // Kam Ctrl+C auch beim Daemon an, ist er schon fertig und die Verbindung weg.
+    // If Ctrl+C also reached the daemon, it is done already and the connection is gone.
     daemon.call("safety.kill").catch(() => {});
   };
   for (const cause of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(cause, () => emergency(cause));
@@ -37,7 +37,7 @@ async function main(): Promise<number> {
   try {
     const { state, killed_by } = await daemon.call<Status>("daemon.hello");
     if (state === "killed") await unlock(killed_by);
-    // Landet Text des Agenten in diesem Terminal, soll ihn danach nicht die Shell ausführen.
+    // If agent text lands in this terminal, the shell should not run it afterwards.
     process.stdin.on("data", () => {});
 
     write({ at: new Date().toISOString(), task, provider: choice });
@@ -56,7 +56,7 @@ async function main(): Promise<number> {
     process.stdin.destroy();
   }
 
-  /** Nach einem Not-Aus geht es nur weiter, wenn ein Mensch das sagt. */
+  /** After a kill switch, it goes on only if a human says so. */
   async function unlock(cause: string | null) {
     if (!process.stdin.isTTY) throw new Error(`The kill switch was used (${cause}) and the daemon is locked. Run stoop in a terminal to unlock it.`);
     const terminal = createInterface({ input: process.stdin, output: process.stdout });
@@ -67,9 +67,9 @@ async function main(): Promise<number> {
   }
 }
 
-/** Modell und Protokoll, in beiden Betriebsarten gleich. */
+/** Model and protocol, the same in both modes. */
 function prepare() {
-  // Was schon in der Umgebung steht, hat Vorrang.
+  // What is already in the environment takes precedence.
   if (existsSync(SECRETS)) process.loadEnvFile(SECRETS);
   const { choice, provider } = choose();
   mkdirSync(STATE, { recursive: true, mode: 0o700 });
@@ -78,7 +78,7 @@ function prepare() {
   return { choice, provider, log, write };
 }
 
-/** Liest den Auftrag von stdin. Danach bricht dort jedes „cancel“ und das Ende der Eingabe den Lauf ab. */
+/** Reads the task from stdin. After that, every "cancel" there and the end of input abort the run. */
 function job(stop: AbortController, pause: Pause): Promise<Job> {
   return new Promise((resolve, reject) => {
     let started = false;
@@ -91,7 +91,7 @@ function job(stop: AbortController, pause: Pause): Promise<Job> {
       try {
         const { task, access, previous } = JSON.parse(line);
         if (typeof task !== "string" || !task.trim()) throw new Error("The task is empty.");
-        // Alles außer einem klaren „full“ heißt: nachfragen.
+        // Anything other than a clear "full" means: ask.
         resolve({ task: task.trim(), access: access === "full" ? "full" : "safe", previous: previous ?? undefined });
       } catch (error) {
         reject(error);
@@ -100,7 +100,7 @@ function job(stop: AbortController, pause: Pause): Promise<Job> {
   });
 }
 
-/** Meldet jeden Schritt als Zeile JSON. Anhalten übernimmt der Aufrufer über den Daemon, gesperrt wird hier nichts. */
+/** Reports every step as a JSON line. Stopping is up to the caller through the daemon, nothing is locked here. */
 async function json({ task, access, previous }: Job, stop: AbortController, pause: Pause): Promise<number> {
   const send = (event: object) => console.log(JSON.stringify(event));
   const end = (result: string, text: string) => (send({ type: "end", result, text }), result === "done" ? 0 : 1);

@@ -1,4 +1,4 @@
-//! Zustand und Ablauf des Control Centers.
+//! State and flow of the control center.
 
 use std::{
     process::Command,
@@ -36,12 +36,12 @@ use crate::{
 
 pub const WIDTH: f32 = 400.0;
 pub const HEIGHT: f32 = 700.0;
-/// So lange kann sich ein neuer Auftrag noch auf den vorigen beziehen.
+/// How long a new task may still refer to the previous one.
 const CONTEXT: Duration = Duration::from_secs(600);
-/// So lange nach dem letzten Druck auf den Not-Aus zählt ein Klick auf dieselbe Stelle noch nicht als „Unlock“.
-/// Wer in Panik mehrmals klickt, darf nicht aus Versehen entsperren.
+/// How long after the last press of the kill switch a click on the same spot does not count as "Unlock" yet.
+/// Someone clicking several times in panic must not unlock by accident.
 const HOLD: Duration = Duration::from_millis(1500);
-/// So viele Zeilen behält der Ticker.
+/// How many lines the ticker keeps.
 const LINES: usize = 12;
 
 #[derive(Clone, Debug)]
@@ -50,15 +50,15 @@ pub enum Message {
     Changed(Result<Status, String>),
     Voice(voice::Event),
     Agent(u64, agent::Event),
-    /// Der Daemon hat den Abbruch bestätigt.
+    /// The daemon has confirmed the cancel.
     Cancelled,
     KillDone(Duration),
     Answered(Result<(), String>),
     Spoken,
     Talk(bool),
-    /// Maustaste oder Fokus losgelassen, egal wo
+    /// Mouse button or focus released, anywhere
     Release,
-    /// Das Fenster hat den Tastaturfokus bekommen oder verloren.
+    /// The window gained or lost keyboard focus.
     Focus(bool),
     Pause(bool),
     Cancel,
@@ -101,15 +101,15 @@ pub struct Run {
     id: u64,
     task: String,
     pub phase: Phase,
-    /// Ob der Agent gerade ruhen soll
+    /// Whether the agent should rest right now
     resting: bool,
     handle: agent::Handle,
 }
 
-/// Fehlende Sprachmodelle: Frage und Fortschritt
+/// Missing speech models: prompt and progress
 pub struct Offer {
     pub models: Vec<&'static Model>,
-    /// Bytes, sobald der Download läuft
+    /// Bytes, as soon as the download runs
     pub done: Option<u64>,
     go_on: Arc<AtomicBool>,
 }
@@ -120,7 +120,7 @@ impl Offer {
     }
 }
 
-/// Ohne Anzeige kein Download. Was schon da ist, bleibt für das nächste Mal liegen.
+/// No download without a display. What is already there stays for next time.
 impl Drop for Offer {
     fn drop(&mut self) {
         self.go_on.store(false, Ordering::Relaxed);
@@ -140,38 +140,38 @@ pub struct App {
     pub lines: Vec<Line>,
     pub offer: Option<Offer>,
     pub orb: Orb,
-    /// Hinweis unter dem Zustand, bis zur nächsten Handlung
+    /// Note below the state, until the next action
     note: Option<String>,
     stoopd: Option<Arc<Stoopd>>,
     status: Status,
-    /// Not-Aus gedrückt, aber noch nicht bestätigt
+    /// Kill switch pressed, but not confirmed yet
     killing: bool,
-    /// Ab dann geht „Unlock“.
+    /// From then on, "Unlock" works.
     unlockable: Instant,
-    /// Ein Abbruch ist unterwegs. Bis zu seiner Bestätigung wartet der nächste Auftrag.
+    /// A cancel is in flight. The next task waits until it is confirmed.
     cancelling: bool,
     pending: Option<Job>,
-    /// Ein anderes Programm steuert gerade den Desktop.
+    /// Another program is controlling the desktop right now.
     pub foreign: bool,
     previous: Option<(String, String, Instant)>,
     voice: Voice,
     busy: Busy,
     pressed: bool,
     recording: bool,
-    /// Hands-free: Der Name ist gefallen.
+    /// Hands-free: the name was said.
     hearing: bool,
-    /// Die Erkennung rechnet noch, ob das ein „Stopp“ war.
+    /// Speech recognition is still computing whether that was a "stop".
     late: bool,
-    /// Du hast den Lauf angehalten, oder ohne Lauf das Zuhören. Weiter geht es erst, wenn du es sagst.
+    /// You paused the run, or listening when there is no run. It only goes on when you say so.
     pub paused: bool,
-    /// Das Fenster hat den Fokus.
+    /// The window has focus.
     focused: bool,
-    /// Es hat sich für einen Lauf selbst minimiert.
+    /// It minimized itself for a run.
     hidden: bool,
-    /// Eine Meldung mit dem letzten Ergebnis steht noch da.
+    /// A notification with the last result is still shown.
     notified: bool,
     loading: bool,
-    /// Die Aufnahme ist zu Ende, der Text noch nicht da.
+    /// The recording has ended, the text is not there yet.
     decoding: bool,
     speaking: Option<task::Handle>,
     runs: u64,
@@ -179,8 +179,9 @@ pub struct App {
 }
 
 pub fn run() -> iced::Result {
-    // Mit VSync wartet der Treiber auf ein Zeichen des Compositors. Bleibt es aus, steht das ganze Fenster samt
-    // Not-Aus, auf einer NVIDIA-Karte gemessen bis zu fünf Sekunden. Mehr als 30 Bilder je Sekunde entstehen hier nie.
+    // With VSync the driver waits for a signal from the compositor. If it does not come, the whole window including
+    // the kill switch stalls for up to five seconds measured on an NVIDIA card. More than 30 frames per second never
+    // happen here.
     let settings = Settings { vsync: false, antialiasing: true, default_font: theme::FONT, ..Default::default() };
     let window = window::Settings {
         size: (WIDTH, HEIGHT).into(),
@@ -201,7 +202,7 @@ pub fn run() -> iced::Result {
         .run()
 }
 
-/// GNOME kennt einen Schalter gegen Animationen.
+/// GNOME has a setting to turn off animations.
 fn is_calm() -> bool {
     let answer = Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "enable-animations"]).output();
     answer.is_ok_and(|output| output.stdout.starts_with(b"false"))
@@ -278,7 +279,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.react(message);
-        // Solange du mit stoop sprichst, tut der Agent nichts. Was du sagst, könnte ihn ja anhalten.
+        // While you are talking to stoop, the agent does nothing. What you say might stop it.
         let rest = self.paused || self.late || self.is_heard();
         if let Some(run) = &mut self.run
             && run.resting != rest
@@ -294,7 +295,7 @@ impl App {
             Some(run) if run.phase == Phase::Asking => Busy::Asking,
             Some(_) if self.paused => Busy::Paused,
             Some(_) => Busy::Agent,
-            // Auch ein Auftrag, der noch auf das Ende des vorigen wartet, lässt sich mit einem „Stopp“ abbrechen.
+            // A task that is still waiting for the end of the previous one can also be cancelled with a "stop".
             None if self.foreign || self.pending.is_some() => Busy::Agent,
             None if self.speaking.is_some() => Busy::Speaking,
             None if self.paused => Busy::Paused,
@@ -366,7 +367,8 @@ impl App {
                     return Task::perform(stoopd.call("daemon.reset", json!({})), |answer| Message::Answered(answer.map(drop)));
                 }
             }
-            // Während jemand den Desktop steuert, ist das alles gesperrt. Sonst könnte ein Agent sich selbst mehr erlauben.
+            // While someone is controlling the desktop, all of this is locked. Otherwise an agent could grant itself
+            // more permissions.
             Message::Access(access) if !self.is_locked() => self.access = access,
             Message::HandsFree(on) if !on || !self.is_locked() => self.hands_free(on),
             Message::Speak(on) if !self.is_locked() => {
@@ -392,7 +394,7 @@ impl App {
                 self.is_voice_ready();
             }
             Message::Draft(draft) if !self.is_locked() => self.draft = draft,
-            // Ohne Daemon bleibt der Text im Feld stehen.
+            // Without a daemon, the text stays in the field.
             Message::Submit if !self.is_locked() && self.stoopd.is_some() => {
                 let task = self.draft.trim().to_owned();
                 if !task.is_empty() {
@@ -425,7 +427,7 @@ impl App {
             Message::Minimize => return window::latest().and_then(|id| window::minimize(id, true)),
             Message::Close => {
                 self.hush();
-                // Danach endet auch der Agent, denn mit dem Griff schließt sich seine Eingabe.
+                // After that the agent ends too, because closing the handle closes its input.
                 let _ = self.cancel();
                 self.run = None;
                 if let Some(stoopd) = self.stoopd.take() {
@@ -443,9 +445,9 @@ impl App {
         let (was_active, was_down) = (self.status.state == "active", self.is_down());
         self.status = status;
         let active = self.status.state == "active";
-        // Nach dem eigenen Lauf bleibt die Sitzung noch einen Moment offen, das ist kein fremder.
+        // After your own run, the session stays open for a moment, that is not a foreign one.
         self.foreign = active && (self.foreign || !was_active && self.run.is_none() && !self.cancelling);
-        // Einen fremden Agenten kann stoop nicht ruhen lassen, also behauptet es das auch nicht.
+        // stoop cannot make a foreign agent rest, so it does not claim to.
         self.paused &= !self.foreign;
         if self.is_killed() {
             self.stop_everything();
@@ -472,7 +474,7 @@ impl App {
 
     fn lost(&mut self, why: String) -> Task<Message> {
         let Some(stoopd) = self.stoopd.take() else { return Task::none() };
-        // Kann `close` kurz blockieren, wartet darauf ein anderer Thread.
+        // `close` may block briefly, another thread waits on it.
         drop(spawn_or_drop(stoopd));
         let old = why.contains("daemon.wait");
         self.stop_everything();
@@ -490,12 +492,12 @@ impl App {
         self.killing || self.is_killed()
     }
 
-    /// Bedienelemente, über die ein laufender Agent seine Rechte ändern könnte, sind solange gesperrt.
+    /// Controls through which a running agent could change its permissions are locked during that time.
     pub fn is_locked(&self) -> bool {
         self.run.is_some() || self.foreign || self.cancelling || self.is_down()
     }
 
-    /// Not-Aus. Zuerst geht die Nachricht an den Daemon, alles andere ist Aufräumen.
+    /// Kill switch. First the message goes to the daemon, everything else is cleanup.
     fn kill(&mut self) -> Task<Message> {
         let killed = self.stoopd.as_ref().map(Stoopd::kill);
         self.stop_everything();
@@ -521,13 +523,13 @@ impl App {
         (self.hearing, self.late, self.decoding) = (false, false, false);
     }
 
-    /// Verwirft, was gerade gesagt wird. Nach einem Abbruch darf daraus kein neuer Auftrag mehr werden.
+    /// Discards what is being said right now. After a cancel, it must not become a new task.
     fn forget(&mut self) {
         self.voice.forget();
         (self.hearing, self.late, self.decoding, self.paused) = (false, false, false, false);
     }
 
-    /// Ob du gerade mit stoop sprichst oder es das Gesagte noch versteht.
+    /// Whether you are talking to stoop right now or it is still understanding what was said.
     fn is_heard(&self) -> bool {
         self.pressed || self.recording || self.decoding || self.hearing
     }
@@ -560,7 +562,7 @@ impl App {
             return Task::none();
         }
         self.runs += 1;
-        // Die alte Meldung läge sonst im Bild des Agenten.
+        // Otherwise the old notification would be in the agent's screenshot.
         self.notify("", "");
         let (id, task) = (self.runs, job.task.clone());
         let (handle, events) = agent::start(job);
@@ -569,7 +571,7 @@ impl App {
         if !self.focused {
             return events;
         }
-        // Dann gibt GNOME den Fokus dem Fenster darunter. Dort will der Agent tippen.
+        // Then GNOME gives focus to the window below. That is where the agent wants to type.
         self.hidden = true;
         Task::batch([window::latest().and_then(|id| window::minimize(id, true)), events])
     }
@@ -586,7 +588,7 @@ impl App {
         };
     }
 
-    /// Hält an, was gerade läuft: den eigenen Agenten, einen fremden oder die Sprachausgabe.
+    /// Stops what is running right now: your own agent, a foreign one, or speech output.
     fn cancel(&mut self) -> Task<Message> {
         self.hush();
         self.pending = None;
@@ -601,7 +603,7 @@ impl App {
         let Some(stoopd) = &self.stoopd else { return Task::none() };
         self.cancelling = true;
         self.foreign = false;
-        // Der Daemon lässt sofort alle Tasten los und nimmt von diesem Lauf nichts mehr an.
+        // The daemon releases all keys immediately and accepts nothing more from this run.
         Task::perform(stoopd.call("safety.cancel", json!({})), |_| Message::Cancelled)
     }
 
@@ -625,7 +627,7 @@ impl App {
                 self.note = None;
                 self.paused = false;
                 if let Some(run) = self.run.take() {
-                    // Selbst wieder aufklappen kann sich ein Fenster unter Wayland nicht. Ein Klick auf die Meldung tut es.
+                    // A window cannot un-minimize itself under Wayland. A click on the notification does it.
                     if self.hidden {
                         self.notify(&run.task, &text);
                     }
@@ -644,7 +646,7 @@ impl App {
         Task::none()
     }
 
-    /// Zeigt eine GNOME-Meldung oder nimmt sie mit einem leeren Text wieder weg.
+    /// Shows a GNOME notification or removes it again with an empty text.
     fn notify(&mut self, title: &str, text: &str) {
         if self.notified == text.is_empty()
             && let Some(stoopd) = &self.stoopd
@@ -664,9 +666,9 @@ impl App {
         self.lines.drain(..excess);
     }
 
-    // Stimme
+    // Voice
 
-    /// Ob Sprache bereitsteht. Sonst erscheint die Frage nach dem Download.
+    /// Whether voice is ready. Otherwise the download prompt appears.
     fn is_voice_ready(&mut self) -> bool {
         let Some(backend) = &self.backend else {
             self.note = Some("No speech recognition is set up. See the README.".into());
@@ -689,10 +691,10 @@ impl App {
         self.note = None;
         self.decoding = false;
         self.pressed = true;
-        // „Listening“ erscheint erst, wenn wirklich Ton kommt. Was vorher gesagt wird, hört niemand.
+        // "Listening" only appears when there is actual sound. Nobody hears what is said before.
         self.recording = self.voice.talk(true);
         self.hush();
-        // Der eigene Agent ruht, bis klar ist, was du willst. Einen fremden kann stoop nur anhalten.
+        // Your own agent rests until it is clear what you want. stoop can only stop a foreign one.
         if self.foreign { self.cancel() } else { Task::none() }
     }
 
@@ -741,7 +743,8 @@ impl App {
             Event::Loading(on) => self.loading = on,
             Event::TalkOver(more) => {
                 self.voice.talk_over();
-                // War die Taste inzwischen wieder gedrückt, meldet erst `Live`, dass das Mikrofon etwas hört.
+                // If the key was pressed again in the meantime, only `Live` reports that the microphone hears
+                // something.
                 self.recording &= self.pressed;
                 self.decoding = more;
             }
@@ -755,16 +758,17 @@ impl App {
             }
             Event::Failed(why) => {
                 self.voice.off();
-                // Wer sich auf ein gesprochenes „Stopp“ verlässt, soll keinen Agenten haben, der es nicht mehr hört.
+                // Whoever relies on a spoken "stop" should not be left with an agent that no longer hears it.
                 let task = if self.hands_free { self.cancel() } else { Task::none() };
-                // Vielleicht war das Unverstandene ein „Stopp“. Und wen du ruhen lässt, der läuft deshalb nicht wieder los.
+                // Maybe the misunderstood part was a "stop". And an agent you pause does not start running again
+                // because of that.
                 self.paused = (self.paused || self.is_heard()) && self.run.is_some();
                 (self.hands_free, self.pressed, self.recording) = (false, false, false);
                 (self.hearing, self.late, self.decoding) = (false, false, false);
                 self.note = Some(if self.paused { format!("{}. The agent is paused.", why.trim_end_matches('.')) } else { why });
                 return task;
             }
-            // Ab hier ist das Gesagte verstanden. Kill und Unlock gehen nur mit der Hand.
+            // From here on, what was said is understood. Kill and Unlock only work by hand.
             Event::Interrupt(_) | Event::Heard(_) if self.is_down() => {}
             Event::Interrupt(text) => {
                 (self.decoding, self.hearing) = (false, false);
@@ -809,7 +813,7 @@ impl App {
                 for model in models {
                     let mut shown = 0;
                     model.download(|done| {
-                        // Ein Schritt je Megabyte reicht für den Balken.
+                        // One step per megabyte is enough for the bar.
                         if done >= shown + 1_000_000 {
                             shown = done;
                             let _ = progress.try_send(Message::Progress(before + done));
@@ -827,7 +831,7 @@ impl App {
         }))
     }
 
-    // Anzeige
+    // Display
 
     pub fn mood(&self) -> Mood {
         if self.is_down() {
@@ -909,17 +913,18 @@ impl App {
 }
 
 unsafe extern "C" {
-    /// Endet sofort und ohne Aufräumen. Rechnet beim geordneten Ende noch ein Thread auf der Grafikkarte, räumt der
-    /// Treiber ihm die Daten weg, und das Programm stürzt ab. Darauf zu warten dauert beim ersten Start Sekunden.
+    /// Ends immediately and without cleanup. If a thread is still computing on the graphics card during an orderly
+    /// exit, the driver frees its data, and the program crashes. Waiting for it takes seconds on the first start.
     safe fn _exit(status: std::ffi::c_int) -> !;
 }
 
-/// Der letzte Besitzer wartet beim Aufräumen auf den Daemon, das soll nicht die Oberfläche anhalten.
+/// The last owner waits for the daemon during cleanup, which should not stall the UI.
 fn spawn_or_drop(stoopd: Arc<Stoopd>) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().spawn(move || drop(stoopd))
 }
 
-/// Gehörtes für einen Hinweis: ohne Satzzeichen am Ende, und von langen Sätzen nur das Ende, darin steckt das „Stopp“.
+/// What was heard for a note: without punctuation at the end, and for long sentences only the end, which contains
+/// the "stop".
 pub fn short(text: &str) -> String {
     let text = text.trim_end_matches(['.', '!', '?']);
     let excess = text.chars().count().saturating_sub(40);
@@ -953,7 +958,7 @@ mod tests {
 
     use super::*;
 
-    /// Die andere Seite des Sockets. Aufgaben startet hier niemand, denn niemand führt die `Task`s aus.
+    /// The other side of the socket. Nobody starts tasks here, because nobody runs the `Task`s.
     struct Daemon(Lines<BufReader<UnixStream>>);
 
     impl Daemon {
@@ -997,7 +1002,7 @@ mod tests {
         start(&mut app, "Open the calculator");
         app.hands_free = true;
         let _ = app.update(Message::Kill);
-        // Die Nachricht ist schon geschrieben, obwohl noch keine `Task` lief.
+        // The message is already written, even though no `Task` has run yet.
         assert_eq!(daemon.method(), "safety.kill");
         assert!(app.run.is_none() && !app.hands_free && app.mood() == Mood::Locked);
         state(&mut app, &mut daemon, "killed");
@@ -1005,7 +1010,7 @@ mod tests {
         say(&mut app, "öffne bitte Firefox");
         start(&mut app, "Open Firefox");
         assert!(app.run.is_none() && app.mood() == Mood::Locked);
-        // Ein zweiter Klick auf dieselbe Stelle entsperrt nicht gleich wieder.
+        // A second click on the same spot does not unlock right away.
         let _ = app.update(Message::Unlock);
         assert!(daemon.is_silent());
         app.unlockable = Instant::now();
@@ -1037,7 +1042,7 @@ mod tests {
         let _ = app.update(Message::Cancelled);
         let run = app.run.as_ref().unwrap();
         assert_eq!((run.task.as_str(), run.id), ("nein öffne den Editor", first + 1));
-        // Was der alte Agent noch meldet, gilt nicht mehr.
+        // What the old agent reports is no longer valid.
         let _ = app.update(Message::Agent(first, agent::Event::End { result: Outcome::Cancelled, text: String::new() }));
         assert!(app.run.is_some());
         assert!(daemon.is_silent());
@@ -1064,7 +1069,7 @@ mod tests {
         assert!(app.paused && app.run.as_ref().unwrap().resting);
         let _ = app.update(Message::Pause(false));
         assert!(!app.run.as_ref().unwrap().resting);
-        // Mitten im Sprechen: Das könnte ein „Stopp“ gewesen sein.
+        // In the middle of speaking: that could have been a "stop".
         voice(&mut app, voice::Event::TalkOver(true));
         voice(&mut app, voice::Event::Failed("The speech recognition failed".into()));
         assert!(app.paused && app.run.as_ref().unwrap().resting && app.note.as_ref().unwrap().contains("paused"));
@@ -1127,7 +1132,7 @@ mod tests {
         start(&mut app, "Open the calculator");
         let resting = |app: &App| app.run.as_ref().unwrap().resting;
         assert!(!resting(&app));
-        // „Stoop …“, und dann kommt nichts Brauchbares
+        // "Stoop …", and then nothing usable follows
         voice(&mut app, Event::Hearing(true));
         assert!(resting(&app) && app.mood() == Mood::Listening);
         voice(&mut app, Event::Hearing(false));
@@ -1144,7 +1149,7 @@ mod tests {
         assert!(!resting(&app) && app.busy == Busy::Agent);
         let _ = app.update(Message::Pause(true));
         assert!(resting(&app));
-        // Ein neuer Auftrag ersetzt den ruhenden und ruht selbst nicht.
+        // A new task replaces the resting one and does not rest itself.
         say(&mut app, "open Firefox");
         assert_eq!(daemon.method(), "safety.cancel");
         let _ = app.update(Message::Cancelled);
@@ -1170,7 +1175,7 @@ mod tests {
         app.hands_free = true;
         voice(&mut app, voice::Event::Pause);
         assert!(app.paused);
-        // Ein Agent im Terminal beginnt: Der ruht nicht.
+        // An agent in the terminal starts: it does not rest.
         state(&mut app, &mut daemon, "active");
         assert!(app.foreign && !app.paused && app.busy == Busy::Agent);
         voice(&mut app, voice::Event::Pause);
@@ -1189,7 +1194,7 @@ mod tests {
             let _ = app.update(Message::Focus(focused));
             start(&mut app, "Open the calculator");
             assert_eq!(app.hidden, focused);
-            // Ohne Zuschauer dreht sich auch kein Orb.
+            // Without a viewer, the orb does not spin either.
             let _ = app.update(Message::Focus(false));
             let _ = app.update(Message::Focus(true));
             assert!(!app.hidden);
@@ -1214,7 +1219,7 @@ mod tests {
         };
         locked(&mut app);
         let _ = app.update(Message::Agent(1, agent::Event::End { result: Outcome::Done, text: "ok".into() }));
-        // Dasselbe gilt, wenn ein Agent im Terminal läuft. Den kann Esc hier trotzdem anhalten.
+        // The same applies when an agent runs in the terminal. Esc here can still stop it.
         state(&mut app, &mut daemon, "active");
         assert!(app.foreign);
         locked(&mut app);

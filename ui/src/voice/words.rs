@@ -1,9 +1,9 @@
-//! Was ein gesprochener Satz bedeutet und ob er stoop gilt.
+//! What a spoken sentence means and whether it is meant for stoop.
 //!
-//! Die Regel dahinter: Ein Verhörer darf nie dazu führen, dass der Agent weitermacht. Kurze Wörter versteht jede
-//! Spracherkennung manchmal falsch („Stopp“ als „Shop“). Deshalb hält ein einzelnes unverstandenes Wort ihn an.
+//! The rule behind it: a mishearing must never cause the agent to keep going. Every speech recognition sometimes
+//! misunderstands short words ("Stopp" as "Shop"). That is why a single misunderstood word stops it.
 
-/// Halten allein oder mit Füllwörtern an.
+/// Stop alone or with filler words.
 const STOP: [&str; 37] = [
     "stop",
     "stopp",
@@ -33,7 +33,7 @@ const STOP: [&str; 37] = [
     "ab",
     "hör",
     "höre",
-    // So versteht Parakeet ein kurzes „Stopp“ öfter.
+    // This is how Parakeet often hears a short "Stopp".
     "shop",
     "schopp",
     "stob",
@@ -87,7 +87,7 @@ const FILLER: [&str; 41] = [
     "aufgabe",
     "kurz",
 ];
-/// Eines aus der ersten Liste muss vorkommen, daneben nur die zweite und [`FILLER`].
+/// One from the first list must appear, alongside only the second and [`FILLER`].
 const PAUSE: [&[&str]; 2] = [
     &["pause", "paused", "ause", "phase", "faze", "pausiere", "pausieren", "pausier", "warte", "warten", "wait", "moment", "hold"],
     &["mach", "mache", "machen", "eine", "einen", "for", "one", "second", "sec", "minute", "sekunde"],
@@ -102,44 +102,44 @@ const RESUME: [&[&str]; 2] = [
 const APPROVAL: [&str; 14] =
     ["ja", "yes", "yeah", "yep", "jo", "allow", "erlauben", "erlaube", "ok", "okay", "mach", "genau", "sure", "do"];
 
-/// Am Satzende halten nur diese an, „Mach Bluetooth aus“ ist ein Auftrag.
+/// At the end of a sentence only these stop, "Mach Bluetooth aus" is a command.
 const LAST: [&str; 7] = ["stop", "stopp", "halt", "abbrechen", "abbruch", "cancel", "abort"];
-/// Was nach dem „Stopp“ noch kommen darf.
+/// What may still come after the "Stopp".
 const AFTERWARDS: [&str; 12] = ["it", "that", "now", "please", "everything", "bitte", "jetzt", "sofort", "das", "alles", "mal", "doch"];
-/// Steht oft ohne Komma vor einem „Stopp“.
+/// Often stands before a "Stopp" without a comma.
 const LEAD: [&str; 5] = ["nein", "nee", "no", "falsch", "wrong"];
-/// Nach diesen Wörtern ist „stop“ kein Befehl.
+/// After these words, "stop" is not a command.
 const NO_STOP: [&str; 8] = ["bus", "tram", "train", "next", "nearest", "don't", "dont", "non"];
-/// Damit beginnen Wörter, nach denen „Stopp“ die Beschriftung eines Knopfs oder ein Text ist.
+/// These are the starts of words after which "Stopp" is a button label or a text.
 const QUOTING: [&str; 13] =
     ["klick", "click", "drück", "press", "tipp", "tap", "type", "wähl", "select", "choose", "schreib", "write", "button"];
 
-/// Damit beginnt ein Satz, der stoop gilt. Hinter dem Namen steht, wie Parakeet ihn bei sechs Stimmen noch verstand.
-/// „So“, „Zu“ und „Stop“ fehlen, denn damit beginnen auch andere Sätze.
+/// A sentence meant for stoop begins with these. Next to the name is how Parakeet still understood it with six voices.
+/// "So", "Zu" and "Stop" are missing, because other sentences begin with them too.
 const NAME: [&str; 10] = ["stoop", "stoops", "stoup", "stoob", "zoop", "zoup", "shoop", "stup", "stupe", "stub"];
-/// Die ersten davon sind sonst kein Wort. Die übrigen könnten auch der Anfang eines anderen sein.
+/// The first of these are not a word otherwise. The rest could also be the start of another word.
 const CLEAR: usize = 7;
-/// Auch so versteht Parakeet den Namen bei manchen Stimmen. Diese Wörter gibt es aber wirklich, deshalb zählen sie nur
-/// direkt vor einem Befehl: „Tube scroll down“, nicht „Tube strikes are back“.
+/// Parakeet also understands the name this way with some voices. But these words really exist, so they only count
+/// directly before a command: "Tube scroll down", not "Tube strikes are back".
 const LIKELY: [&str; 7] = ["stu", "stew", "soup", "tube", "tub", "tup", "dupe"];
 const ORDER: &str = "öffne schreib schreibe scroll scrolle klick klicke such suche starte schließ schließe tipp tippe zeig zeige \
     geh gehe spiel spiele lösch lösche kopier kopiere füg füge drück drücke wechsel wechsle lies lade stell \
     stelle schalte mach mache wähl wähle markier markiere open tell type write click search start close show go \
     play delete copy paste press switch read set turn find select launch run send download save create make look";
-/// So klebt der Name am nächsten Wort („Stubscroll weiter“), außer in [`NOT_NAME`].
+/// This is how the name sticks to the next word ("Stubscroll weiter"), except in [`NOT_NAME`].
 const GLUED: [&str; 3] = ["stoop", "stup", "stub"];
 const NOT_NAME: [&str; 6] = ["stupid", "stubb", "stube", "stupor", "stupen", "stups"];
-/// Darf vor dem Namen stehen.
+/// May stand before the name.
 const CALL: [&str; 9] = ["hey", "hi", "hallo", "hello", "okay", "ok", "ja", "yes", "so"];
 
-/// Danach kommt noch etwas.
+/// Something still comes after this.
 const OPEN: [&str; 66] = [
     "und", "oder", "aber", "dass", "weil", "wenn", "ob", "also", "dann", "sondern", "denn", "als", "wie", "wo", "der", "die", "das", "den",
     "dem", "des", "ein", "eine", "einen", "einem", "einer", "mein", "meine", "meinen", "im", "in", "auf", "an", "am", "mit", "für", "von",
     "vom", "zu", "zum", "zur", "bei", "beim", "nach", "ähm", "äh", "and", "or", "but", "that", "because", "if", "then", "the", "a", "an",
     "my", "to", "of", "with", "for", "from", "at", "into", "um", "uh", "so",
 ];
-/// Sagt man auch mal allein zu anderen oder vor sich hin. Ein verhörtes „Stopp“ klingt anders.
+/// People also say these alone to others or to themselves. A misheard "Stopp" sounds different.
 const TALK: [&str; 34] = [
     "also", "hm", "hmm", "mhm", "aha", "ach", "na", "naja", "tja", "äh", "ähm", "uh", "um", "oh", "wow", "danke", "thanks", "was", "what",
     "wie", "hä", "tschüss", "bye", "stimmt", "gut", "good", "super", "cool", "nice", "klar", "krass", "scheiße", "shit", "fertig",
@@ -147,16 +147,16 @@ const TALK: [&str; 34] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meaning {
-    /// Nichts verstanden
+    /// Nothing understood
     Nothing,
-    /// Nur anhalten
+    /// Only stop
     Stop,
-    /// Ruhen lassen, bis [`Meaning::Resume`] kommt
+    /// Let it rest until [`Meaning::Resume`] comes
     Pause,
     Resume,
-    /// Ein Ja. Ob es eine Rückfrage beantworten soll, entscheidet der Aufrufer.
+    /// A yes. The caller decides whether it should answer an approval prompt.
     Approval,
-    /// Anhalten und danach diesen Auftrag ausführen
+    /// Stop and then carry out this command
     Command,
 }
 
@@ -166,7 +166,7 @@ pub fn words(text: &str) -> Vec<String> {
     clean.split_whitespace().map(str::to_owned).collect()
 }
 
-/// Ob mindestens ein Wort aus `needed` vorkommt und sonst nur Wörter aus `allowed` und [`FILLER`].
+/// Whether at least one word from `needed` appears and otherwise only words from `allowed` and [`FILLER`].
 fn only(words: &[String], needed: &[&str], allowed: &[&[&str]]) -> bool {
     let is_needed = |word: &String| needed.contains(&word.as_str());
     let pairs = words.windows(2).map(|pair| pair.join(" "));
@@ -176,13 +176,13 @@ fn only(words: &[String], needed: &[&str], allowed: &[&[&str]]) -> bool {
             .all(|word| is_needed(word) || FILLER.contains(&word.as_str()) || allowed.iter().any(|list| list.contains(&word.as_str())))
 }
 
-/// „Hey Stoop“ wird manchmal ein Wort, bei deutschen Stimmen auch „Heißtube“.
+/// "Hey Stoop" sometimes becomes one word, with German voices also "Heißtube".
 fn is_called(word: &str) -> bool {
     let name = ["heiß", "high", "hey"].iter().find_map(|call| word.strip_prefix(call)).unwrap_or_default();
     word.ends_with("stoop") || ["toop", "tub", "tube", "tup", "stub", "stube", "stup"].contains(&name)
 }
 
-/// Ob das ein Befehl ist und nicht irgendein Satz.
+/// Whether that is a command and not just any sentence.
 fn orders(text: &str) -> bool {
     let words = words(text);
     words.first().is_some_and(|first| ORDER.split(' ').any(|order| order == first))
@@ -190,7 +190,7 @@ fn orders(text: &str) -> bool {
         || matches!(meaning(text), Meaning::Pause | Meaning::Resume)
 }
 
-/// Was hinter dem Namen kommt. Ohne den Namen am Anfang gilt der Satz jemand anderem.
+/// What comes after the name. Without the name at the start, the sentence is meant for someone else.
 pub fn after_name(text: &str) -> Option<&str> {
     let mut rest = text;
     for _ in 0..3 {
@@ -214,8 +214,8 @@ pub fn after_name(text: &str) -> Option<&str> {
     None
 }
 
-/// Ob der Name so deutlich fiel, dass ihn auch ein späteres Verhören nicht mehr infrage stellt. Aus einem „Stup“ mitten
-/// im Wort wird sonst am Ende „Stupide Idee“.
+/// Whether the name was said so clearly that a later mishearing no longer calls it into question. Otherwise a "Stup"
+/// in the middle of a word becomes "Stupide Idee" at the end.
 pub fn is_clear_name(text: &str) -> bool {
     words(text).iter().take(3).any(|word| NAME[..CLEAR].contains(&word.as_str()) || word.starts_with("stoop") || is_called(word))
 }
@@ -226,17 +226,17 @@ fn sentences(text: &str) -> impl DoubleEndedIterator<Item = Vec<String>> {
 
 fn halts(sentence: &[String]) -> bool {
     let has = |list: &[&str]| sentence.iter().any(|word| list.contains(&word.as_str()));
-    // „Mach das auf“ und „Mach den Shop auf“ sind Aufträge, „Mach Schluss“ nicht.
+    // "Mach das auf" and "Mach den Shop auf" are commands, "Mach Schluss" is not.
     only(sentence, &STOP, &PAUSE) && (!has(&["mach", "mache", "machen"]) || has(&LAST) || has(&["schluss", "ende", "aufhören", "genug"]))
 }
 
-/// „Nicht weitermachen“
+/// "Nicht weitermachen"
 fn forbids(clause: &[String]) -> bool {
     const NOT: [&str; 5] = ["nicht", "not", "don't", "never", "nie"];
     clause.iter().any(|word| NOT.contains(&word.as_str())) && only(clause, RESUME[0], &[RESUME[1], &NOT, &["do", "mehr"]])
 }
 
-/// Ein Teilsatz, der nichts als ein klares „Stopp“ ist, auch „hör auf“ oder „brich ab“.
+/// A clause that is nothing but a clear "Stopp", also "hör auf" or "brich ab".
 fn is_firm(clause: &[String]) -> bool {
     const FIRM: [&str; 6] = ["stoppe", "stoppen", "aufhören", "anhalten", "quit", "schluss"];
     let count = |list: &[&str]| clause.iter().filter(|word| list.contains(&word.as_str())).count();
@@ -247,13 +247,13 @@ fn clauses(text: &str) -> impl DoubleEndedIterator<Item = Vec<String>> {
     text.split([',', '.', '!', '?', '…', ';', '–', '—']).map(words).filter(|clause| !clause.is_empty())
 }
 
-/// Ob nichts als Anhalten gemeint ist, auch mit schwachen Wörtern wie „nein“ oder „genug“.
+/// Whether nothing but stopping is meant, also with weak words like "nein" or "genug".
 pub fn is_only_stop(text: &str) -> bool {
     halts(&words(text))
 }
 
-/// Ob der Satz mittendrin hängt, zum Beispiel nach „und“ oder „dass“. Parakeet setzt dann auch keinen Punkt. Ein Wort
-/// allein ist noch kein Auftrag.
+/// Whether the sentence hangs in the middle, for example after "und" or "dass". Parakeet then puts no period either.
+/// A single word alone is not yet a command.
 pub fn is_unfinished(text: &str) -> bool {
     let text = text.trim_end();
     words(text).len() == 1
@@ -261,22 +261,22 @@ pub fn is_unfinished(text: &str) -> bool {
         || !text.ends_with(['.', '!', '?']) && words(text).last().is_some_and(|word| OPEN.contains(&word.as_str()))
 }
 
-/// Ob der Text mit einem klaren „Stopp“ für sich beginnt. Was danach kommt, gilt nicht mehr.
+/// Whether the text begins with a clear "Stopp" on its own. What comes after it no longer counts.
 fn opens_with_stop(text: &str) -> bool {
     clauses(text).next().is_some_and(|clause| is_firm(&clause))
 }
 
-/// Ob der letzte Teilsatz ein klares „Stopp“ für sich ist: „Das ist falsch, stopp!“
+/// Whether the last clause is a clear "Stopp" on its own: "Das ist falsch, stopp!"
 fn ends_with_stop(text: &str) -> bool {
     clauses(text).next_back().is_some_and(|clause| is_firm(&clause))
 }
 
-/// Ein klares „Stopp“, solange ein Agent läuft, auch ohne Namen davor. Dann zählt es an jeder Stelle, an der es für sich
-/// steht, denn einmal zu oft anzuhalten schadet nicht. Einzelne Wörter wie „nein“ sagt man auch zu anderen.
+/// A clear "Stopp" while an agent is running, even without the name before it. Then it counts in every place where it
+/// stands on its own, because stopping once too often does no harm. Single words like "nein" are also said to others.
 pub fn is_urgent(text: &str) -> bool {
     let words = words(text);
     let is_word = |at: Option<usize>| at.is_some_and(|at| ["stop", "stopp"].contains(&words[at].as_str()));
-    // Satzzeichen fehlen oft: „Nein stopp das ist falsch“, „Das ist falsch stopp“
+    // Punctuation is often missing: "Nein stopp das ist falsch", "Das ist falsch stopp"
     let first = words.iter().position(|word| ![&LEAD[..], &CALL[..], &TALK[..]].iter().any(|list| list.contains(&word.as_str())));
     let last = words.iter().rposition(|word| !AFTERWARDS.contains(&word.as_str()));
     let is_told = |at: usize| at > 0 && (words[at - 1] == "not" || NO_STOP.contains(&words[at - 1].as_str()));
@@ -287,30 +287,30 @@ pub fn is_urgent(text: &str) -> bool {
         || is_word(last) && !last.is_some_and(is_told)
 }
 
-/// Ob der Text anhalten will: Sein erster oder letzter Satz besteht nur daraus, oder er endet damit. Wer „Öffne den
-/// Rechner … stopp!“ in einem Atemzug sagt, will keinen neuen Lauf, und nach „Stopp!“ gilt auch der Rest nicht mehr.
-/// „Klick auf Abbrechen“ bleibt ein Auftrag.
+/// Whether the text wants to stop: its first or last sentence consists only of that, or it ends with it. If you say
+/// "Öffne den Rechner … stopp!" in one breath, you want no new run, and after "Stopp!" the rest no longer counts
+/// either. "Klick auf Abbrechen" stays a command.
 pub fn is_stop(text: &str) -> bool {
     let words = words(text);
     let last = words.iter().rposition(|word| !AFTERWARDS.contains(&word.as_str()));
     let quoted = || words.iter().any(|word| QUOTING.iter().any(|start| word.starts_with(start)));
-    // „Show me the nearest bus stop“
+    // "Show me the nearest bus stop"
     let is_place = |at: usize| at > 0 && NO_STOP.contains(&words[at - 1].as_str());
     opens_with_stop(text)
         || ends_with_stop(text)
-        // Ein „Nein.“ am Ende von „Schreib Anna: Hast du Zeit? Nein.“ gehört zum Text.
+        // A "Nein." at the end of "Schreib Anna: Hast du Zeit? Nein." belongs to the text.
         || sentences(text).next_back().is_some_and(|last| halts(&last)) && !quoted()
         || last.is_some_and(|at| LAST.contains(&words[at].as_str()) && !is_place(at)) && !quoted()
 }
 
-/// Ein „Weiter“, das auch ohne den Namen zählt. „Und weiter?“ oder „Go on“ sagt man auch zu anderen.
+/// A "Weiter" that counts even without the name. People also say "Und weiter?" or "Go on" to others.
 pub fn is_clear_resume(text: &str) -> bool {
     let words = words(text);
     let clear = ["weiter", "weitermachen", "fortsetzen", "fortfahren", "continue", "resume", "unpause"];
     meaning(text) == Meaning::Resume
         && !text.contains('?')
         && words.iter().any(|word| clear.contains(&word.as_str()))
-        // „Mach du mal weiter“ gilt meist jemandem im Raum.
+        // "Mach du mal weiter" is usually meant for someone in the room.
         && !words.iter().any(|word| ["und", "and", "du", "you"].contains(&word.as_str()))
 }
 
@@ -327,27 +327,27 @@ pub fn meaning(text: &str) -> Meaning {
         {
             Meaning::Approval
         }
-        // Ein einzelnes Wort ist kein brauchbarer Auftrag, aber oft ein verhörtes „Stopp“.
+        // A single word is not a usable command, but often a misheard "Stopp".
         1 => Meaning::Stop,
         _ if is_stop(text) => Meaning::Stop,
         _ => Meaning::Command,
     }
 }
 
-/// Ein Wort für sich, das weder Zustimmung noch Füllwort ist. In einer Pause gesprochen ist es oft ein verhörtes „Stopp“.
+/// A word on its own that is neither approval nor a filler word. Spoken during a pause, it is often a misheard "Stopp".
 pub fn is_odd(text: &str) -> bool {
     let words = words(text);
     words.len() == 1
         && ![&APPROVAL[..], &FILLER[..], &CALL[..], &NAME[..], &LIKELY[..], &TALK[..]].iter().any(|list| list.contains(&words[0].as_str()))
 }
 
-/// Ob das nach der Antwort auf eine Rückfrage klingt, auch halb verhört („Ja, erlauben“ als „Yeah, eleven“).
+/// Whether that sounds like the answer to an approval prompt, even half misheard ("Ja, erlauben" as "Yeah, eleven").
 pub fn is_answer(text: &str) -> bool {
     let words = words(text);
     meaning(text) == Meaning::Approval || words.len() <= 3 && words.first().is_some_and(|word| APPROVAL.contains(&word.as_str()))
 }
 
-/// Ob ein Ergebnis deutsch vorgelesen werden soll.
+/// Whether a result should be read aloud in German.
 pub fn is_german(text: &str) -> bool {
     const GERMAN: [&str; 24] = [
         "der",
@@ -401,17 +401,17 @@ mod tests {
             "Okay stop.",
             "Brich das ab!",
             "Stop everything.",
-            // Was danach noch kommt, ist kein neuer Auftrag.
+            // What comes after that is not a new command.
             "Stopp, öffne stattdessen Firefox.",
             "Stopp! Ich meinte den anderen Chat.",
             "Nein, warte, stopp!",
-            // Ohne Pause nach einem anderen Satz, oder mit einem Geräusch davor
+            // Without a pause after another sentence, or with a noise before it
             "Open the calculator and compute twelve times. Stop it!",
             "Open the calculator and stop.",
             "Chop stop.",
             "Öffne den Rechner, nein, stopp bitte!",
             "Press the button. Stop!",
-            // Verhörtes „Stop it“ und „Stopp“ am Ende
+            // Misheard "Stop it" and "Stopp" at the end
             "Top it.",
             "Open the calculator and compute 12 times 12. Top it.",
             "Öffne den Rechner. Shop.",
@@ -421,7 +421,7 @@ mod tests {
         ] {
             assert_eq!(meaning(text), Meaning::Stop, "{text}");
         }
-        // So hat Parakeet „Stopp“, „Halt“ und „Cancel“ mit einer schlechten Stimme verstanden.
+        // This is how Parakeet understood "Stopp", "Halt" and "Cancel" with a bad voice.
         for text in ["Shop.", "sep", "Heißt", "Oppression.", "Chopstop", "Council.", "Top."] {
             assert_eq!(meaning(text), Meaning::Stop, "{text}");
         }
@@ -502,7 +502,7 @@ mod tests {
             "Don't go on.",
             "Ja Stopp",
             "Klick da nicht hin stopp",
-            // Schon beim ersten Wort hätte ein Blick während des Sprechens angehalten.
+            // Already at the first word, a glance while speaking would have stopped it.
             "Stopp mal den Film",
         ] {
             assert!(is_urgent(text), "{text}");

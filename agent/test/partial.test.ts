@@ -10,7 +10,7 @@ test("findet jedes Element, sobald es fertig ist, egal wo das Stück endet", () 
     const items = new Items("actions"), found: unknown[] = [];
     for (let at = 0; at < TEXT.length; at += size) {
       found.push(...items.push(TEXT.slice(at, at + size)));
-      // Nie mehr, als bis hierher wirklich dasteht.
+      // Never more than what is really there up to this point.
       assert.ok(TEXT.slice(0, at + size).split('"action":').length - 1 >= found.filter((item: any) => item.action).length);
     }
     assert.deepEqual(found, ACTIONS, `Stücke zu ${size}`);

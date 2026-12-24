@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Funktionstest des Daemons gegen ein eigenes Vollbildfenster, etwa eine Minute.
+"""Functional test of the daemon against its own fullscreen window, about one minute.
 
-Das Fenster protokolliert jede Eingabe. Geklickt und getippt wird nur, solange der Screenshot
-zeigt, dass es wirklich vorne liegt. Beim ersten Lauf erscheint vorher der Freigabedialog von GNOME.
+The window logs every input. Clicks and typing happen only as long as the screenshot shows
+that it is really in front. On the first run, GNOME's permission dialog appears first.
 
-Mit `--ask` läuft stattdessen nur der Teil, den ein Mensch prüfen muss: zweimal „Allow“ klicken.
+With `--ask`, only the part that a human has to check runs instead: clicking "Allow" twice.
 """
 
 import argparse
@@ -30,7 +30,7 @@ MARK = (255, 0, 255)
 TEXT, HTML = "text/plain;charset=utf-8", "text/html"
 
 
-# Eingaben, die lange genug dauern, um sie mittendrin anzuhalten.
+# Inputs that take long enough to stop in the middle.
 RUNNING = (
     ("beim Scrollen", "scroll", ("input.pointer", {"action": "scroll", "x": 300, "y": 100, "dy": 50})),
     ("mitten im Tastenkürzel", "key", ("input.key", {"keys": "ctrl+shift+F9"})),
@@ -39,7 +39,7 @@ RUNNING = (
 
 
 class Window:
-    """Vollbildfenster mit Farbmarken in den Ecken. Methoden mit `do` laufen im GTK-Thread."""
+    """Fullscreen window with colored marks in the corners. Methods with `do` run in the GTK thread."""
 
     def __init__(self, app):
         self.events = []
@@ -102,7 +102,7 @@ class Window:
         cr.fill()
 
     def do(self, action):
-        """Führt `action(fertig)` im GTK-Thread aus und wartet auf den Aufruf von `fertig(wert)`."""
+        """Runs `action(done)` in the GTK thread and waits for the call of `done(value)`."""
         done, box = threading.Event(), []
         GLib.idle_add(lambda: action(lambda value=None: (box.append(value), done.set())) and False)
         if not done.wait(5):
@@ -110,13 +110,13 @@ class Window:
         return box[0]
 
     def take(self, wait=0.25):
-        """Ereignisse seit dem letzten Aufruf."""
+        """Events since the last call."""
         time.sleep(wait)
         events, self.events = self.events, []
         return events
 
     def until(self, kind, limit=1):
-        """Wartet auf das erste Ereignis der Art, erst danach auf Nachzügler. Unter Last kommt es spät an."""
+        """Waits for the first event of that kind, then for stragglers. Under load it arrives late."""
         end = time.monotonic() + limit
         while not any(k == kind for _, k, _ in self.events) and time.monotonic() < end:
             time.sleep(0.002)
@@ -130,7 +130,7 @@ class Window:
         self.do(lambda ok: ok((self.view.get_buffer().set_text(""), self.view.grab_focus())))
 
     def copy(self, content):
-        """Legt `{typ: bytes}` in die Zwischenablage, `None` leert sie."""
+        """Puts `{type: bytes}` into the clipboard, `None` empties it."""
         provider = None
         if content is not None:
             provider = Gdk.ContentProvider.new_union([Gdk.ContentProvider.new_for_bytes(t, GLib.Bytes.new(b)) for t, b in content.items()])
@@ -140,7 +140,7 @@ class Window:
         return {t for t in self.do(lambda ok: ok(self.clipboard.get_formats().get_mime_types())) or [] if "/" in t}
 
     def pasteboard(self):
-        """Inhalt der Zwischenablage als `{typ: bytes}`."""
+        """Content of the clipboard as `{type: bytes}`."""
         return {t: self.read(t) for t in self.types()}
 
     def read(self, kind):
@@ -173,12 +173,12 @@ class Test:
         return shot, Image.open(io.BytesIO(base64.b64decode(shot["data"]))).convert("RGB")
 
     def in_front(self, client):
-        """Nur wenn alle vier Farbmarken sichtbar sind, darf die Eingabe loslegen."""
+        """Input may start only when all four colored marks are visible."""
         for _ in range(20):
             shot, image = self.shot(client)
             w, h = image.size
             corners = [image.getpixel(p) for p in ((15, 15), (w - 15, 15), (15, h - 15), (w - 15, h - 15))]
-            # Farbton statt Helligkeit: Erweiterungen wie soft-brightness dunkeln auch den Bildstrom ab.
+            # Hue instead of brightness: extensions like soft-brightness darken the picture stream too.
             if all(min(r, b) > 40 and g < 0.3 * r and abs(r - b) < 30 for r, g, b in corners):
                 return shot
             time.sleep(0.25)
@@ -228,7 +228,7 @@ class Test:
         self.check("Verkleinerter Screenshot zeigt den ganzen Bildschirm", good, f"{image.width}x{image.height}, {len(small['data']) * 3 // 4096} KB, {small['encode_ms']} ms")
 
     def act(self, client, method, **params):
-        """Eingabe nur, solange das Testfenster den Fokus hat. Wer wegklickt, bricht den Test ab."""
+        """Input only while the test window has focus. Anyone who clicks away aborts the test."""
         if not self.window.window.is_active():
             raise SystemExit("Testfenster hat den Fokus verloren, Test abgebrochen")
         return client.call(method, **params)
@@ -294,7 +294,7 @@ class Test:
         for name, text, content in cases:
             self.window.clear()
             if name != "nochmal":
-                # Erst ein Typ, den Mutter nicht aufhebt, sonst bliebe beim Leeren der alte Text da.
+                # First a type that Mutter does not keep, otherwise the old text would stay when clearing.
                 self.window.copy({"application/x-test": b"x"})
                 time.sleep(0.05)
                 self.window.copy(content)
@@ -303,7 +303,7 @@ class Test:
             time.sleep(0.2)
             got = self.window.text()
             self.check(f"Einfügen: {name}", got == text and result["delivered"], f"{result}" if got == text else f"{result}, {len(got)} von {len(text)} Zeichen")
-            # Der alte Inhalt kommt erst zurück, wenn drei Sekunden niemand mehr gelesen hat.
+            # The old content comes back only when nobody has read for three seconds.
             limit = time.monotonic() + 5
             while self.window.types() != set(content or {}) and time.monotonic() < limit:
                 time.sleep(0.05)
@@ -314,20 +314,20 @@ class Test:
         time.sleep(0.2)
         for text in ("eins ", "zwei ", "drei"):
             self.act(client, "input.text", text=text)
-        # Wer ständig mitliest, darf weder das nächste Einfügen noch das Zurückgeben aufhalten.
+        # Constantly reading along must not hold up the next paste or the return.
         start = time.monotonic()
         while (after := self.window.pasteboard()) != mine and time.monotonic() < start + 8:
             time.sleep(0.1)
         self.check("Dreimal direkt hintereinander einfügen", self.window.text() == "eins zwei drei", self.window.text())
         self.check("Zwischenablage kommt auch zurück, wenn jemand ständig mitliest", after == mine, f"nach {time.monotonic() - start:.1f} s")
-        # Ohne Textfeld im Fokus holt niemand den Text ab. Das muss der Agent erfahren.
+        # Without a text field in focus nobody fetches the text. The agent has to learn that.
         self.window.do(lambda ok: ok(self.window.window.set_focus(None)))
         result = self.act(client, "input.text", text="ins Leere")
         self.check("Einfügen ohne Textfeld wird gemeldet", result["delivered"] is False, result)
         self.window.clear()
 
     def killed(self, client):
-        """Status nach dem Not-Aus: gesperrt, nichts läuft mehr."""
+        """Status after the kill switch: locked, nothing runs anymore."""
         state = client.call("daemon.status")["state"]
         try:
             client.call("input.key", keys="a")
@@ -337,14 +337,14 @@ class Test:
         return state == "killed" and locked and video_nodes() == []
 
     def reset(self, client):
-        """Hebt nur die eigene Sperre auf, nie einen Not-Aus vom Menschen am Rechner."""
+        """Only lifts its own lock, never a kill switch from the human at the machine."""
         reason = client.call("daemon.status")["killed_by"]
         if reason != "safety.kill":
             raise SystemExit(f"Von außen abgebrochen: {reason}")
         client.call("daemon.reset")
 
     def after(self, kind, act):
-        """Löst `act` aus, sobald das erste Ereignis der Art im Fenster ankommt."""
+        """Triggers `act` as soon as the first event of that kind arrives in the window."""
         limit = time.monotonic() + 2
         while not any(k == kind for _, k, _ in self.window.events):
             if time.monotonic() > limit:
@@ -354,7 +354,7 @@ class Test:
         return at, act()
 
     def held(self, events):
-        """Was am Ende noch gedrückt ist. Leer heißt: alles losgelassen."""
+        """What is still pressed at the end. Empty means: everything released."""
         down = []
         for _, kind, data in events:
             if kind == "key":
@@ -362,7 +362,7 @@ class Test:
         return down + ["button"] * (sum(k == "press" for _, k, _ in events) - sum(k == "release" for _, k, _ in events))
 
     def cancel(self):
-        """`safety.cancel`: hält sofort an wie der Not-Aus, sperrt aber nur den alten Agenten aus."""
+        """`safety.cancel`: stops immediately like the kill switch, but only locks out the old agent."""
         watcher = Client()
         for name, kind, request in RUNNING:
             for attempt in range(3):
@@ -382,7 +382,7 @@ class Test:
                 events = self.window.take(0.4)
                 old.close()
                 if codes[0]:
-                    break  # Sonst war die Eingabe schon fertig, bevor der Abbruch ankam. Also nochmal.
+                    break  # Otherwise the input was already done before the cancel arrived. So try again.
             last = max(t for t, _, _ in events) - at
             free = watcher.call("daemon.status")["state"] == "idle"
             good = codes == [-32008] * 3 and result["stopped"] and last < 0.1 and not self.held(events) and free
@@ -391,7 +391,7 @@ class Test:
         new = Client()
         start = new.call("session.start")
         self.check("Nach dem Abbruch fängt ein neuer Agent sofort an", start["width"] > 0, f"start_ms {start['start_ms']}")
-        # Der Zuschauer bleibt verbunden. Trotzdem endet die Sitzung mit ihrem Agenten.
+        # The watcher stays connected. Still, the session ends with its agent.
         at = time.monotonic()
         new.close()
         state = watcher.call("daemon.wait", state="active")["state"]
@@ -401,7 +401,7 @@ class Test:
         return Client()
 
     def guard(self, client):
-        """Der harte Riegel: Nichts davon darf im Textfeld ankommen."""
+        """The hard guard: none of this may arrive in the text field."""
         def blocked(method, **params):
             try:
                 self.act(client, method, **params)
@@ -455,12 +455,14 @@ class Test:
                 events = self.window.take(0.4)
                 if aborted or attempt == 2:
                     break
-                # Unter Last war die Eingabe schon fertig, bevor der Not-Aus ankam. Das beweist nichts, also nochmal.
+                # Under load the input was already done before the kill switch arrived. That proves nothing,
+                # so try again.
                 self.reset(client)
                 client.call("session.start")
                 self.in_front(client)
             last = max(t for t, _, _ in events) - at
-            # Die Eingabe muss sofort enden. Wie schnell GNOME danach die Freigabe schließt, hängt von der Last ab.
+            # The input must end immediately. How fast GNOME closes the screen share afterwards
+            # depends on the load.
             good = aborted and result["closed"] and last < 0.1 and not self.held(events)
             detail = f"Sitzung zu nach {result['kill_ms']} ms, letztes Ereignis nach {last * 1000:.0f} ms"
             self.check(f"Not-Aus {name}", good and self.killed(client), detail if good else f"{detail}, {result}, abgebrochen {aborted}, {self.held(events)}")
@@ -468,7 +470,7 @@ class Test:
             client.call("session.start")
             self.in_front(client)
 
-        # Not-Aus während des Einfügens: Der Agententext darf nicht in der Zwischenablage bleiben.
+        # Kill switch during pasting: the agent text must not stay in the clipboard.
         mine = {TEXT: b"Original vor dem Not-Aus"}
         self.window.copy(mine)
         self.window.clear()
@@ -486,7 +488,7 @@ class Test:
         other.close()
 
     def confirm(self, client):
-        """Rückfragen, die niemand beantwortet."""
+        """Approval prompts that nobody answers."""
         other = Client()
         client.call("session.start")
         self.in_front(client)
@@ -509,7 +511,7 @@ class Test:
         other.close()
 
     def allow(self, client):
-        """Der Klick auf „Allow“. Er darf den Fokus nicht stehlen, und ein dabei geschlossenes Menü muss auffallen."""
+        """The click on "Allow". It must not steal the focus, and a menu closed by it must be noticed."""
         ask = lambda text, at: client.call("safety.confirm", title="Selbsttest: bitte „Allow“ klicken", text=text, at=at, timeout_ms=30000)
         self.window.clear()
         answer = ask("Erste von zwei Fragen.", [300, 100])

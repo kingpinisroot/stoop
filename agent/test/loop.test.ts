@@ -14,7 +14,7 @@ import { Busy, type Call, type Provider, type Reply, type Request } from "../src
 type Handler = (params: any) => object;
 const fail = (code: number, message = "nein"): never => { throw { code, message }; };
 
-/** Ein Daemon aus Pappe hinter einem echten Socket. `handlers` ersetzen einzelne Antworten. */
+/** A fake daemon behind a real socket. `handlers` replace single answers. */
 async function daemon(t: TestContext, handlers: Record<string, Handler> = {}) {
   const calls: { method: string; params: any }[] = [];
   const sockets: Socket[] = [];
@@ -48,7 +48,7 @@ const reply = (text: string, ...calls: [string, object][]): Reply => ({
   ttft_ms: 1, total_ms: 2, tokens: { input: 1, cached: 0, output: 1 },
 });
 
-/** Ein Modell nach Drehbuch. Merkt sich, was es zu sehen bekam. */
+/** A model following a script. It remembers what it got to see. */
 function script(...replies: Reply[]) {
   const seen: Request["turns"][] = [];
   const provider: Provider = { next: async ({ turns }) => (seen.push(structuredClone(turns)), replies[seen.length - 1]) };
@@ -148,7 +148,7 @@ test("ein Abbruch im Daemon beendet den Lauf, auch beim Hinsehen", async (t) => 
   for (const method of ["input.pointer", "capture.screenshot"]) {
     const fake = await daemon(t, { [method]: () => fail(CANCELLED) });
     await assert.rejects(start(fake, script(reply("a", click()))).outcome, { code: CANCELLED });
-    // Eine neue Sitzung darf der alte Agent danach nicht mehr versuchen.
+    // After that, the old agent must not try to start a new session.
     assert.equal(fake.calls.filter(({ method }) => method === "session.start").length, 1);
   }
 });
@@ -278,11 +278,11 @@ test("nimmt nach einer Wartezeit des Anbieters ein neues Bild", async (t) => {
   const { log, outcome } = start(fake, model, { phase: (phase) => phases.push(phase) });
   assert.equal((await outcome).done, true);
   assert.deepEqual(phases.slice(0, 5), ["looking", "thinking", "waiting", "looking", "thinking"]);
-  // Das erste Bild, das das Modell sieht, ist das dritte. Ein Schritt bleibt ein Schritt.
+  // The first picture the model sees is the third one. A step stays a step.
   assert.equal((model.seen[0][0] as { image?: { data: string } }).image?.data, "Bild3");
   assert.deepEqual(log.map(({ step }) => step), [1, 2]);
 
-  // Sieht der Bildschirm danach noch genauso aus, sagt das nichts über den letzten Schritt.
+  // If the screen still looks the same afterwards, that says nothing about the last step.
   const same = { mime: "image/jpeg", data: "Bild", width: 1600, height: 900, image_width: 1600, image_height: 900, capture_ms: 1, encode_ms: 1 };
   const still = busy(1);
   await start(await daemon(t, { "capture.screenshot": () => same }), still).outcome;
@@ -338,7 +338,7 @@ suite("mehrere Aktionen in einem Aufruf", () => {
     assert.deepEqual(fake.calls.map(({ method }) => method), [
       "session.start", "capture.screenshot", "input.pointer", "input.pointer", "input.text", "input.key", "capture.screenshot", "session.stop",
     ]);
-    // Zu einem Aufruf gehört genau ein Ergebnis, sonst lehnt der Anbieter den Verlauf ab.
+    // One call gets exactly one result, otherwise the provider rejects the history.
     assert.deepEqual(results(model.seen[1]), ["All 3 actions done."]);
     assert.deepEqual(log[0].actions.map(({ label }) => label.split(" ")[0]), ["Click", "Type", "Press"]);
   });
@@ -392,7 +392,7 @@ suite("mehrere Aktionen in einem Aufruf", () => {
 
 suite("Aktionen, während die Antwort noch ankommt", () => {
   const press = (keys: string, critical = false) => ({ action: "key", keys, critical });
-  /** Schickt die Liste Aktion für Aktion und wartet nach jeder auf `gap`. Danach kommt die ganze Antwort oder ein Fehler. */
+  /** Sends the list action by action and waits for `gap` after each. After that the whole answer comes or an error. */
   function streaming(actions: object[], gap: (i: number) => unknown = () => sleep(30), end?: Error, args: unknown = { actions }) {
     const whole = { ...reply("a"), calls: [{ id: "x", name: "act", args }] };
     const model = script(...(end ? [] : [whole]), reply("fertig")), listened: boolean[] = [];
@@ -443,10 +443,10 @@ suite("Aktionen, während die Antwort noch ankommt", () => {
     const { log, outcome } = start(fake, model);
     assert.deepEqual(await outcome, { done: true, text: "fertig" });
     assert.equal(fake.inputs().length, 2);
-    // Auch im Protokoll steht, was lief.
+    // What ran is also in the log.
     assert.deepEqual(log.map(({ step, actions }) => [step, actions.length]), [[1, 2], [1, 0]]);
     assert.match((model.seen[0][0] as { text: string }).text, /broke off.*\nPress a: Done\.\nPress b: Done\.\nLook at the new screenshot/s);
-    // Danach ohne Streaming, denn mit dieser Verbindung stimmt etwas nicht.
+    // After that without streaming, because something is off with this connection.
     assert.deepEqual(model.listened, [true, false]);
   });
 
@@ -527,7 +527,7 @@ suite("Aktionen, während die Antwort noch ankommt", () => {
     assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. .*paused/);
   });
 
-  /** Mehrere Aufrufe in einer Antwort, Stück für Stück gemeldet. */
+  /** Several calls in one answer, reported piece by piece. */
   const mixed = (calls: Call[], pieces: [string, string, string][]) => {
     const model = script({ ...reply("a"), calls }, reply("fertig"));
     let first = true;
@@ -554,12 +554,12 @@ suite("Aktionen, während die Antwort noch ankommt", () => {
 
   test("steht am Ende etwas anderes da, als schon lief, läuft nichts weiter", async (t) => {
     const fake = await daemon(t), [a, b] = [press("a"), press("b")];
-    // Ein doppelter Schlüssel: Beim Mitlesen zählt der erste, im fertigen JSON der letzte.
+    // A duplicate key: when reading along the first counts, in the finished JSON the last.
     const text = `{"actions": [${JSON.stringify(a)}], "actions": [${JSON.stringify(b)}, ${JSON.stringify(b)}]}`;
     const model = mixed([{ id: "1", name: "act", args: JSON.parse(text) }, { id: "2", name: "act", args: { actions: [b] } }], [["1", "act", text.slice(0, text.indexOf(', "actions"', 5))]]);
     await start(fake, model).outcome;
     assert.deepEqual(fake.calls.filter(({ method }) => method === "input.key").map(({ params }) => params.keys), ["a"]);
-    // Trotzdem bekommt jeder Aufruf sein Ergebnis.
+    // Still, every call gets its result.
     assert.equal(results(model.seen[1]).length, 2);
   });
 });

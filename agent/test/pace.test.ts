@@ -17,7 +17,7 @@ test("lässt so viele Anfragen durch wie erlaubt und nennt dann die Wartezeit", 
   const path = file(t), pace = new Pace(path, 3), start = 1_000_000;
   assert.deepEqual([0, 10_000, 20_000].map((ms) => pace.take(start + ms)), [0, 0, 0]);
   assert.equal(pace.take(start + 21_000), 40);
-  // Eine abgelehnte zählt nicht mit. Sobald die älteste aus dem Fenster fällt, geht genau eine.
+  // A declined request does not count. As soon as the oldest falls out of the window, exactly one goes through.
   assert.equal(pace.take(start + 61_000), 0);
   assert.equal(pace.take(start + 61_001), 9.999);
   assert.equal(statSync(path).mode & 0o777, 0o600);
@@ -27,7 +27,7 @@ test("zählt über mehrere Läufe hinweg", (t) => {
   const path = file(t);
   assert.equal(new Pace(path, 1).take(5_000_000), 0);
   assert.equal(new Pace(path, 1).take(5_001_000), 60);
-  // Wer das Limit senkt, wartet, bis wieder eine frei ist.
+  // Whoever lowers the limit waits until one is free again.
   assert.equal(new Pace(path, 2).take(5_002_000), 0);
   assert.equal(new Pace(path, 1).take(5_003_000), 60);
 });

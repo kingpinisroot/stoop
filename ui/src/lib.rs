@@ -1,7 +1,7 @@
-//! stoop-ui: das Control Center für stoopd.
+//! stoop-ui: the control center for stoopd.
 //!
-//! Es steuert den Desktop nie selbst. Aufgaben erledigt der Agent (`stoop --json`), und jede Eingabe läuft über
-//! stoopd mit seinen Rückfragen, dem Not-Aus und den Sperren. Fällt dieses Programm aus, gilt das alles weiter.
+//! It never controls the desktop itself. The agent (`stoop --json`) does tasks, and every input goes through
+//! stoopd with its approval prompts, the kill switch and the locks. If this program fails, all of that still applies.
 
 pub mod agent;
 pub mod app;

@@ -1,5 +1,5 @@
-// Erzeugt screen.* und dialog.* (jpg, png) sowie targets.json aus testpage.html.
-// Läuft vor jedem npm run bench. Die Dateien sind nicht im Repo.
+// Generates screen.* and dialog.* (jpg, png) and targets.json from testpage.html.
+// Runs before every npm run bench. The files are not in the repo.
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openBrowser } from "./browser.ts";

@@ -1,4 +1,4 @@
-// Die Anbieter, unter denen STOOP_PROVIDER wählt, und die Profile von STOOP_PROFILE.
+// The providers that STOOP_PROVIDER chooses from, and the profiles of STOOP_PROFILE.
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DeepSeek } from "./deepseek.ts";
@@ -6,12 +6,12 @@ import { Gemini } from "./gemini.ts";
 import { Pace } from "./pace.ts";
 import type { Provider } from "./provider.ts";
 
-/** Hier liegen die Schlüssel, wenn stoop installiert ist. */
+/** This is where the keys are when stoop is installed. */
 export const SECRETS = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "stoop/.env");
-/** Protokolle und was sich stoop zwischen zwei Läufen merkt. */
+/** Logs and what stoop remembers between two runs. */
 export const STATE = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "stoop");
 
-/** Anfragen pro Minute, die Google mit einem kostenlosen Schlüssel annimmt. */
+/** Requests per minute that Google accepts with a free key. */
 const FREE_RPM = 15;
 
 const PROVIDERS: Record<string, () => Provider> = {
@@ -19,7 +19,7 @@ const PROVIDERS: Record<string, () => Provider> = {
   gemini: () => new Gemini(secret("GEMINI_API_KEY"), { pace: new Pace(join(STATE, "gemini-requests.json"), rpm()) }),
 };
 
-/** Ein Profil benennt, worum es geht, und nicht, welches Modell das gerade am besten kann. */
+/** A profile names what it is about, not which model happens to do that best right now. */
 const PROFILES: Record<string, string> = { turbo: "gemini" };
 
 export function choose(): { choice: string; provider: Provider } {

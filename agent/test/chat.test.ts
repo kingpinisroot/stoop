@@ -23,7 +23,7 @@ const chunk = (delta: object, finish_reason: string | null = null) =>
 const part = (index: number, id: string | undefined, name: string | undefined, args: string) =>
   chunk({ tool_calls: [{ index, id, function: { name, arguments: args } }] });
 
-/** Startet einen Server, der die Anfragen der Reihe nach mit `answers` bedient. */
+/** Starts a server that answers the requests one after another with `answers`. */
 async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], more: Connection = {}, Kind: typeof DeepSeek | typeof Gemini = DeepSeek) {
   const seen: { body: any; key?: string }[] = [];
   const server = createServer(async (req, res) => {
@@ -38,7 +38,7 @@ async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[],
   return { seen, provider, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
 }
 const send = (...chunks: string[]) => (res: ServerResponse) => {
-  // Absichtlich an unpassenden Stellen zerteilt, so kommt es auch aus dem Netz.
+  // Split at awkward places on purpose, that is also how it comes from the network.
   const all = Buffer.from(`: keep-alive\n\n${chunks.join("")}data: [DONE]\n\n`);
   for (let i = 0; i < all.length; i += 37) res.write(all.subarray(i, i + 37));
   res.end();
@@ -87,7 +87,7 @@ suite("DeepSeek", { concurrency: true }, () => {
     await assert.rejects(provider.next(REQUEST, signal, (...piece) => heard.push(piece)), /cut off/);
     assert.deepEqual(heard, [["a", "act", '{"act'], ["a", "act", 'ions": []']]);
     assert.equal(seen.length, 1);
-    // Hört niemand zu, ist auch nichts passiert, und ein zweiter Versuch schadet nicht.
+    // If nobody listens, nothing happened either, and a second try does no harm.
     assert.equal((await provider.next(REQUEST, signal)).text, "ganz");
   });
 
@@ -122,7 +122,7 @@ suite("DeepSeek", { concurrency: true }, () => {
 
 suite("Gemini", { concurrency: true }, () => {
   const gemini = (t: TestContext, ...answers: Parameters<typeof serve>[1]) => serve(t, answers, undefined, Gemini);
-  // Ganze Aufrufe ohne Nummer, der erste mit Signatur, und am Ende trotz Aufrufen „stop“.
+  // Whole calls without a number, the first with a signature, and at the end "stop" despite the calls.
   const signed = { extra_content: { google: { thought_signature: "sig==" } } };
   const whole = (id: string, name: string, args: object, extra = {}) =>
     chunk({ role: "assistant", tool_calls: [{ ...extra, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
@@ -133,7 +133,7 @@ suite("Gemini", { concurrency: true }, () => {
     const reply = await next();
     assert.equal(reply.text, "Ich klicke.");
     assert.deepEqual(reply.calls, [1, 2, 3].map((x) => ({ id: "abc"[x - 1], name: "click", args: { x } })));
-    // Zurück geht die Antwort, wie sie kam, samt Notiz.
+    // The answer comes back as it came, including the note.
     const { tool_calls } = reply.raw as any;
     assert.deepEqual(tool_calls[0], { ...signed, id: "a", type: "function", function: { name: "click", arguments: '{"note":"Ich klicke.","x":1}' } });
     assert.equal(tool_calls.length, 3);

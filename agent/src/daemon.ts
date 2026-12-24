@@ -1,4 +1,4 @@
-// Client für stoopd: JSON-RPC 2.0 über den Unix-Socket, eine Zeile je Nachricht.
+// Client for stoopd: JSON-RPC 2.0 over the Unix socket, one line per message.
 import { spawn } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import { connect, type Socket } from "node:net";
@@ -15,10 +15,10 @@ export type Status = { state: "idle" | "busy" | "active" | "killed"; killed_by: 
 export type Shot = {
   mime: string;
   data: string;
-  /** Der ganze Bildschirm. Darin zählen alle Koordinaten für den Daemon. */
+  /** The whole screen. All coordinates for the daemon are relative to it. */
   width: number;
   height: number;
-  /** Das Bild, das kleiner sein kann. */
+  /** The picture, which may be smaller. */
   image_width: number;
   image_height: number;
   calm: boolean;
@@ -26,7 +26,7 @@ export type Shot = {
   encode_ms: number;
 };
 
-/** Absage des Daemons. Bricht dagegen die Verbindung ab, ist es ein gewöhnlicher `Error`. */
+/** Refusal by the daemon. If the connection drops instead, it is a plain `Error`. */
 export class RpcError extends Error {
   readonly code: number;
   constructor(code: number, message: string) {
@@ -54,7 +54,7 @@ export class Daemon {
         else waiting?.resolve(result);
       }
     });
-    socket.on("error", () => {}); // Danach folgt immer `close`.
+    socket.on("error", () => {}); // Always followed by `close`.
     socket.on("close", () => {
       for (const { reject } of this.#waiting.values()) reject(new Error("Lost the connection to stoopd"));
       this.#waiting.clear();
@@ -80,17 +80,17 @@ export class Daemon {
   }
 }
 
-/** Nimmt den laufenden Daemon. Läuft keiner, startet sie einen, der mit dem Agenten endet. */
+/** Takes the running daemon. If none is running, it starts one that ends with the agent. */
 export async function openDaemon(log: string): Promise<{ daemon: Daemon; close: () => void }> {
   const path = `${process.env.XDG_RUNTIME_DIR}/stoopd/daemon.sock`;
   const running = await Daemon.connect(path).catch(() => null);
   if (running) return { daemon: running, close: () => running.close() };
 
-  // Aus dem Quellcode gestartet gilt der eigene Build, sonst der installierte.
+  // When started from source, it uses its own build, otherwise the installed one.
   const source = import.meta.filename.endsWith(".ts");
   const binary = source ? join(import.meta.dirname, "../../target/release/stoopd") : "stoopd";
   const out = openSync(log, "w", 0o600);
-  // Nicht `detached`: So erreicht Ctrl+C im Terminal den Daemon auch dann, wenn der Agent hängt.
+  // Not `detached`: this way Ctrl+C in the terminal reaches the daemon even when the agent hangs.
   const child = spawn(binary, { stdio: ["ignore", "ignore", out] });
   closeSync(out);
   let missing = false;

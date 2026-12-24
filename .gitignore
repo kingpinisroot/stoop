@@ -1,15 +1,15 @@
-# Geheimnisse
+# Secrets
 .env*
 !.env.example
 
-# Gebautes
+# Build output
 node_modules/
 target/
 dist/
 __pycache__/
 *.tgz
 
-# Protokolle, Ergebnisse und Bilder. bench/render.ts erzeugt die Testbilder bei Bedarf neu.
+# Logs, results and pictures. bench/render.ts regenerates the test pictures when needed.
 results/
 *.log
 *.jsonl

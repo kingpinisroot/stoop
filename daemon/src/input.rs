@@ -1,4 +1,4 @@
-//! Maus und Tastatur über EIS (libei-Protokoll) aus der RemoteDesktop-Sitzung.
+//! Mouse and keyboard via EIS (libei protocol) from the RemoteDesktop session.
 
 use std::{
     collections::HashMap,
@@ -33,7 +33,7 @@ use crate::{guard::Stroke, log};
 const HOLD: Duration = Duration::from_millis(20);
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(60);
 
-/// Zustand der EIS-Verbindung. Mutter ersetzt Geräte, etwa wenn das Tastaturlayout wechselt.
+/// State of the EIS connection. Mutter replaces devices, for example when the keyboard layout changes.
 #[derive(Clone, Default)]
 struct Seat {
     connection: Option<Connection>,
@@ -42,7 +42,7 @@ struct Seat {
     layout: u32,
 }
 
-/// Der Bildschirmbereich des Streams in den Koordinaten des Zeigers.
+/// The screen area of the stream in the coordinates of the pointer.
 #[derive(Clone, Copy)]
 struct Area {
     x: f64,
@@ -75,10 +75,10 @@ pub struct Input {
 }
 
 impl Input {
-    /// `mapping_id` verbindet den Zeigerbereich mit dem Bildstrom derselben Sitzung.
+    /// `mapping_id` connects the pointer area with the picture stream of the same session.
     pub async fn start(fd: OwnedFd, mapping_id: Option<String>) -> Result<Self, String> {
         let (tx, mut seat) = watch::channel(Seat::default());
-        // Der Thread endet, sobald Mutter die Verbindung schließt, spätestens mit der Portal-Sitzung.
+        // The thread ends as soon as Mutter closes the connection, at the latest with the portal session.
         let reader = move || log!("EIS ended: {}", follow(fd, mapping_id, &tx).err().unwrap_or_else(|| "closed".into()));
         std::thread::Builder::new().name("stoopd-eis".into()).spawn(reader).map_err(|e| e.to_string())?;
         let ready = timeout(Duration::from_secs(3), seat.wait_for(|s| s.pointer.is_some() && s.keyboard.is_some())).await;
@@ -89,7 +89,7 @@ impl Input {
         }
     }
 
-    /// `x` und `y` sind Anteile der Bildbreite und -höhe, 0 bis 1.
+    /// `x` and `y` are fractions of the picture width and height, 0 to 1.
     pub async fn move_to(&self, x: f64, y: f64) -> Result<(), String> {
         let (action, area) = self.pointer()?;
         action.move_to(area, x, y)
@@ -98,7 +98,7 @@ impl Input {
     pub async fn click(&self, x: f64, y: f64, button: Button, count: u32) -> Result<(), String> {
         let (mut action, area) = self.pointer()?;
         action.move_to(area, x, y)?;
-        // Erst nach dem Zeiger-Ereignis klicken, damit Hover-Zustände stehen.
+        // Click only after the pointer event so that hover states are in place.
         sleep(HOLD).await;
         for n in 0..count {
             if n > 0 {
@@ -111,7 +111,7 @@ impl Input {
         Ok(())
     }
 
-    /// Rasten des Mausrads, positiv ist nach rechts und nach unten.
+    /// Notches of the mouse wheel, positive is to the right and down.
     pub async fn scroll(&self, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), String> {
         let (action, area) = self.pointer()?;
         action.move_to(area, x, y)?;
@@ -126,7 +126,7 @@ impl Input {
         Ok(())
     }
 
-    /// Tastenkürzel wie `ctrl+shift+t` oder eine einzelne Taste wie `Enter`.
+    /// A key combination such as `ctrl+shift+t` or a single key such as `Enter`.
     pub async fn chord(&self, chord: &str) -> Result<(), String> {
         let seat = self.seat.borrow().clone();
         let (device, keys) = seat.keyboard.ok_or("the keyboard is not available right now")?;
@@ -140,14 +140,14 @@ impl Input {
         action.release_all()
     }
 
-    /// Was ein Tastenkürzel am getippten Text ändert, für [`crate::guard::Guard`].
+    /// What a key combination changes in the typed text, for [`crate::guard::Guard`].
     pub fn strokes(&self, chord: &str) -> Result<Vec<Stroke>, String> {
         let seat = self.seat.borrow();
         let (_, keys) = seat.keyboard.as_ref().ok_or("the keyboard is not available right now")?;
         keys.strokes(chord, seat.layout)
     }
 
-    /// Kehrt zurück, sobald GNOME die Verbindung beendet hat.
+    /// Returns as soon as GNOME has ended the connection.
     pub async fn closed(&self) {
         let mut seat = self.seat.clone();
         while seat.changed().await.is_ok() {}
@@ -176,7 +176,7 @@ enum Held {
     Button(u32),
 }
 
-/// Eine laufende Aktion. Wird sie abgebrochen, etwa vom Not-Aus, lässt `Drop` alles los.
+/// A running action. If it is cancelled, for example by the kill switch, `Drop` releases everything.
 struct Action {
     connection: Connection,
     device: Device,
@@ -186,7 +186,7 @@ struct Action {
 impl Action {
     fn move_to(&self, area: Area, x: f64, y: f64) -> Result<(), String> {
         let pointer = self.device.interface::<ei::PointerAbsolute>().ok_or("the pointer device has no absolute position")?;
-        // Der rechte und untere Rand gehört nicht mehr zum Bereich; Mutter verwirft solche Punkte still.
+        // The right and bottom edge no longer belongs to the area; Mutter silently drops such points.
         let at = |start: f64, size: f64, part: f64| (start + (part * size).clamp(0.0, size - 1.0)) as f32;
         pointer.motion_absolute(at(area.x, area.width, x), at(area.y, area.height, y));
         self.frame()
@@ -221,7 +221,7 @@ impl Action {
     }
 
     fn frame(&self) -> Result<(), String> {
-        // Mutter verwirft Ereignisse ohne echte CLOCK_MONOTONIC-Zeit in Mikrosekunden.
+        // Mutter drops events without a real CLOCK_MONOTONIC time in microseconds.
         let now = clock_gettime(ClockId::Monotonic);
         self.device.device().frame(self.connection.serial(), now.tv_sec as u64 * 1_000_000 + now.tv_nsec as u64 / 1_000);
         self.connection.flush().map_err(|e| format!("EIS: {e}"))
@@ -236,10 +236,10 @@ impl Drop for Action {
     }
 }
 
-/// Liest den Ereignisstrom, bis Mutter ihn schließt.
+/// Reads the event stream until Mutter closes it.
 ///
-/// Absichtlich nicht der Tokio-Strom aus `reis` 0.7.1: Kommt beim Lesen kein ganzes Paket an, meldet
-/// er sich nicht wieder zum Wecken an. Dann fehlten nach 6 von 40 Starts Maus und Tastatur.
+/// Deliberately not the Tokio stream from `reis` 0.7.1: if no complete packet arrives while reading, it
+/// does not register for wakeups again. Then mouse and keyboard were missing after 6 of 40 starts.
 fn follow(fd: OwnedFd, mapping_id: Option<String>, seat: &watch::Sender<Seat>) -> Result<(), String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let context = ei::Context::new(UnixStream::from(fd)).map_err(|e| text(&e))?;
@@ -309,13 +309,13 @@ fn forget(seat: &watch::Sender<Seat>, gone: &Device) {
     });
 }
 
-/// Welche Taste welches Zeichen liefert, aus dem Tastaturlayout, das Mutter mitschickt.
-/// Feste Tastencodes wären falsch: Auf einer deutschen Tastatur sind Y und Z vertauscht.
+/// Which key gives which character, from the keyboard layout that Mutter sends along.
+/// Fixed key codes would be wrong: on a German keyboard Y and Z are swapped.
 #[derive(Default)]
 struct Keys {
-    /// Layout und Zeichen
+    /// Layout and character
     keys: HashMap<(u32, u32), Key>,
-    /// Umgekehrt: was Layout, Taste und Umschalttaste ergeben
+    /// The reverse: what layout, key and shift key produce
     symbols: HashMap<(u32, u32, bool), xkb::Keysym>,
 }
 
@@ -339,11 +339,11 @@ impl Keys {
         let map = xkb::Keymap::new_from_string(&context, text, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS)?;
         let shift = 1 << map.mod_get_index(xkb::MOD_NAME_SHIFT);
         let mut this = Self::default();
-        // Ebene 0 zuerst: Zeichen ohne Umschalttaste haben Vorrang.
+        // Level 0 first: characters without shift have priority.
         for level in 0..2 {
             for raw in map.min_keycode().raw()..=map.max_keycode().raw() {
                 let key = xkb::Keycode::new(raw);
-                // XKB zählt um 8 höher als der Kernel.
+                // XKB counts 8 higher than the kernel.
                 let Some(code) = raw.checked_sub(8) else { continue };
                 for layout in 0..map.num_layouts_for_key(key) {
                     if level >= map.num_levels_for_key(key, layout) {
@@ -364,7 +364,7 @@ impl Keys {
         Some(this)
     }
 
-    /// Tastencodes in der Reihenfolge, in der sie gedrückt werden.
+    /// Key codes in the order in which they are pressed.
     fn chord(&self, chord: &str, layout: u32) -> Result<Vec<u32>, String> {
         let (modifiers, key) = match chord.strip_suffix('+') {
             Some(rest) => (rest, "plus"),
@@ -382,7 +382,7 @@ impl Keys {
         for (n, name) in names.iter().enumerate() {
             let last = n + 1 == names.len();
             let mut symbol = symbol(name).ok_or_else(|| format!("unknown key {name:?} in {chord:?}"))?;
-            // `Ctrl+C` meint die Taste C, nicht Strg+Umschalt+C.
+            // `Ctrl+C` means the C key, not Ctrl+Shift+C.
             if last && names.len() > 1 && name.chars().count() == 1 {
                 symbol = xkb::utf32_to_keysym(name.to_lowercase().chars().next().map_or(0, u32::from));
             }
@@ -395,7 +395,7 @@ impl Keys {
         Ok(codes)
     }
 
-    /// Geht die Tasten durch, wie sie gedrückt werden. Auch `r+m` tippt nämlich zwei Buchstaben.
+    /// Goes through the keys as they are pressed. After all, `r+m` also types two letters.
     fn strokes(&self, chord: &str, layout: u32) -> Result<Vec<Stroke>, String> {
         use xkb::Keysym as K;
         let (mut shift, mut ctrl, mut alt, mut hidden) = (false, false, false, false);
@@ -433,11 +433,11 @@ impl Keys {
                 K::Insert | K::KP_Insert if shift => Stroke::Paste,
                 K::XF86_Paste => Stroke::Paste,
                 K::v if ctrl => Stroke::Paste,
-                // GNOME fragt danach nach der Nummer eines Unicode-Zeichens.
+                // GNOME then asks for the number of a Unicode character.
                 K::u if ctrl && shift => Stroke::Hidden,
                 _ if ctrl || alt => Stroke::Other,
                 _ => match typed.key_char() {
-                    // Mit Feststelltaste käme der andere Buchstabe heraus, für den Riegel zählt der gefährliche.
+                    // With Caps Lock the other letter would come out, for the guard the dangerous one counts.
                     Some(c) if !c.is_control() => {
                         if hidden {
                             Stroke::Hidden
@@ -445,7 +445,7 @@ impl Keys {
                             Stroke::Char(c.to_ascii_lowercase())
                         }
                     }
-                    // Tote Tasten setzen sich erst mit der nächsten zu einem Zeichen zusammen.
+                    // Dead keys only combine with the next one into a character.
                     _ if (0xfe50..=0xfe93).contains(&typed.raw()) => Stroke::Hidden,
                     _ => Stroke::Other,
                 },
@@ -461,7 +461,7 @@ fn symbol(name: &str) -> Option<xkb::Keysym> {
         return Some(xkb::utf32_to_keysym(only.into()));
     }
     let name = name.to_lowercase();
-    // xkb liest auch `0xff0d` und `U000D`. Dahinter erkennt aber niemand mehr das Enter.
+    // xkb also reads `0xff0d` and `U000D`. But behind that nobody recognizes Enter anymore.
     if name.strip_prefix("0x").or(name.strip_prefix('u')).is_some_and(|code| code.len() > 1 && code.chars().all(|c| c.is_ascii_hexdigit()))
     {
         return None;
@@ -509,7 +509,7 @@ mod tests {
         }
         assert_eq!(codes("Ctrl+V").unwrap(), [CTRL, 47]);
         assert_eq!(codes("ctrl+shift+v").unwrap(), [CTRL, SHIFT, 47]);
-        // Kernel-Code 21 heißt KEY_Y, trägt auf einer deutschen Tastatur aber das Z.
+        // Kernel code 21 is KEY_Y, but on a German keyboard it carries Z.
         assert_eq!(codes("ctrl+z").unwrap(), [CTRL, 21]);
         assert_eq!(codes("Enter").unwrap(), [28]);
         assert_eq!(codes("super").unwrap(), [125]);

@@ -1,5 +1,5 @@
-//! Gespeicherte Freigaben, damit GNOME nicht bei jeder Aufgabe fragt. Jedes Token gilt nur einmal;
-//! nach jedem Start liefert das Portal ein neues.
+//! Saved permissions so GNOME does not ask for every task. Each token is only valid once;
+//! after every start the portal delivers a new one.
 
 use std::{env, fs, io, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 

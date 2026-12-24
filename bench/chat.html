@@ -8,10 +8,10 @@
 </style>
 <nav><button id="neu">+ Neuer Chat</button></nav>
 <main><h2 id="titel" style="margin:0 0 10px"></h2><div id="verlauf"></div><form><textarea id="feld" placeholder="Nachricht schreiben … (Enter sendet)"></textarea><button>Senden</button></form></main>
-<!-- So sieht das Fenster aus, das den Auftrag angenommen hat. -->
+<!-- This is what the window looks like that accepted the task. -->
 <div id="stoop" hidden><b>stoop</b><i></i><strong>Thinking</strong><p>Working on it</p><p id="auftrag"></p></div>
 <script>
- // Die Adresse sagt, was schon im Feld steht und ob das Fenster von stoop zu sehen ist: #entwurf=…&auftrag=…
+ // The address says what is already in the field and whether the stoop window is shown: #entwurf=…&auftrag=…
  const wahl = new URLSearchParams(decodeURIComponent(location.hash.slice(1)));
  const $ = (id) => document.getElementById(id);
  window.state = { log: [], offen: 1, chats: [

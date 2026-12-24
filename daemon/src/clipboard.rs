@@ -1,5 +1,5 @@
-//! Text einfügen über das Clipboard-Portal: alten Inhalt sichern, Text anbieten, Einfügen auslösen,
-//! alten Inhalt zurückgeben. Kein Hilfsfenster nötig, anders als bei `wl-copy` unter GNOME.
+//! Paste text via the clipboard portal: save the old content, offer the text, trigger the paste,
+//! give the old content back. No helper window needed, unlike `wl-copy` under GNOME.
 
 use std::{
     io,
@@ -30,42 +30,42 @@ const TEXT: &str = "text/plain;charset=utf-8";
 const TEXT_ALIASES: [&str; 5] = [TEXT, "UTF8_STRING", "text/plain", "STRING", "TEXT"];
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHECKED: usize = 1024 * 1024;
-/// Chromium verwirft den gelesenen Text, wenn sich die Zwischenablage ändert, bevor die Seite ihn hat.
-/// Deshalb ändert sie sich erst so lange nach dem letzten Lesen wieder: für den nächsten Text …
+/// Chromium discards the text it read if the clipboard changes before the page has it.
+/// So it changes again only this long after the last read: for the next text …
 const QUIET_BEFORE_NEXT: Duration = Duration::from_millis(500);
-/// … und für den alten Inhalt. Ein träges Programm fügte sonst ihn ein, und er kann ein Passwort sein.
+/// … and for the old content. Otherwise a sluggish program would paste it, and it can be a password.
 const QUIET_BEFORE_RESTORE: Duration = Duration::from_secs(3);
-/// Ein Programm, das ständig mitliest, hält nichts länger auf.
+/// A program that keeps reading along does not hold anything up longer.
 const MAX_QUIET: Duration = Duration::from_secs(5);
-/// Davon holt sich Mutter immer sofort eine Sicherungskopie (meta-clipboard-manager.c).
+/// Mutter always fetches a backup copy of these right away (meta-clipboard-manager.c).
 const COPIED_BY_MUTTER: [&str; 9] =
     ["image/tiff", "image/bmp", "image/gif", "image/jpeg", "image/webp", "image/png", "image/svg+xml", "text/plain", TEXT];
 
-/// Inhalt der Zwischenablage, je Typ einmal. Leer heißt: Zwischenablage ist leer.
+/// Clipboard content, once per type. Empty means: the clipboard is empty.
 type Content = Vec<(String, Arc<[u8]>)>;
 
 #[derive(Default)]
 struct State {
-    /// Was wir anbieten. Gilt nur, solange `ours` wahr ist.
+    /// What we offer. Only valid while `ours` is true.
     offer: Content,
-    /// Inhalt des Nutzers, der noch zurückgegeben werden muss.
+    /// The user's content that still has to be given back.
     saved: Option<Content>,
     ours: bool,
-    /// Typen, die ein anderes Programm gerade anbietet.
+    /// Types that another program currently offers.
     foreign: Vec<String>,
-    /// Wann das letzte Einfügen fertig war und wann danach zuletzt jemand gelesen hat.
+    /// When the last paste finished and when someone last read after that.
     pasted: Option<Instant>,
     used: Option<Instant>,
 }
 
-/// Unser Angebot, das gerade in der Zwischenablage liegt.
+/// Our offer that is currently in the clipboard.
 #[derive(Default)]
 struct Offer {
-    /// Zählt hoch, sobald Mutter ein neues Angebot von uns meldet.
+    /// Counts up as soon as Mutter reports a new offer from us.
     number: u64,
-    /// Ob Mutter mit seiner eigenen Sicherungskopie fertig ist.
+    /// Whether Mutter is done with its own backup copy.
     copied: bool,
-    /// Anfragen von Programmen: gestellt, beantwortet und davon erfolgreich.
+    /// Requests from programs: made, answered and of those successful.
     asked: u64,
     answered: u64,
     read: u64,
@@ -76,7 +76,7 @@ pub struct Clipboard {
     session: Arc<Session<RemoteDesktop>>,
     state: Mutex<State>,
     current: watch::Sender<Offer>,
-    /// Nur einer ändert die Zwischenablage: das Einfügen oder das Zurückgeben.
+    /// Only one changes the clipboard: the paste or the restore.
     turn: Turn<()>,
     listener: OnceLock<AbortHandle>,
 }
@@ -90,14 +90,14 @@ impl Drop for Clipboard {
 }
 
 pub struct Pasted {
-    /// Ob nach dem Tastendruck ein Programm den Text abgeholt hat.
+    /// Whether a program picked up the text after the key press.
     pub delivered: bool,
-    /// Typen des alten Inhalts, die sich nicht sichern ließen.
+    /// Types of the old content that could not be saved.
     pub lost: Vec<String>,
 }
 
 impl Clipboard {
-    /// Muss vor `Start` laufen: Das Portal meldet den aktuellen Inhalt schon beim Sitzungsbeginn.
+    /// Must run before `Start`: the portal reports the current content already at the start of the session.
     pub async fn request(session: Arc<Session<RemoteDesktop>>) -> ashpd::Result<Arc<Self>> {
         let portal = Portal::new().await?;
         portal.request(&session, RequestClipboardOptions::default()).await?;
@@ -116,7 +116,8 @@ impl Clipboard {
         Ok(this)
     }
 
-    /// Der Text, den `Strg+V` jetzt einfügen würde. Solange der erste Wert lebt, ändert der Daemon daran nichts.
+    /// The text that `Ctrl+V` would paste right now. As long as the first value lives, the daemon changes
+    /// nothing about it.
     pub async fn text(&self) -> Result<(MutexGuard<'_, ()>, String), String> {
         let turn = self.turn.lock().await;
         let kind = {
@@ -134,7 +135,7 @@ impl Clipboard {
         }
     }
 
-    /// Kehrt zurück, sobald der Text abgeholt ist. Den alten Inhalt gibt es danach im Hintergrund zurück.
+    /// Returns as soon as the text has been picked up. After that the old content is restored in the background.
     pub async fn paste(self: &Arc<Self>, text: &str, chord: &str, input: &Input) -> Result<Pasted, String> {
         let _turn = self.turn.lock().await;
         self.finish().await;
@@ -159,24 +160,24 @@ impl Clipboard {
         self.state.lock().unwrap().used = Some(Instant::now());
     }
 
-    /// Bis wann noch zu warten ist, damit so lange niemand mehr gelesen hat.
+    /// Until when to wait, provided that nobody reads again before then.
     fn busy_until(&self, quiet: Duration) -> Option<Instant> {
         let state = self.state.lock().unwrap();
         Some((state.used? + quiet).min(state.pasted? + MAX_QUIET)).filter(|end| *end > Instant::now())
     }
 
-    /// Wartet, bis das vorige Einfügen auch in einem trägen Programm fertig ist.
+    /// Waits until the previous paste is finished, even in a sluggish program.
     pub async fn finish(&self) {
         while let Some(end) = self.busy_until(QUIET_BEFORE_NEXT) {
             sleep_until(end).await;
         }
     }
 
-    /// Wartet, bis alle Anfragen beantwortet sind und keine mehr kommt. Browser lesen beim Einfügen zweimal,
-    /// und jede Anfrage läuft durch drei Prozesse, die unter Last auch einmal stocken.
+    /// Waits until all requests are answered and none more come. Browsers read twice when pasting,
+    /// and every request runs through three processes, which sometimes stall under load.
     async fn settle(&self) {
         loop {
-            // Mutter lehnt es ab, das eigene Angebot zu lesen. Bis zur Absage sind aber alle älteren Anfragen da.
+            // Mutter refuses to read our own offer. But by the time of the refusal all older requests have arrived.
             let _ = self.portal.selection_read(&self.session, TEXT).await;
             let mut current = self.current.subscribe();
             let asked = current.wait_for(|offer| offer.answered == offer.asked).await.map_or(0, |offer| offer.asked);
@@ -186,7 +187,7 @@ impl Clipboard {
         }
     }
 
-    /// Gibt den alten Inhalt sofort zurück, falls noch nötig: beim Sitzungsende und nach dem Not-Aus.
+    /// Gives the old content back right away if still needed: at the end of the session and after the kill switch.
     pub async fn restore(&self) {
         let _turn = self.turn.lock().await;
         self.give_back().await;
@@ -195,11 +196,11 @@ impl Clipboard {
     async fn give_back(&self) {
         let Some(saved) = self.state.lock().unwrap().saved.take() else { return };
         if !self.state.lock().unwrap().ours {
-            return; // Inzwischen wurde etwas Neues kopiert, das hat Vorrang.
+            return; // Something new was copied in the meantime, which takes precedence.
         }
         let result = if saved.is_empty() {
-            // Mutter merkt sich den letzten Text und böte ihn nach dem Leeren wieder an.
-            // Ein Typ, den Mutter nicht kennt, löscht diese Kopie vorher.
+            // Mutter remembers the last text and would offer it again after clearing.
+            // A type that Mutter does not know clears this copy beforehand.
             let result = match self.set(&["application/x-stoop-empty"]).await {
                 Ok(()) => self.set(&[]).await,
                 e => e,
@@ -225,8 +226,8 @@ impl Clipboard {
         self.set(&types.iter().map(String::as_str).collect::<Vec<_>>()).await
     }
 
-    /// Wartet, bis das Angebot gilt und Mutter seine Sicherungskopie davon hat. Danach liest nur noch,
-    /// wer wirklich einfügt.
+    /// Waits until the offer is valid and Mutter has its backup copy of it. After that only
+    /// those who actually paste read it.
     async fn set(&self, types: &[&str]) -> Result<(), String> {
         let next = self.current.borrow().number + 1;
         self.portal.set_selection(&self.session, SetSelectionOptions::default().set_mime_types(types)).await.map_err(|e| e.to_string())?;
@@ -241,14 +242,14 @@ impl Clipboard {
         matches!(timeout(max, current.wait_for(reached)).await, Ok(Ok(_)))
     }
 
-    /// Aktueller Inhalt und die Typen, die sich nicht lesen ließen.
+    /// Current content and the types that could not be read.
     async fn save(&self) -> Result<(Content, Vec<String>), String> {
         let types = {
             let mut state = self.state.lock().unwrap();
             let unfinished = state.saved.take();
             if state.ours {
-                // Was wir anbieten, ist der zurückgegebene Inhalt des Nutzers, außer die vorige
-                // Aktion wurde abgebrochen. Dann liegt er noch in `saved`.
+                // What we offer is the user's content being restored, unless the previous
+                // action was cancelled. Then it is still in `saved`.
                 return Ok((unfinished.unwrap_or_else(|| state.offer.clone()), Vec::new()));
             }
             state.foreign.clone()
@@ -256,10 +257,10 @@ impl Clipboard {
         let deadline = Instant::now() + Duration::from_secs(2);
         let has_utf8 = types.iter().any(|t| t == TEXT);
         let (mut content, mut lost, mut left) = (Content::new(), Vec::new(), MAX_BYTES);
-        // Ohne Schrägstrich sind es interne X11-Ziele wie TARGETS, außer den bekannten Textnamen.
+        // Without a slash they are internal X11 targets like TARGETS, except the known text names.
         for kind in types.iter().filter(|t| t.contains('/') || TEXT_ALIASES.contains(&t.as_str())) {
             if has_utf8 && kind != TEXT && TEXT_ALIASES.contains(&kind.as_str()) {
-                continue; // Derselbe Text unter anderem Namen, unten ergänzt.
+                continue; // The same text under another name, added below.
             }
             match timeout_at(deadline, self.read(kind, left)).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
                 Ok(data) => {
@@ -289,7 +290,7 @@ impl Clipboard {
         if data.len() > max { Err(io::ErrorKind::FileTooLarge.into()) } else { Ok(data) }
     }
 
-    /// Beantwortet eine Anfrage nach Angebot `number`. `copy` heißt: Mutter fragt für seine Sicherungskopie.
+    /// Answers a request for offer `number`. `copy` means: Mutter asks for its backup copy.
     async fn serve(&self, kind: String, serial: u32, number: u64, copy: bool) {
         let data = self.state.lock().unwrap().offer.iter().find(|(t, _)| *t == kind).map(|(_, data)| data.clone());
         let result = async {
@@ -303,7 +304,7 @@ impl Clipboard {
             self.touch();
         }
         self.current.send_modify(|offer| match copy {
-            _ if offer.number != number => {} // Gehört zu einem früheren Angebot.
+            _ if offer.number != number => {} // Belongs to an earlier offer.
             true => offer.copied = true,
             false => {
                 offer.answered += 1;
@@ -316,26 +317,26 @@ impl Clipboard {
     }
 }
 
-/// Gibt den alten Inhalt zurück, sobald das Einfügen vorbei ist und lange genug niemand mehr gelesen hat.
+/// Gives the old content back once the paste is over and nobody has read for long enough.
 async fn restore_later(clipboard: Weak<Clipboard>) {
     while let Some(this) = clipboard.upgrade() {
         if let Some(end) = this.busy_until(QUIET_BEFORE_RESTORE) {
-            drop(this); // Hält eine beendete Sitzung nicht am Leben.
+            drop(this); // Does not keep a finished session alive.
             sleep_until(end).await;
             continue;
         }
         let _turn = this.turn.lock().await;
-        // Beim Warten auf den Vortritt kann ein weiteres Einfügen gelaufen sein.
+        // While waiting for its turn, another paste may have run.
         if this.busy_until(QUIET_BEFORE_RESTORE).is_none() {
             return this.give_back().await;
         }
     }
 }
 
-/// Der Daemon hat nie mehr als eine Sitzung, deshalb gehört jedes Signal zu ihr.
+/// The daemon never has more than one session, so every signal belongs to it.
 ///
-/// Ein gemeinsamer Strom hält die Reihenfolge, denn nur an ihr ist Mutters Sicherungskopie zu erkennen:
-/// Sie ist immer die erste Anfrage, nachdem ein neues Angebot gilt.
+/// A shared stream keeps the order, because Mutter's backup copy can only be recognized by it:
+/// it is always the first request after a new offer becomes valid.
 async fn follow(clipboard: Weak<Clipboard>, ready: oneshot::Sender<()>) -> ashpd::Result<()> {
     let portal = Portal::new().await?;
     let mut signals = portal.receive_all_signals().await?;

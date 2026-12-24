@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""A/B-Test: Bleibt ein anderes Programm sauber, während der Daemon neben ihm läuft?
+"""A/B test: Does another program stay clean while the daemon runs next to it?
 
     scripts/ab-test.py /opt/meine-app/meine-app
 
-Vorher dort etwas starten, das laufend Text ausgibt, und das Fenster sichtbar lassen.
-Braucht Pillow und für die GPU-Last `nvidia-smi`.
-T3 bis T5 fehlen, solange der Daemon weder AT-SPI noch Overlay hat.
-Ob es flackert, entscheidet am Ende das Auge. Die Flackersuche in T2 ist nur ein Zusatz: Sie
-sieht höchstens so viele Bilder, wie sie abholen kann, und nur, was über den Bildstrom läuft.
+Start something there first that keeps printing text, and leave the window visible.
+Needs Pillow and, for GPU load, `nvidia-smi`.
+T3 to T5 are missing as long as the daemon has neither AT-SPI nor overlay.
+Whether it flickers is decided by the eye in the end. The flicker search in T2 is only an extra:
+it sees at most as many pictures as it can fetch, and only what goes through the picture stream.
 """
 
 import argparse
@@ -37,7 +37,7 @@ def app_pids(app):
 
 
 def load(app, seconds, work=None):
-    """CPU des Programms und GPU-Last, während `work` läuft oder die Zeit vergeht."""
+    """CPU of the program and GPU load while `work` runs or the time passes."""
     pids = app_pids(app)
     cpu = lambda: sum(cpu_seconds(p) for p in pids)
     gpu = subprocess.Popen(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "-lms", "500"], stdout=subprocess.PIPE, text=True)
@@ -51,14 +51,14 @@ def load(app, seconds, work=None):
 
 
 def accessibility_bus():
-    """Prozesse auf dem Accessibility-Bus. Viele Programme sind immer dort, der Daemon darf keins dazubringen."""
+    """Processes on the accessibility bus. Many programs are always there, the daemon must not add any."""
     address = subprocess.check_output(["busctl", "--user", "call", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress"], text=True).split('"')[1]
     listed = subprocess.check_output(["busctl", f"--address={address}", "list", "--no-legend"], text=True)
     return {int(line.split()[1]) for line in listed.splitlines() if line.split()[1].isdigit()}
 
 
 def flashes(images):
-    """Kacheln, die für ein einzelnes Bild stark abweichen und danach wieder aussehen wie vorher."""
+    """Tiles that differ strongly for a single picture and then look like before again."""
     found = []
     small = [i.convert("L").resize((160, 90), Image.Resampling.BOX) for i in images]
     for n in range(1, len(small) - 1):
@@ -77,10 +77,10 @@ def flashes(images):
 
 
 def flow(images):
-    """Kleinster Anteil der Bildfläche, der sich in einem Drittel der Zeit verändert hat.
+    """Smallest share of the picture area that changed in one third of the time.
 
-    Bei laufendem Text ist er groß, bei einer reinen „Denkt nach“-Anzeige fast null. Ohne laufenden
-    Text wäre ein sauberer T2 kein Beweis.
+    With running text it is large, with a pure "Denkt nach" display almost zero. Without running
+    text, a clean T2 would not be proof.
     """
     third = (len(images) - 1) // 3
     tiles = [(x, y, x + 80, y + 75) for x in range(0, 800, 80) for y in range(0, 450, 75)]

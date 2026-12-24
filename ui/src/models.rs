@@ -1,4 +1,4 @@
-//! Sprachmodelle: was es gibt, wo es liegt und wie es nach deiner Zustimmung hierher kommt.
+//! Speech models: what exists, where it is stored and how it gets here after your approval.
 
 use std::{
     env, fs,
@@ -21,7 +21,7 @@ pub struct Model {
     sha256: &'static str,
 }
 
-/// Das erste Modell ist die Voreinstellung.
+/// The first model is the default.
 pub const MODELS: [Model; 3] = [
     Model {
         id: "parakeet",
@@ -49,7 +49,7 @@ pub const MODELS: [Model; 3] = [
     },
 ];
 
-/// Erkennt nur, ob jemand spricht.
+/// Only detects whether someone is speaking.
 pub const VAD: Model = Model {
     id: "vad",
     name: "Silero VAD",
@@ -72,8 +72,8 @@ impl Model {
         self.path().exists()
     }
 
-    /// Lädt die Datei und meldet unterwegs die Zahl der Bytes. Ein abgebrochener Download geht dort weiter, wo er war.
-    /// Erst nach bestandener Prüfsumme bekommt sie ihren Namen. Gibt `progress` falsch zurück, bricht der Download ab.
+    /// Downloads the file and reports the number of bytes along the way. An interrupted download resumes where it
+    /// stopped. Only after the checksum passes does it get its name. If `progress` returns false, the download stops.
     pub fn download(&self, mut progress: impl FnMut(u64) -> bool) -> Result<(), String> {
         let text = |e: &dyn std::fmt::Display| format!("{} could not be downloaded: {e}", self.name);
         fs::create_dir_all(directory()).map_err(|e| text(&e))?;
@@ -92,7 +92,7 @@ impl Model {
         }
         let mut response = request.call().map_err(|e| text(&e))?;
         let status = response.status().as_u16();
-        // 416: Die Datei war schon vollständig, es fehlt nur noch die Prüfung.
+        // 416: The file was already complete, only the check is still missing.
         if status != 416 {
             if !(200..300).contains(&status) {
                 return Err(text(&format!("HTTP {status}")));
@@ -108,7 +108,7 @@ impl Model {
                 if count == 0 {
                     break;
                 }
-                // Erst fragen, dann schreiben: Nach einem Abbruch gehört die Datei vielleicht schon dem nächsten Versuch.
+                // Ask first, then write: after an abort, the file may already belong to the next attempt.
                 if !progress(done) {
                     return Err("The download is paused".into());
                 }
@@ -142,7 +142,7 @@ mod tests {
         let mut first = None;
         VAD.download(|done| *first.get_or_insert(done) == paused).unwrap();
         assert!(0 < paused && paused < VAD.bytes && VAD.exists() && !part.exists());
-        // Eine beschädigte Datei bekommt nie ihren Namen.
+        // A damaged file never gets its name.
         fs::remove_file(VAD.path()).unwrap();
         fs::write(&part, vec![0; VAD.bytes as usize]).unwrap();
         assert!(VAD.download(|_| true).unwrap_err().contains("damaged"));

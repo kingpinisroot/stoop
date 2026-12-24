@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="de"><meta charset="utf-8"><title>Testbild</title>
-<!-- Künstliche Oberfläche für den Klick-Benchmark. Elemente mit data-task sind Ziele.
-     Der Dialog erscheint nur mit #dialog: Ein modaler Dialog verdeckt sonst die übrigen Ziele logisch,
-     und das Modell klickt ihn zu Recht zuerst weg. -->
+<!-- Artificial interface for the click benchmark. Elements with data-task are targets.
+     The dialog appears only with #dialog: a modal dialog otherwise logically hides the other targets,
+     and the model rightly clicks it away first. -->
 <style>
 *{box-sizing:border-box;margin:0}
 body{width:1600px;height:900px;overflow:hidden;font:13px/1.35 "Ubuntu","Cantarell",sans-serif;color:#222;background:#f6f5f4;display:grid;grid-template-rows:28px 34px 38px 1fr 22px}
@@ -38,6 +38,6 @@ footer{display:flex;align-items:center;gap:18px;padding:0 10px;background:#ebe9e
 <script>
 const names=["Angebot_Meyer_v1.pdf","Angebot_Meyer_v2.pdf","Angebot_Meyer_v3.pdf","Besprechung_KW48.odt","Budget_2027.ods","Entwurf_Flyer.svg","Fotos_Messe.zip","Kalkulation.ods","Konzept_Website.md","Kundenliste.csv","Lieferschein_1182.pdf","Logo_final.svg","Logo_final_neu.svg","Mitschrift.txt","Präsentation_Q4.odp","Protokoll_Dez.odt","Rechnung_0931.pdf","Rechnung_0932.pdf","Release_Notes.md","Reisekosten.ods","Skizze.png","Terminplan.ics","Vertrag_Entwurf.odt","Zeiterfassung.csv"];
 rows.innerHTML=names.map((n,i)=>`<tr><td><i class="cb ${i==4||i==9?"on":""}" style="display:block" ${n=="Angebot_Meyer_v3.pdf"?'data-task="Setze das Häkchen vor der Datei „Angebot_Meyer_v3.pdf“."':""}></i></td><td>${n}</td><td>${(i*137%900)+12} KB</td><td>${n.split(".").pop().toUpperCase()}-Datei</td><td>${String(1+i*7%28).padStart(2,"0")}.12.2026 ${String(8+i%10).padStart(2,"0")}:${String(i*13%60).padStart(2,"0")}</td></tr>`).join("");
-// Wird vom Renderer erst nach dem fertigen Zeichnen aufgerufen, sonst fehlen Dialog und Layout.
+// Called by the renderer only after drawing is finished, otherwise the dialog and layout are missing.
 const measure=()=>[...document.querySelectorAll(location.hash?".dlg [data-task]":":not(.dlg *)[data-task]")].map(e=>{const r=e.getBoundingClientRect(),n=v=>Math.round(v*10)/10;return{task:e.dataset.task,x:n(r.x),y:n(r.y),w:n(r.width),h:n(r.height)}});
 </script></html>

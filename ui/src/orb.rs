@@ -1,6 +1,6 @@
-//! Der Orb zeigt, was gerade passiert, und ist zugleich die Sprechtaste. Dazu die gezeichneten Symbole.
+//! The orb shows what is happening right now and is also the speak button. Plus the drawn icons.
 //!
-//! Nur in bewegten Zuständen und während eines Farbwechsels läuft eine Uhr. Sonst wird nichts neu gezeichnet.
+//! A clock only runs in moving states and during a color change. Otherwise nothing is redrawn.
 
 use std::f32::consts::TAU;
 
@@ -16,12 +16,12 @@ use iced::{
 use crate::theme::{ACCENT, AMBER, DANGER, DEEP, HOVER, MUTED, TEXT};
 
 const RADIUS: f32 = 46.0;
-/// Halbwertszeit der Übergänge in Sekunden
+/// Half-life of the transitions in seconds
 const SETTLE: f32 = 0.07;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mood {
-    /// Ohne Daemon geht nichts.
+    /// Nothing works without the daemon.
     #[default]
     Offline,
     Idle,
@@ -48,7 +48,7 @@ impl Mood {
         }
     }
 
-    /// Wie hell der Schein ringsum ist.
+    /// How bright the glow around it is.
     fn glow(self) -> f32 {
         match self {
             Self::Offline => 0.0,
@@ -82,10 +82,10 @@ pub struct Orb {
     dark: Color,
     glow: f32,
     level: f32,
-    /// Ziel von `level`
+    /// Target for `level`
     loudness: f32,
     time: f32,
-    /// Wer in GNOME die Animationen abschaltet, bekommt hier auch keine.
+    /// If you turn off animations in GNOME, you get none here either.
     pub calm: bool,
     cache: Cache,
 }
@@ -122,7 +122,7 @@ impl Orb {
         (self.glow, self.level) = (self.mood.glow(), self.loudness);
     }
 
-    /// Ob die Uhr laufen muss.
+    /// Whether the clock needs to run.
     pub fn is_moving(&self) -> bool {
         !self.calm && (self.mood.moves() || !self.is_settled())
     }
@@ -153,7 +153,7 @@ impl Orb {
 
     fn draw(&self, frame: &mut Frame) {
         let center = frame.center();
-        // Viele fast durchsichtige Kreise ergeben einen weichen Schein, auch ohne Grafikkarte.
+        // Many almost transparent circles make a soft glow, even without a graphics card.
         let breath = if self.mood.moves() { 1.0 + 0.05 * (self.time * 2.2).sin() } else { 1.0 };
         let reach = RADIUS * (0.72 + 0.25 * self.level) * breath;
         for step in 0..24 {
@@ -176,7 +176,7 @@ impl Orb {
         let corner = Vector::new(RADIUS * 0.7, RADIUS * 0.8);
         let body = Linear::new(center - corner, center + corner).add_stop(0.0, self.light).add_stop(1.0, self.dark);
         frame.fill(&Path::circle(center, RADIUS), canvas::Gradient::Linear(body));
-        // Ein Glanzlicht oben links macht aus der Scheibe eine Kugel.
+        // A highlight at the top left turns the disc into an orb.
         for step in 0..8 {
             let spot = center - Vector::new(RADIUS * 0.28, RADIUS * 0.34);
             frame.fill(&Path::circle(spot, RADIUS * (0.52 - 0.055 * step as f32)), Color::WHITE.scale_alpha(0.022));
@@ -204,7 +204,7 @@ impl Orb {
         matches!(self.mood, Mood::Listening | Mood::Speaking | Mood::Asking)
     }
 
-    /// Beim Vorlesen gibt es keinen Pegel, da schwingt der Orb von selbst.
+    /// There is no level during speech output, so the orb oscillates on its own.
     fn voice(&self) -> f32 {
         if self.mood == Mood::Speaking { 0.3 + 0.2 * (self.time * 7.0).sin() * (self.time * 2.3).cos() } else { self.level }
     }
@@ -274,7 +274,7 @@ fn line(color: Color, width: f32) -> Stroke<'static> {
 }
 
 impl Icon {
-    /// Gezeichnet in einem Feld von 24 × 24, wie bei Lucide.
+    /// Drawn in a 24 × 24 grid, as with Lucide.
     fn draw(self, frame: &mut Frame, center: Point, size: f32, color: Color, time: f32) {
         let scale = size / 24.0;
         let at = |x: f32, y: f32| center + Vector::new(x - 12.0, y - 12.0) * scale;
@@ -372,8 +372,8 @@ impl<Message> canvas::Program<Message> for Drawn {
     fn draw(&self, (): &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let size = bounds.width.min(bounds.height);
-        // Die Kanten von „Stop“ liegen auf ganzen Punkten. Halb durchsichtige Kanten malt tiny-skia beim Neuzeichnen der
-        // Umgebung manchmal doppelt, das wäre ein kurzes Aufhellen.
+        // The edges of "Stop" lie on whole points. tiny-skia sometimes paints semi-transparent edges twice when
+        // redrawing the surroundings, which would be a brief brightening.
         let half = size / 4.0;
         let snap = |start: f32, center: f32| (start + center - half).round() + half - start;
         let center = Point::new(snap(bounds.x, bounds.width / 2.0), snap(bounds.y, bounds.height / 2.0));
@@ -382,7 +382,7 @@ impl<Message> canvas::Program<Message> for Drawn {
     }
 }
 
-/// Farbe der Schrift zum Zustand
+/// Text color for the mood
 pub fn tone(mood: Mood) -> Color {
     match mood {
         Mood::Asking => AMBER,

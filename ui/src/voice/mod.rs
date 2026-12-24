@@ -1,8 +1,8 @@
-//! Sprachsteuerung: Mikrofon, Sprecherkennung und Spracherkennung in eigenen Threads.
+//! Voice control: microphone, speech detection and speech recognition in their own threads.
 //!
-//! Hands-free gilt nur, was mit dem Namen „Stoop“ beginnt. Ein laufender Agent wartet dabei nie auf das Ende eines
-//! Satzes: Schon während jemand spricht, schaut die Erkennung mehrmals je Sekunde auf das bisher Gesagte und meldet
-//! ein „Stopp“ sofort, auch ohne den Namen davor.
+//! In hands-free mode, only what starts with the name "Stoop" counts. A running agent never waits for the end of a
+//! sentence: while someone is still speaking, speech recognition looks at what has been said so far several times per
+//! second and reports a "stop" immediately, even without the name before it.
 
 pub mod mic;
 pub mod segment;
@@ -28,76 +28,79 @@ use segment::{Edge, FRAME, Segmenter};
 use stt::{Backend, Transcriber};
 use words::{Meaning, after_name, meaning};
 
-/// Nach dem Loslassen der Sprechtaste gehört noch so viel Ton dazu, sonst fehlt die letzte Silbe.
+/// After releasing the speak button, this much audio still belongs to it, otherwise the last syllable is missing.
 const TAIL: usize = RATE as usize / 5;
-/// Kürzer hat niemand etwas gesagt.
+/// Shorter than this, nobody said anything.
 const SHORTEST: usize = RATE as usize * 2 / 5;
-/// So lange hält die Sprechtaste höchstens.
+/// The speak button is held for at most this long.
 const LONGEST: usize = RATE as usize * 60;
-/// Beginnt der Ton mitten im Laut, verschluckt die Erkennung das erste Wort. Mit so viel Stille davor seltener.
+/// If the audio starts in the middle of a sound, speech recognition swallows the first word. With this much silence
+/// before it, that is rarer.
 const LEAD: usize = RATE as usize * 3 / 10;
-/// Der Name steht am Anfang. Weiter als 2,5 Sekunden schaut niemand danach.
+/// The name is at the start. Nobody looks for it further than 2.5 seconds in.
 const WINDOW: usize = 78 * FRAME;
-/// Seltener schaut die Erkennung hin, wenn nichts läuft oder jemand schon so viele Werte lang über etwas anderes
-/// spricht (1,5 Sekunden). Sonst rechnete die Grafikkarte neben jedem Gespräch dauernd mit.
+/// Speech recognition looks less often when nothing is running or someone has been talking about something else
+/// for this many values (1.5 seconds). Otherwise the graphics card would keep computing alongside every conversation.
 const CALM: Duration = Duration::from_millis(400);
 const CHATTER: usize = RATE as usize * 3 / 2;
-/// Ein Satz, der jemand anderem gilt, ist nach 0,3 Sekunden Stille vorbei. Der nächste könnte mit dem Namen beginnen.
+/// A sentence meant for someone else is over after 0.3 seconds of silence. The next one could start with the name.
 const APART: usize = 10;
-/// Ein Auftrag darf kleine Pausen haben. Nach 0,6 Sekunden steht fest, ob er mitten im Satz hängt.
+/// A command may have short pauses. After 0.6 seconds it is clear whether it is stuck in the middle of a sentence.
 const CHECK: usize = 18;
 const PATIENT: usize = 28;
 const UNFINISHED: usize = 60;
-/// Nach dem Namen allein ist so lange Zeit für den Auftrag (8 Sekunden).
+/// After the name alone, there is this much time for the command (8 seconds).
 const ATTENTIVE: usize = 250;
-/// Ein einzelnes Wort ohne den Namen zählt nur, wenn es für sich steht: so viele stille Rahmen davor …
+/// A single word without the name only counts if it stands alone: this many silent frames before it …
 const ALONE: usize = 22;
-/// … und so viele danach.
+/// … and this many after it.
 const PAUSE: usize = 6;
-/// Was höchstens so lange dauert (0,7 Sekunden), kann ein verhörtes „Stopp“ sein.
+/// What lasts at most this long (0.7 seconds) can be a misheard "stop".
 const BRIEF: usize = 22;
-/// So lange darf ein Blick auf den Satz rechnen. Danach hält der Agent inne, ohne auf die Erkennung zu warten.
+/// A glance at the sentence may compute for this long. After that, the agent pauses without waiting for speech
+/// recognition.
 const LATE: Duration = Duration::from_secs(1);
-/// Ein offenes Mikrofon liefert auch Stille. Kommt so lange gar nichts, ist es weg.
+/// An open microphone also delivers silence. If nothing at all arrives for this long, it is gone.
 const DEAF: Duration = Duration::from_secs(3);
-/// Danach gibt ein unbenutztes Modell seinen Speicher frei.
+/// After that, an unused model frees its memory.
 const UNLOAD: Duration = Duration::from_secs(300);
 
-/// Was gerade passiert. Davon hängt ab, welche Wörter ohne den Namen zählen.
+/// What is happening right now. This determines which words count without the name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Busy {
     #[default]
     No,
     Agent,
-    /// Der Agent wartet auf den Klick bei einer Rückfrage.
+    /// The agent is waiting for the click on an approval prompt.
     Asking,
-    /// Alles ruht, bis jemand „Weiter“ sagt.
+    /// Everything rests until someone says "continue".
     Paused,
-    /// Das Mikrofon hört die eigene Sprachausgabe mit.
+    /// The microphone picks up its own speech output.
     Speaking,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// Das Mikrofon liefert Ton.
+    /// The microphone delivers sound.
     Live,
-    /// Lautstärke von 0 bis 1, nur solange jemand mit stoop spricht
+    /// Volume from 0 to 1, only while someone is talking to stoop
     Level(f32),
-    /// Hands-free: Der Name ist gefallen, oder der Satz danach ist zu Ende.
+    /// Hands-free: the name was said, or the sentence after it has ended.
     Hearing(bool),
-    /// Die Erkennung kommt nicht nach. Bis klar ist, ob das ein „Stopp“ war, soll der Agent ruhen.
+    /// Speech recognition cannot keep up. The agent should rest until it is clear whether that was a "stop".
     Late(bool),
     Loading(bool),
-    /// Sofort anhalten. Was danach noch gesagt wird, gehört nicht mehr dazu.
+    /// Stop immediately. What is said afterwards no longer belongs to it.
     Interrupt(String),
     Pause,
     Resume,
-    /// Ein fertiger Auftrag, ohne den Namen
+    /// A finished command, without the name
     Heard(String),
-    /// Die Aufnahme mit der Sprechtaste ist im Kasten. Ob noch eine Antwort der Erkennung folgt, steht dabei.
+    /// The recording with the speak button is done. Whether an answer from speech recognition still follows is
+    /// included.
     TalkOver(bool),
     NotUnderstood,
-    /// Jemand hat eine Rückfrage mit „Ja“ beantwortet. Das zählt nicht.
+    /// Someone answered an approval prompt with "yes". That does not count.
     OnlyClicks,
     Failed(String),
 }
@@ -105,26 +108,26 @@ pub enum Event {
 enum Input {
     Audio(Vec<f32>),
     Failed(String),
-    /// Das Mikrofon wurde gerade geöffnet.
+    /// The microphone was just opened.
     Opened,
     Talk(bool),
     HandsFree(bool),
     Prepare,
-    /// Alles vergessen, was bis hierhin gesagt wurde.
+    /// Forget everything that was said up to here.
     Forget,
     Busy(Busy),
     Use(Option<Backend>, Language),
 }
 
-/// Der Griff für die Oberfläche. Das Mikrofon hängt direkt daran, damit es sofort aufgeht, auch wenn die
-/// Erkennung noch rechnet oder ihr Modell lädt.
+/// The handle for the UI. The microphone hangs directly on it so that it opens immediately, even if speech
+/// recognition is still computing or loading its model.
 pub struct Voice {
     inputs: Sender<Input>,
     events: UnboundedSender<Event>,
     mic: Option<Mic>,
-    /// Ob gerade die Lautstärke interessiert.
+    /// Whether the volume is of interest right now.
     meter: Arc<AtomicBool>,
-    /// So viele [`Input::Forget`] sind noch unterwegs. Bis dahin zählt nichts Verstandenes.
+    /// This many [`Input::Forget`] are still in flight. Until then, nothing understood counts.
     forgetting: Arc<AtomicUsize>,
     pressed: bool,
     hands_free: bool,
@@ -146,7 +149,7 @@ impl Voice {
         self.send(Input::Use(backend, language));
     }
 
-    /// Lädt das Modell schon vor dem ersten Satz. Beim allerersten Mal braucht die Grafikkarte dafür einige Sekunden.
+    /// Loads the model before the first sentence. The first time, the graphics card needs a few seconds for that.
     pub fn prepare(&self) {
         self.send(Input::Prepare);
     }
@@ -155,14 +158,14 @@ impl Voice {
         self.send(Input::Busy(busy));
     }
 
-    /// Verwirft, was gerade gesagt wird oder noch in der Erkennung steckt. Das Mikrofon bleibt, wie es ist.
+    /// Discards what is being said right now or is still in speech recognition. The microphone stays as it is.
     pub fn forget(&self) {
         self.forgetting.fetch_add(1, Ordering::Relaxed);
         self.send(Input::Forget);
     }
 
-    /// Sprechtaste. Beim Loslassen bleibt das Mikrofon noch bis [`Event::TalkOver`] offen. War es schon vorher offen,
-    /// liefert der Druck `true`. Sonst folgt [`Event::Live`], sobald wirklich Ton kommt.
+    /// Speak button. On release, the microphone stays open until [`Event::TalkOver`]. If it was already open before,
+    /// pressing returns `true`. Otherwise [`Event::Live`] follows as soon as actual sound arrives.
     pub fn talk(&mut self, pressed: bool) -> bool {
         self.pressed = pressed;
         let open = self.mic.is_some();
@@ -174,7 +177,7 @@ impl Voice {
         open
     }
 
-    /// Nach [`Event::TalkOver`]. Vielleicht ist die Taste schon wieder gedrückt.
+    /// After [`Event::TalkOver`]. The button may already be pressed again.
     pub fn talk_over(&mut self) {
         if !self.pressed {
             self.meter.store(false, Ordering::Relaxed);
@@ -188,7 +191,7 @@ impl Voice {
         if on { self.open() } else { self.close_unused() }
     }
 
-    /// Schließt das Mikrofon und vergisst alles, was noch nicht verarbeitet ist.
+    /// Closes the microphone and forgets everything not yet processed.
     pub fn off(&mut self) {
         (self.pressed, self.hands_free) = (false, false);
         self.meter.store(false, Ordering::Relaxed);
@@ -229,20 +232,20 @@ impl Voice {
     }
 }
 
-/// Von -50 dB bis -10 dB, so wie das Ohr es hört.
+/// From -50 dB to -10 dB, as the ear hears it.
 fn loudness(power: f32) -> f32 {
     ((10.0 * power.max(1e-9).log10() + 50.0) / 40.0).clamp(0.0, 1.0)
 }
 
 struct Talk {
     pcm: Vec<f32>,
-    /// So viel davon ist Vorlauf.
+    /// This much of it is lead-in.
     lead: usize,
-    /// Nach dem Loslassen: bei so vielen Werten ist Schluss.
+    /// After release: it ends at this many values.
     end: usize,
 }
 
-/// Wem der laufende Satz gilt.
+/// Who the current sentence is meant for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Sentence {
     #[default]
@@ -263,33 +266,34 @@ struct Engine {
     hands_free: bool,
     talk: Option<Talk>,
     segmenter: Segmenter,
-    /// Ton, der noch keinen ganzen Rahmen füllt
+    /// Sound that does not fill a whole frame yet
     rest: Vec<f32>,
     sentence: Sentence,
-    /// Ob der Name so deutlich fiel, dass er auch ohne den fertigen Text gilt.
+    /// Whether the name was said so clearly that it counts even without the finished text.
     sure: bool,
-    /// Der laufende Satz hat schon etwas bewirkt. Danach zählt darin nur noch ein klares „Stopp“.
+    /// The current sentence has already caused something. After that, only a clear "stop" counts in it.
     obeyed: bool,
-    /// Der laufende Satz begann nach einer Pause.
+    /// The current sentence began after a pause.
     alone: bool,
-    /// Stille Rahmen seit dem letzten Satz
+    /// Silent frames since the last sentence
     quiet: usize,
-    /// So viele stille Rahmen lang gilt der nächste Satz auch ohne den Namen.
+    /// For this many silent frames, the next sentence counts even without the name.
     attentive: usize,
-    /// Ob [`Event::Hearing`] gerade an ist
+    /// Whether [`Event::Hearing`] is on right now
     hearing: bool,
-    /// Der Text des eigenen Satzes bis zu seiner letzten Pause
+    /// The text of your own sentence up to its last pause
     draft: Option<String>,
-    /// Länge des Satzes beim letzten Blick darauf
+    /// Length of the sentence at the last glance at it
     glanced: usize,
-    /// Der letzte Blick fiel schon in die Stille danach. Bis zum nächsten Laut käme immer dasselbe heraus.
+    /// The last glance already fell into the silence after it. Until the next sound, the result would always be the
+    /// same.
     settled: bool,
     opened: Option<Instant>,
-    /// Mit `STOOP_TRACE=1` steht jede Erkennung im Terminal.
+    /// With `STOOP_TRACE=1`, every recognition is printed in the terminal.
     trace: bool,
 }
 
-/// Die Sprecherkennung. Tests ersetzen sie durch eine einfache Funktion.
+/// Speech detection: whether anyone is talking. Tests replace it with a simple function.
 type Ears = Box<dyn FnMut(&[f32]) -> f32 + Send>;
 
 impl Engine {
@@ -330,7 +334,7 @@ impl Engine {
                 (None, Some(_)) if self.talk.is_none() => UNLOAD,
                 _ => Duration::MAX,
             };
-            // `recv_timeout` verträgt keine unendliche Dauer.
+            // `recv_timeout` does not accept an infinite duration.
             let input =
                 if wait == Duration::MAX { inputs.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { inputs.recv_timeout(wait) };
             match input {
@@ -342,7 +346,7 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => (self.speech, self.ears) = (None, None),
             }
-            // Erst aufholen, dann rechnen.
+            // Catch up first, then compute.
             while let Ok(input) = inputs.try_recv() {
                 self.take(input);
             }
@@ -366,7 +370,7 @@ impl Engine {
             }
             Input::Opened => self.opened = Some(Instant::now()),
             Input::Talk(true) => {
-                // Bei offenem Mikrofon ist der Anfang schon da, auch wenn der Finger später kommt als das Wort.
+                // With an open microphone, the start is already there, even if the finger comes later than the word.
                 let mut pcm = if self.hands_free { self.segmenter.recent() } else { Vec::new() };
                 pcm.append(&mut self.rest);
                 self.talk = Some(Talk { lead: pcm.len(), end: LONGEST + pcm.len(), pcm });
@@ -375,7 +379,7 @@ impl Engine {
             }
             Input::Talk(false) => match &mut self.talk {
                 Some(talk) => talk.end = talk.end.min(talk.pcm.len() + TAIL),
-                // Die Aufnahme war schon voll oder ist vergessen.
+                // The recording was already full or has been forgotten.
                 None => self.tell(Event::TalkOver(false)),
             },
             Input::HandsFree(on) => {
@@ -392,11 +396,11 @@ impl Engine {
                 self.forgetting.fetch_sub(1, Ordering::Relaxed);
                 self.forget_sentence();
                 self.talk = None;
-                // Vielleicht hat die Oberfläche inzwischen gelesen, dass noch ein Text folgt.
+                // Maybe the UI has already read that another text follows.
                 self.tell(Event::TalkOver(false));
             }
             Input::Busy(busy) => {
-                // Beginnt ein Agent mitten in einem Gespräch, muss ein „Stopp“ darin trotzdem zählen.
+                // If an agent starts in the middle of a conversation, a "stop" in it must still count.
                 if self.busy == Busy::No && self.sentence == Sentence::Other {
                     (self.sentence, self.obeyed) = (Sentence::Unknown, true);
                 }
@@ -414,7 +418,7 @@ impl Engine {
         }
     }
 
-    /// Was noch folgt, bis der Satz zu Ende ist, zählt nur, wenn es selbst mit dem Namen beginnt.
+    /// What follows until the sentence ends only counts if it itself starts with the name.
     fn forget_sentence(&mut self) {
         self.segmenter.reset();
         self.rest.clear();
@@ -422,7 +426,7 @@ impl Engine {
         self.attention(false);
     }
 
-    /// Lädt die Modelle, solange noch niemand auf sie wartet.
+    /// Loads the models while nobody is waiting for them yet.
     fn prepare(&mut self) {
         let mut done = Ok(());
         if self.speech.is_none()
@@ -444,7 +448,7 @@ impl Engine {
     }
 
     fn audio(&mut self, pcm: &[f32]) {
-        // Ein Gerät, das gerade aufwacht, liefert zuerst Nullen. Ein stummgeschaltetes liefert nichts anderes.
+        // A device that is just waking up delivers zeros first. A muted one delivers nothing else.
         if let Some(at) = self.opened
             && (pcm.iter().any(|sample| *sample != 0.0) || at.elapsed() > Duration::from_millis(500))
         {
@@ -499,7 +503,7 @@ impl Engine {
         }
     }
 
-    /// Ein stiller Rahmen zwischen zwei Sätzen
+    /// A silent frame between two sentences
     fn wait_for_more(&mut self) {
         self.quiet += 1;
         if self.attentive > 0 {
@@ -510,21 +514,21 @@ impl Engine {
         }
     }
 
-    /// Nach so vielen stillen Rahmen ist der laufende Satz zu Ende.
+    /// After this many silent frames, the current sentence has ended.
     fn patience(&self) -> usize {
         let draft = self.draft.as_deref().map(|text| after_name(text).unwrap_or(text));
         match (self.sentence, draft) {
-            // Anhalten, Pause und Weiter brauchen keine Bedenkzeit.
+            // Stop, pause and resume need no thinking time.
             (Sentence::Mine, Some(text)) if words::is_stop(text) || matches!(meaning(text), Meaning::Pause | Meaning::Resume) => CHECK,
             (Sentence::Mine, Some(text)) if words::is_unfinished(text) => UNFINISHED,
             (Sentence::Mine, _) => PATIENT,
-            // „Also … ich glaube“ ist kein verhörtes „Stopp“.
+            // "Also … ich glaube" is not a misheard "stop".
             (Sentence::Unknown, _) if self.alone && self.busy != Busy::No && self.segmenter.spoken() < BRIEF => ALONE,
             _ => APART,
         }
     }
 
-    /// Ob stoop gerade gemeint ist.
+    /// Whether stoop is meant right now.
     fn attention(&mut self, on: bool) {
         if self.hearing != on {
             self.hearing = on;
@@ -564,14 +568,15 @@ impl Engine {
             self.transcribe(&pcm)
         };
         match text {
-            // Der Grund ist schon gemeldet.
+            // The reason has already been reported.
             None => self.tell(Event::TalkOver(false)),
             Some(text) if self.obey(after_name(&text).unwrap_or(&text)) => {}
             Some(_) => self.tell(Event::NotUnderstood),
         }
     }
 
-    /// Schaut in einen Satz, der noch läuft: ob er mit dem Namen beginnt und ob er etwas anhalten soll.
+    /// Looks into a sentence that is still running: whether it starts with the name and whether it should stop
+    /// something.
     fn glance(&mut self) {
         let length = self.segmenter.speech.len();
         let often = self.backend.as_ref().map_or(Duration::ZERO, Backend::glance);
@@ -587,7 +592,8 @@ impl Engine {
                     self.draft = self.transcribe(&pcm);
                 }
             }
-            // „Stoop, stopp“ wartet nicht auf das Ende des Satzes, und was dahinter kommt, gehört nicht mehr dazu.
+            // "Stoop, stopp" does not wait for the end of the sentence, and what comes after it no longer belongs
+            // to it.
             Sentence::Mine if is_due && length <= WINDOW && matches!(self.busy, Busy::Agent | Busy::Asking) => {
                 (self.glanced, self.settled) = (length, self.segmenter.silent >= PAUSE);
                 let pcm = self.segmenter.speech.clone();
@@ -620,7 +626,8 @@ impl Engine {
         }
     }
 
-    /// Lässt einen Agenten nach [`LATE`] innehalten, wenn die Erkennung dann noch rechnet. Das meldet der zweite Wert.
+    /// Lets an agent pause after [`LATE`] if speech recognition is still computing then. The second value reports
+    /// that.
     fn transcribe_in_time(&mut self, pcm: &[f32]) -> (Option<String>, bool) {
         if self.busy != Busy::Agent {
             return (self.transcribe(pcm), false);
@@ -660,14 +667,14 @@ impl Engine {
         }
         let named = after_name(&text);
         if named.is_none() && !self.sure {
-            // „Stup…“ war doch der Anfang von „Stupide Idee“.
+            // "Stup…" was the start of "Stupide Idee" after all.
             self.attention(false);
             return self.overhear(&text, true);
         }
         if self.obey(named.unwrap_or(&text)) {
             self.attentive = 0;
         } else if self.busy == Busy::Paused && words::is_clear_name(&text) {
-            // Ein verhörtes „Stopp“ soll niemanden wecken. Ein deutliches „Stoop“ allein heißt „Weiter“.
+            // A misheard "stop" should not wake anyone. A clear "Stoop" alone means "continue".
             self.tell(Event::Resume);
             self.attentive = 0;
         } else if named.is_some() || sentence == Sentence::Unknown {
@@ -679,11 +686,11 @@ impl Engine {
         }
     }
 
-    /// Tut, was jemand zu stoop gesagt hat. `false`, wenn es nichts zu tun gab.
+    /// Does what someone said to stoop. Returns `false` if there was nothing to do.
     fn obey(&mut self, text: &str) -> bool {
         let event = match meaning(text) {
             Meaning::Nothing => return false,
-            // Solange etwas läuft, startet aus „Das ist falsch, hör auf!“ kein neuer Auftrag.
+            // While something is running, "Das ist falsch, hör auf!" does not start a new task.
             _ if matches!(self.busy, Busy::Agent | Busy::Asking) && words::is_urgent(text) => Event::Interrupt(text.into()),
             _ if self.busy == Busy::Asking && words::is_answer(text) && !words::is_stop(text) => Event::OnlyClicks,
             Meaning::Approval => return false,
@@ -696,8 +703,8 @@ impl Engine {
         true
     }
 
-    /// Hört Sätze mit, die nicht mit dem Namen beginnen. Ein klares „Stopp“ zählt sofort, ein einzelnes Wort nur, wenn es
-    /// für sich steht. Alles andere ist ein Gespräch mit jemand anderem.
+    /// Listens in on sentences that do not start with the name. A clear "stop" counts immediately, a single word only
+    /// if it stands alone. Everything else is a conversation with someone else.
     fn overhear(&mut self, text: &str, ended: bool) {
         if self.busy == Busy::No {
             return;
@@ -725,7 +732,7 @@ impl Engine {
 mod tests {
     use super::*;
 
-    /// Statt Ton: Der erste Wert jedes Rahmens ist die Nummer des Worts, 0 ist Stille.
+    /// Instead of sound: the first value of each frame is the number of the word, 0 is silence.
     struct Script(&'static [&'static str]);
 
     impl Transcriber for Script {
@@ -764,7 +771,7 @@ mod tests {
 
     const LONG_SILENCE: usize = 70;
 
-    /// Spricht nach einer Stille jedes Wort zehn Rahmen lang, mit so vielen stillen Rahmen vor jedem.
+    /// Speaks each word for ten frames after a silence, with this many silent frames before each.
     fn say(busy: Busy, script: &'static [&'static str], gaps: &[usize]) -> Vec<Event> {
         let (mut e, mut s) = engine(busy, script);
         let mut seen = feed(&mut e, &mut s, 0, 40);
@@ -780,7 +787,7 @@ mod tests {
         Event::Interrupt(text.into())
     }
 
-    /// Ein Auftrag samt dem Aufleuchten davor und danach
+    /// A command together with the glow before and after it
     fn order(event: Event) -> [Event; 3] {
         [Event::Hearing(true), event, Event::Hearing(false)]
     }
@@ -793,7 +800,7 @@ mod tests {
             assert_eq!(say(busy, &["öffne", "jetzt", "Firefox"], &[]), [], "{busy:?}");
             assert_eq!(say(busy, &["ich", "habe", "heute", "Stoop", "benutzt"], &[0, 0, 12, 0, 12]), [], "{busy:?}");
         }
-        // Nach einer Pause mitten im Gespräch
+        // After a pause in the middle of a conversation
         let talk = say(Busy::No, &["Moment", "mal", "Stoop", "öffne", "Firefox"], &[0, 0, 12]);
         assert_eq!(talk, order(Event::Heard("öffne Firefox".into())));
     }
@@ -826,7 +833,7 @@ mod tests {
         assert_eq!(feed(&mut e, &mut s, 1, 8), [interrupt("Stopp")]);
         assert_eq!([feed(&mut e, &mut s, 2, 10), feed(&mut e, &mut s, 0, 40)].concat(), []);
         assert_eq!(say(Busy::Agent, &["Stoop", "stopp"], &[]), order(interrupt("stopp")));
-        // Auch am Ende eines langen Satzes, in dem niemand mehr nach dem Namen sucht
+        // Also at the end of a long sentence in which nobody is looking for the name anymore
         let long = &["ich", "habe", "gestern", "lange", "mit", "Anna", "geredet", "und", "dann", "gegessen.", "Stopp"];
         let seen = say(Busy::Agent, long, &[]);
         assert!(matches!(&seen[..], [Event::Interrupt(text)] if text.ends_with("gegessen. Stopp")), "{seen:?}");
@@ -862,7 +869,7 @@ mod tests {
         assert_eq!(say(Busy::Paused, &["Stoop"], &[]), order(Event::Resume));
         assert_eq!(say(Busy::Paused, &["Stoop", "öffne", "Firefox"], &[]), order(Event::Heard("öffne Firefox".into())));
         assert_eq!(say(Busy::Paused, &["Shop"], &[]), []);
-        // Das kann auch ein verhörtes „Stopp“ sein.
+        // That can also be a misheard "stop".
         assert!(!say(Busy::Paused, &["Stup"], &[]).contains(&Event::Resume));
         for talk in [&["Go", "on."][..], &["Und", "weiter?"], &["Keep", "going!"]] {
             assert_eq!(say(Busy::Paused, talk, &[]), [], "{talk:?}");
@@ -872,7 +879,7 @@ mod tests {
 
     #[test]
     fn a_name_that_was_none_after_all_starts_nothing() {
-        /// Versteht einen Anfang anders als den ganzen Satz.
+        /// Understands a start differently from the whole sentence.
         struct Grows(&'static str, &'static str);
         impl Transcriber for Grows {
             fn transcribe(&mut self, pcm: &[f32], _: Language) -> Result<String, String> {
@@ -887,9 +894,9 @@ mod tests {
         let flicker = [Event::Hearing(true), Event::Hearing(false)];
         assert_eq!(hear(Busy::No, "Stup", "Stupide Idee von dir."), flicker);
         assert_eq!(hear(Busy::No, "Stub", "Stub öffne den Rechner."), order(Event::Heard("öffne den Rechner.".into())));
-        // Ein deutlicher Name gilt, auch wenn er am Ende anders klingt.
+        // A clear name counts, even if it sounds different at the end.
         assert_eq!(hear(Busy::No, "Stoop", "Zu öffne den Rechner."), order(Event::Heard("Zu öffne den Rechner.".into())));
-        // Nach einem „Stopp“ wird aus demselben Satz kein Auftrag mehr.
+        // After a "stop", the same sentence no longer becomes a task.
         assert_eq!(hear(Busy::Agent, "Stopp", "Stoop öffne den Rechner."), [interrupt("Stopp")]);
     }
 
@@ -994,14 +1001,14 @@ mod tests {
         let (mut e, mut s) = engine(Busy::No, &["öffne", "Firefox", "Stoop", "Stopp"]);
         e.hands_free = false;
         assert_eq!(talk(&mut e, &mut s, &[1, 2]), [Event::TalkOver(true), Event::Heard("öffne Firefox".into())]);
-        // Der Name schadet nicht, und nach „Stopp“ kommt nichts mehr.
+        // The name does not hurt, and after "stop" nothing more comes.
         assert_eq!(talk(&mut e, &mut s, &[3, 1, 2]), [Event::TalkOver(true), Event::Heard("öffne Firefox".into())]);
         assert_eq!(talk(&mut e, &mut s, &[4]), [Event::TalkOver(true), interrupt("Stopp")]);
-        // Nur kurz angetippt
+        // Only briefly tapped
         assert_eq!(talk(&mut e, &mut s, &[]), [Event::TalkOver(true), Event::NotUnderstood]);
     }
 
-    /// Mit offenem Mikrofon zählt auch, was kurz vor dem Druck auf die Taste kam.
+    /// With an open microphone, what arrived shortly before the button press also counts.
     #[test]
     fn push_to_talk_keeps_the_first_word() {
         let (mut e, mut s) = engine(Busy::No, &["Tell", "Gemini", "that", "it", "works"]);
@@ -1013,7 +1020,8 @@ mod tests {
     #[test]
     fn what_is_forgotten_never_arrives() {
         let (mut e, mut s) = engine(Busy::No, &["öffne", "Firefox"]);
-        // Mitten in der Aufnahme: Die Oberfläche hat „Abbrechen“ gemeldet, aber die Erkennung noch nichts davon gelesen.
+        // In the middle of recording: the UI reported "cancel", but speech recognition has not read anything
+        // about it yet.
         e.take(Input::Talk(true));
         [feed(&mut e, &mut s, 1, 14), feed(&mut e, &mut s, 2, 14)].concat();
         e.forgetting.fetch_add(1, Ordering::Relaxed);
@@ -1021,13 +1029,13 @@ mod tests {
         assert_eq!(feed(&mut e, &mut s, 0, 7), [Event::TalkOver(false)]);
         e.take(Input::Forget);
         assert_eq!(s.try_recv().ok(), Some(Event::TalkOver(false)));
-        // Der Text war schon unterwegs: Auch dann bleibt „Thinking“ nicht stehen.
+        // The text was already on its way: even then, "Thinking" does not stay stuck.
         assert_eq!(talk(&mut e, &mut s, &[1, 2])[0], Event::TalkOver(true));
         e.forgetting.fetch_add(1, Ordering::Relaxed);
         e.take(Input::Forget);
         assert_eq!(s.try_recv().ok(), Some(Event::TalkOver(false)));
         assert_eq!(talk(&mut e, &mut s, &[1, 2]).last(), Some(&Event::Heard("öffne Firefox".into())));
-        // Beim Sprechen vergessen: Das Loslassen danach wartet auf keinen Text mehr.
+        // Forgotten while speaking: releasing afterwards no longer waits for any text.
         e.take(Input::Talk(true));
         feed(&mut e, &mut s, 1, 14);
         e.forgetting.fetch_add(1, Ordering::Relaxed);
@@ -1037,8 +1045,8 @@ mod tests {
         assert!(s.try_recv().is_err());
     }
 
-    /// Echte Aufnahmen durch das echte Modell: `STOOP_CLIPS="de-*.wav …"` und `STOOP_BUSY=agent` oder nichts.
-    /// Schreibt zu jeder Datei (16 kHz, mono) auf, was die Oberfläche davon mitbekäme.
+    /// Real recordings through the real model: `STOOP_CLIPS="de-*.wav …"` and `STOOP_BUSY=agent` or nothing.
+    /// For each file (16 kHz, mono), prints what the UI would get from it.
     #[cfg(feature = "local-stt")]
     #[test]
     #[ignore = "needs the speech models and recordings in STOOP_CLIPS"]

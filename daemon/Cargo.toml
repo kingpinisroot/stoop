@@ -11,12 +11,12 @@ categories = ["command-line-utilities", "os::linux-apis"]
 readme = "../README.md"
 include = ["src/**", "LICENSE"]
 
-# Der Not-Aus hat bewusst kein Feature: Er ist in jedem Build enthalten.
+# The kill switch deliberately has no feature: it is included in every build.
 [features]
 default = ["capture", "input"]
 capture = ["dep:ashpd", "ashpd/screencast", "dep:pipewire", "dep:jpeg-encoder", "dep:base64"]
 input = ["dep:ashpd", "ashpd/remote_desktop", "ashpd/screencast", "ashpd/clipboard", "dep:reis", "dep:xkbcommon"]
-# Reserviert, noch ohne Code. Einschalten bricht den Build mit einem Hinweis ab.
+# Reserved, no code yet. Enabling it stops the build with a message.
 atspi = []
 overlay = []
 

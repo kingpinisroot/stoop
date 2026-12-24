@@ -1,4 +1,4 @@
-//! Spracherkennung hinter einer gemeinsamen Schnittstelle. Zu jedem Backend steht fest, ob dein Ton den Rechner verlässt.
+//! Speech recognition behind a common interface. For every backend it is fixed whether your audio leaves the computer.
 
 use std::time::Duration;
 
@@ -13,20 +13,20 @@ use super::mic::RATE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// Rechnet auf diesem Computer.
+    /// Computes on this computer.
     Local,
-    /// Schickt den Ton an einen anderen.
+    /// Sends the audio to another computer.
     Cloud,
 }
 
-/// Wandelt Ton (16 kHz, mono) in Text um.
+/// Converts audio (16 kHz, mono) into text.
 pub trait Transcriber: Send {
     fn transcribe(&mut self, pcm: &[f32], language: Language) -> Result<String, String>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Backend {
-    /// Steht so in den Einstellungen.
+    /// Stored like this in the settings.
     pub id: String,
     pub name: String,
     kind: Kind,
@@ -35,7 +35,7 @@ pub struct Backend {
 #[derive(Clone, Debug, PartialEq)]
 enum Kind {
     Model(&'static Model),
-    /// Endpunkt nach Art von OpenAI: `whisper-server`, ein Parakeet-Server oder ein Cloud-Dienst
+    /// OpenAI-style endpoint: `whisper-server`, a Parakeet server or a cloud service
     Endpoint {
         url: String,
         model: String,
@@ -50,7 +50,7 @@ impl std::fmt::Display for Backend {
 }
 
 impl Backend {
-    /// Was zur Wahl steht. Cloud-Dienste erscheinen erst, wenn ihr Schlüssel hinterlegt ist.
+    /// What is available to choose. Cloud services only appear once their key is stored.
     pub fn all() -> Vec<Self> {
         let mut all: Vec<Self> = Vec::new();
         if cfg!(feature = "local-stt") {
@@ -78,7 +78,7 @@ impl Backend {
         }
     }
 
-    /// Das Modell, das vorher noch geladen werden muss.
+    /// The model that still has to be loaded first.
     pub fn missing(&self) -> Option<&'static Model> {
         match self.kind {
             Kind::Model(model) if !model.exists() => Some(model),
@@ -86,7 +86,7 @@ impl Backend {
         }
     }
 
-    /// So oft lohnt sich ein Blick auf einen Satz, der noch läuft. Jeder Blick auf einen Endpunkt ist eine Anfrage.
+    /// How often a glance at a running sentence is worth it. Every glance at an endpoint is a request.
     pub fn glance(&self) -> Duration {
         Duration::from_millis(if matches!(self.kind, Kind::Model(_)) { 120 } else { 700 })
     }
@@ -102,7 +102,7 @@ impl Backend {
     }
 }
 
-/// Nur was sicher auf diesem Rechner bleibt, heißt „Local“.
+/// Only what safely stays on this computer is called "Local".
 fn is_loopback(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -127,7 +127,7 @@ impl Endpoint {
             .user_agent("stoop-ui")
             .timeout_global(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
-            // Ein Endpunkt auf diesem Rechner soll den Ton nicht über eine Weiterleitung nach außen geben.
+            // An endpoint on this computer should not send the audio outside via a redirect.
             .max_redirects(0)
             .build()
             .into();
@@ -179,7 +179,7 @@ fn wav(pcm: &[f32]) -> Vec<u8> {
     out.extend((36 + size).to_le_bytes());
     out.extend(b"WAVEfmt ");
     out.extend(16u32.to_le_bytes());
-    // PCM, ein Kanal
+    // PCM, one channel
     out.extend([1, 0, 1, 0]);
     out.extend(RATE.to_le_bytes());
     out.extend((RATE * 2).to_le_bytes());
@@ -208,18 +208,18 @@ pub mod local {
             .map_err(|e| format!("The speech model does not load: {e}"))
     }
 
-    /// Parakeet und Whisper, beide über transcribe.cpp. Auf der Grafikkarte, wenn der Build sie kennt.
+    /// Parakeet and Whisper, both via transcribe.cpp. On the graphics card if the build knows it.
     pub struct Local(Session);
 
     impl Local {
         pub fn load(model: &Model) -> Result<Self, String> {
-            // Zwei Kerne bleiben für den Rest des Systems frei.
+            // Two cores stay free for the rest of the system.
             let threads = std::thread::available_parallelism().map_or(2, |count| count.get()).saturating_sub(2).clamp(2, 8);
             let options = SessionOptions { n_threads: threads as i32, ..Default::default() };
             let session = weights(&model.path(), Backend::Auto)?.session_with(&options).map_err(|e| e.to_string())?;
             let mut this = Self(session);
-            // Die Grafikkarte übersetzt ihre Programme beim ersten Lauf, je nach Länge andere. Ohne diese Probe
-            // kostet das erste „Stopp“ bis zu fünf Sekunden.
+            // The graphics card compiles its programs on the first run, different ones depending on length. Without
+            // this probe, the first "stop" costs up to five seconds.
             if cfg!(feature = "vulkan") {
                 for length in [512, 768, 1024, 2048, 4096, 8192] {
                     let noise: Vec<f32> = (0..RATE as usize * length / 1000).map(|n| (n as f32 * n as f32 * 0.37).sin() * 0.05).collect();
@@ -237,7 +237,8 @@ pub mod local {
         }
     }
 
-    /// Erkennt in jedem Rahmen, ob jemand spricht. Immer auf dem Prozessor, für so wenig Arbeit lohnt sich die Karte nicht.
+    /// Detects in every frame whether someone is speaking. Always on the processor, for so little work the graphics
+    /// card is not worth it.
     pub struct Vad(VadSession);
 
     impl Vad {

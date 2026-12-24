@@ -1,4 +1,4 @@
-//! Verbindung zu stoopd: JSON-RPC 2.0 über den Unix-Socket. Läuft kein Daemon, startet das Control Center einen.
+//! Connection to stoopd: JSON-RPC 2.0 over the Unix socket. If no daemon runs, the control center starts one.
 
 use std::{
     collections::HashMap,
@@ -28,7 +28,7 @@ pub struct Stoopd {
     socket: Mutex<UnixStream>,
     waiting: Arc<Mutex<Waiting>>,
     next: AtomicU64,
-    /// Der Prozess am anderen Ende, auch wenn ihn jemand anders gestartet hat.
+    /// The process at the other end, even if someone else started it.
     pid: Option<Pid>,
     child: Mutex<Option<Child>>,
 }
@@ -39,7 +39,7 @@ struct Waiting {
     lost: bool,
 }
 
-/// Zustand laut Daemon.
+/// State according to the daemon.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub state: String,
@@ -49,7 +49,7 @@ pub struct Status {
 const LOST: &str = "Lost the connection to stoopd";
 
 impl Stoopd {
-    /// Verbindet sich, startet vorher bei Bedarf den Daemon. Blockiert bis zu drei Sekunden.
+    /// Connects, starting the daemon first if needed. Blocks for up to three seconds.
     pub fn open() -> Result<Arc<Self>, String> {
         let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
         let path = PathBuf::from(runtime).join("stoopd/daemon.sock");
@@ -60,7 +60,7 @@ impl Stoopd {
         let _ = fs::create_dir_all(&logs);
         let log = logs.join("stoopd.log");
         let out = fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&log).map_err(|e| e.to_string())?;
-        // Neben dem Control Center liegt der passende Daemon, sowohl im Quellcode als auch nach `cargo install`.
+        // The matching daemon sits next to the control center, both in the source code and after `cargo install`.
         let beside = env::current_exe().ok().map(|exe| exe.with_file_name("stoopd")).filter(|path| path.exists());
         let mut command = Command::new(beside.unwrap_or_else(|| "stoopd".into()));
         let child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(out).spawn();
@@ -92,7 +92,7 @@ impl Stoopd {
         Ok(Arc::new(Self { socket: Mutex::new(socket), waiting, next: AtomicU64::new(1), pid, child: Mutex::new(child) }))
     }
 
-    /// Schickt die Anfrage sofort ab, noch bevor jemand auf die Antwort wartet.
+    /// Sends the request immediately, before anyone waits for the answer.
     pub fn call(&self, method: &str, params: Value) -> impl Future<Output = Answer> + Send + use<> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (answer, result) = oneshot::channel();
@@ -110,7 +110,7 @@ impl Stoopd {
         async move { result.await.unwrap_or_else(|_| Err(LOST.into())) }
     }
 
-    /// Not-Aus. Antwortet der Daemon nicht, endet sein Prozess und mit ihm die Freigabe durch GNOME.
+    /// Kill switch. If the daemon does not answer, its process ends and with it the permission from GNOME.
     pub fn kill(self: &Arc<Self>) -> impl Future<Output = Duration> + Send + use<> {
         let start = Instant::now();
         let answer = self.call("safety.kill", json!({}));
@@ -130,13 +130,13 @@ impl Stoopd {
         self.call("daemon.status", json!({})).await.map(Status::from)
     }
 
-    /// Kehrt zurück, sobald sich der Zustand ändert.
+    /// Returns as soon as the state changes.
     pub fn changed(&self, state: &str) -> impl Future<Output = Result<Status, String>> + Send + use<> {
         let answer = self.call("daemon.wait", json!({ "state": state }));
         async move { answer.await.map(Status::from) }
     }
 
-    /// Beendet den Daemon, falls ihn dieses Programm gestartet hat.
+    /// Ends the daemon if this program started it.
     pub fn close(&self) {
         let Some(mut child) = self.child.lock().unwrap().take() else { return };
         let _ = kill_process(Pid::from_child(&child), Signal::TERM);
@@ -152,7 +152,7 @@ impl Stoopd {
 
 impl Drop for Stoopd {
     fn drop(&mut self) {
-        // Weckt auch den Lesethread, der sonst ewig wartet.
+        // Also wakes the reader thread, which would otherwise wait forever.
         let _ = self.socket.lock().unwrap().shutdown(std::net::Shutdown::Both);
         self.close();
     }
@@ -161,7 +161,7 @@ impl Drop for Stoopd {
 impl From<Value> for Status {
     fn from(value: Value) -> Self {
         let text = |key: &str| value[key].as_str().map(str::to_owned);
-        // Ob gerade auf- oder abgebaut wird, spielt hier keine Rolle.
+        // Whether it is currently being set up or torn down does not matter here.
         Self { state: text("state").filter(|state| state != "busy").unwrap_or_else(|| "idle".into()), killed_by: text("killed_by") }
     }
 }
@@ -192,7 +192,7 @@ mod tests {
         let mut lines = BufReader::new(theirs.try_clone().unwrap()).lines();
         let ids: Vec<Value> =
             (0..2).map(|_| serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap()["id"].take()).collect();
-        // Die zweite Antwort kommt zuerst.
+        // The second answer arrives first.
         let mut theirs = theirs;
         writeln!(theirs, "{}", json!({ "id": ids[1], "error": { "message": "nein" } })).unwrap();
         writeln!(theirs, "{}", json!({ "id": ids[0], "result": { "state": "killed", "killed_by": "SIGUSR1" } })).unwrap();
