@@ -41,10 +41,19 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(self.data.len() / 12);
-        Encoder::new(&mut out, quality).encode(&self.data, self.width as u16, self.height as u16, self.color).map_err(|e| e.to_string())?;
-        Ok(out)
+    /// Das Bild als JPEG mit höchstens so vielen Pixeln, dazu seine Breite und Höhe.
+    pub fn jpeg(&self, quality: u8, max_pixels: u32) -> Result<(Vec<u8>, u32, u32), String> {
+        let (width, height) = fit(self.width, self.height, max_pixels);
+        let small;
+        let data = if (width, height) == (self.width, self.height) {
+            &self.data
+        } else {
+            small = shrink(&self.data, (self.width as usize, self.height as usize), (width as usize, height as usize));
+            &small
+        };
+        let mut out = Vec::with_capacity(data.len() / 12);
+        Encoder::new(&mut out, quality).encode(data, width as u16, height as u16, self.color).map_err(|e| e.to_string())?;
+        Ok((out, width, height))
     }
 
     /// Die 120x60 Pixel um einen Punkt, am Bildrand entsprechend weniger.
@@ -55,6 +64,56 @@ impl Frame {
         let pixels = self.data.as_chunks::<4>().0;
         rows.flat_map(|row| &pixels[(row * self.width + from) as usize..(row * self.width + to) as usize]).copied().collect()
     }
+}
+
+/// Die größte Größe im selben Seitenverhältnis mit höchstens `max_pixels`. Vergrößert wird nie.
+fn fit(width: u32, height: u32, max_pixels: u32) -> (u32, u32) {
+    let scale = (f64::from(max_pixels) / (f64::from(width) * f64::from(height))).sqrt();
+    if scale >= 1.0 {
+        return (width, height);
+    }
+    let side = |size: u32| ((f64::from(size) * scale).round() as u32).max(1);
+    (side(width), side(height))
+}
+
+/// Verkleinert ein Bild mit vier Bytes je Pixel. Jedes neue Pixel ist der Mittelwert der Fläche, die es
+/// bedeckt. Nur Pixel wegzulassen würde dünne Schrift zerreißen.
+fn shrink(data: &[u8], (width, height): (usize, usize), (to_width, to_height): (usize, usize)) -> Vec<u8> {
+    let (columns, rows) = (shares(width, to_width), shares(height, to_height));
+    let mut out = Vec::with_capacity(to_width * to_height * 4);
+    let mut sums = vec![0u16; width * 4];
+    for (first, weights) in rows {
+        sums.fill(0);
+        for (row, &weight) in data.chunks_exact(width * 4).skip(first).zip(&weights) {
+            for (sum, &byte) in sums.iter_mut().zip(row) {
+                *sum += u16::from(byte) * weight;
+            }
+        }
+        let pixels = sums.as_chunks::<4>().0;
+        for (first, weights) in &columns {
+            let mut sum = [1u32 << 15; 4];
+            for (pixel, &weight) in pixels[*first..].iter().zip(weights) {
+                for (sum, &part) in sum.iter_mut().zip(pixel) {
+                    *sum += u32::from(part) * u32::from(weight);
+                }
+            }
+            out.extend(sum.map(|sum| (sum >> 16) as u8));
+        }
+    }
+    out
+}
+
+/// Für jedes neue Pixel einer Achse: das erste alte darunter und wie viel es und die folgenden beitragen.
+/// Die Anteile ergeben zusammen immer 256, sonst würde das Bild heller oder dunkler.
+fn shares(from: usize, to: usize) -> Vec<(usize, Vec<u16>)> {
+    let share = |new: usize| {
+        // In Einheiten von 1/to eines alten Pixels, so geht alles in ganzen Zahlen auf.
+        let (start, end) = (new * from, (new + 1) * from);
+        let old = start / to..end.div_ceil(to);
+        let covered = |until: usize| ((until * to).clamp(start, end) - start) * 256 / from;
+        (old.start, old.map(|i| (covered(i + 1) - covered(i)) as u16).collect())
+    };
+    (0..to).map(share).collect()
 }
 
 /// Ob zwei Ausschnitte Verschiedenes zeigen. Ein Prozent Unterschied ist noch erlaubt, zum Beispiel
@@ -353,6 +412,27 @@ mod tests {
         assert!(!is_calm(&before, &before[row..], row));
     }
 
+    #[test]
+    fn fits_into_the_limit_without_enlarging() {
+        assert_eq!(fit(1920, 1080, 1600 * 900), (1600, 900));
+        assert_eq!(fit(1920, 1080, 1280 * 720), (1280, 720));
+        assert_eq!(fit(1280, 720, 1600 * 900), (1280, 720));
+        assert_eq!(fit(3440, 1440, 1600 * 900), (1855, 776));
+    }
+
+    #[test]
+    fn shrinking_averages_the_covered_area() {
+        let pixels = |values: &[u8]| values.iter().flat_map(|v| [*v; 4]).collect::<Vec<_>>();
+        // Drei auf zwei: Das mittlere Pixel geht je zur Hälfte an beide.
+        assert_eq!(shares(3, 2), [(0, vec![170, 86]), (1, vec![85, 171])]);
+        assert_eq!(shrink(&pixels(&[0, 90, 180]), (3, 1), (2, 1)), pixels(&[30, 150]));
+        assert_eq!(shrink(&pixels(&[0, 90, 180]), (1, 3), (1, 2)), pixels(&[30, 150]));
+        // Einfarbige Flächen behalten ihre Farbe genau, auch ganz weiße.
+        for color in [0, 77, 255] {
+            assert_eq!(shrink(&pixels(&[color; 192 * 108]), (192, 108), (137, 77)), pixels(&[color; 137 * 77]));
+        }
+    }
+
     #[cfg(feature = "input")]
     #[test]
     fn notices_a_changed_target() {
@@ -388,7 +468,7 @@ mod tests {
         let start = Instant::now();
         let (frame, settled) = capture.frame(None, &wait).await.unwrap();
         assert!(settled && within(start, 80, 230));
-        assert_eq!(&frame.jpeg(85).unwrap()[..2], [0xff, 0xd8]);
+        assert_eq!(&frame.jpeg(85, u32::MAX).unwrap().0[..2], [0xff, 0xd8]);
 
         // Nach einer Eingabe ohne Wirkung wird länger gewartet, nach einer Reaktion nicht.
         let start = Instant::now();

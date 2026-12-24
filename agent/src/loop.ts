@@ -1,7 +1,7 @@
 // Der Ablauf: Bild holen, Modell fragen, Eingaben ausführen, von vorn.
 import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BLOCKED, CANCELLED, KILLED, NO_SESSION, RpcError, type Daemon, type Shot } from "./daemon.ts";
+import { BLOCKED, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError, type Daemon, type Shot } from "./daemon.ts";
 import { Busy, type Image, type Provider, type Reply, type Turn } from "./provider.ts";
 import { pixels, planner, toolbox, short, type Access, type Step } from "./tools.ts";
 
@@ -70,7 +70,7 @@ const NEAR = 40;
 /** So oft wartet ein Schritt auf einen Anbieter, der gerade nichts annimmt. */
 const WAITS = 3;
 
-const system = ({ width, height }: Shot, grid?: number) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of the whole screen, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. ${grid
+const system = ({ image_width: width, image_height: height }: Shot, grid?: number) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of the whole screen, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. ${grid
   ? `Coordinates are not pixels: x runs from 0 at the left edge to ${grid} at the right edge, y from 0 at the top edge to ${grid} at the bottom edge.`
   : "Coordinates are pixels in that screenshot."}
 
@@ -104,7 +104,7 @@ const PAUSED = "Not executed because the user paused you here. Now you may go on
 
 export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase = () => {}, max_steps = 50 }: Options): Promise<Outcome> {
   const plan = planner(access);
-  const { grid } = provider, tools = toolbox(grid);
+  const { grid, picture } = provider, tools = toolbox(grid);
   const before = previous
     ? `For context, the previous task was ${JSON.stringify(previous.task)}. It ended like this: ${JSON.stringify(previous.outcome)}. Do not continue it unless the new task says so.\n\n`
     : "";
@@ -176,12 +176,13 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   async function look(): Promise<Shot> {
     signal.throwIfAborted();
     try {
-      return await daemon.call<Shot>("capture.screenshot");
+      return await daemon.call<Shot>("capture.screenshot", picture);
     } catch (error) {
+      if (error instanceof RpcError && error.code === INVALID) throw new Error(`stoopd does not fit to this version of stoop. Update both. (${error.message})`);
       // Nach zwei Minuten ohne Anfrage schließt der Daemon die Sitzung, etwa wenn das Modell so lange hängt.
       if (!(error instanceof RpcError) || error.code !== NO_SESSION) throw error;
       await daemon.call("session.start");
-      return daemon.call<Shot>("capture.screenshot");
+      return daemon.call<Shot>("capture.screenshot", picture);
     }
   }
 

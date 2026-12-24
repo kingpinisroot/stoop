@@ -216,14 +216,14 @@ target/release/stoop-ui
 <details>
 <summary><b>Daemon protocol</b></summary>
 
-JSON-RPC 2.0, one message per line, on `$XDG_RUNTIME_DIR/stoopd/daemon.sock`. Coordinates are screenshot pixels, times are milliseconds.
+JSON-RPC 2.0, one message per line, on `$XDG_RUNTIME_DIR/stoopd/daemon.sock`. Coordinates are screen pixels, no matter how small the screenshot is. Times are milliseconds.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `daemon.hello`, `daemon.status` | | `state`: `idle`, `busy`, `active` or `killed` |
 | `session.start` | `capture`, `input` (both `true`) | image size, `start_ms` |
 | `session.stop` | | `close_ms` |
-| `capture.screenshot` | `calm_ms`=120, `react_ms`=400, `timeout_ms`=2000 | JPEG as Base64, `capture_ms`, `encode_ms` |
+| `capture.screenshot` | `calm_ms`=120, `react_ms`=400, `timeout_ms`=2000, `max_pixels` (no limit), `quality`=85 | JPEG as Base64, its size as `image_width` and `image_height`, the screen as `width` and `height`, `capture_ms`, `encode_ms` |
 | `input.pointer` | `action`: `move`, `click` (`button`, `count`) or `scroll` (`dx`, `dy`), plus `x`, `y` | `input_ms` |
 | `input.key` | `keys`, for example `ctrl+shift+t` | `input_ms` |
 | `input.text` | `text`, `paste_keys`=`ctrl+v` | `delivered`, `clipboard_lost`, `input_ms` |

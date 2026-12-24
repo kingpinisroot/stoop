@@ -112,11 +112,15 @@ struct Screenshot {
     react_ms: u64,
     /// Danach kommt das Bild auch dann, wenn sich noch etwas bewegt.
     timeout_ms: u64,
+    /// Hat der Bildschirm mehr Pixel, wird das Bild verkleinert.
+    max_pixels: u32,
+    /// JPEG-Qualität von 1 bis 100.
+    quality: u8,
 }
 
 impl Default for Screenshot {
     fn default() -> Self {
-        Self { calm_ms: 120, react_ms: 400, timeout_ms: 2000 }
+        Self { calm_ms: 120, react_ms: 400, timeout_ms: 2000, max_pixels: u32::MAX, quality: 85 }
     }
 }
 
@@ -502,6 +506,9 @@ impl Daemon {
     #[cfg(feature = "capture")]
     async fn screenshot(&self, client: u64, p: Screenshot) -> Result<Value, Error> {
         use base64::{Engine, engine::general_purpose::STANDARD};
+        if p.max_pixels < 10_000 || !(1..=100).contains(&p.quality) {
+            return Err(Error::new(-32602, "max_pixels must be at least 10000 and quality 1 to 100"));
+        }
         let active = self.session(client)?;
         let capture = active.parts.capture.as_ref().ok_or_else(|| Error::new(Error::CAPTURE, "This session runs without capture"))?;
         let start = Instant::now();
@@ -516,17 +523,21 @@ impl Daemon {
         let (frame, settled) = shot.map_err(|e| Error::new(Error::CAPTURE, e))?;
         let (capture_ms, encoding) = (ms(start), Instant::now());
         let (width, height) = (frame.width, frame.height);
-        let data = tokio::task::spawn_blocking(move || frame.jpeg(85).map(|jpeg| STANDARD.encode(jpeg))).await;
-        let data = data.map_err(|e| e.to_string()).flatten().map_err(|e| Error::new(Error::CAPTURE, e))?;
+        let encoded = tokio::task::spawn_blocking(move || {
+            let (jpeg, width, height) = frame.jpeg(p.quality, p.max_pixels)?;
+            Ok::<_, String>((STANDARD.encode(jpeg), width, height))
+        });
+        let (data, image_width, image_height) =
+            encoded.await.map_err(|e| e.to_string()).flatten().map_err(|e| Error::new(Error::CAPTURE, e))?;
         Ok(json!({
-            "mime": "image/jpeg", "data": data, "width": width, "height": height,
+            "mime": "image/jpeg", "data": data, "width": width, "height": height, "image_width": image_width, "image_height": image_height,
             "calm": settled, "capture_ms": capture_ms, "encode_ms": ms(encoding),
         }))
     }
 
     #[cfg(not(feature = "capture"))]
     async fn screenshot(&self, client: u64, p: Screenshot) -> Result<Value, Error> {
-        let _ = (client, p.calm_ms, p.react_ms, p.timeout_ms);
+        let _ = (client, p.calm_ms, p.react_ms, p.timeout_ms, p.max_pixels, p.quality);
         Err(disabled())
     }
 

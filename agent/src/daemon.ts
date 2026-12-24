@@ -5,13 +5,26 @@ import { connect, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+export const INVALID = -32602;
 export const NO_SESSION = -32001;
 export const KILLED = -32006;
 export const CANCELLED = -32008;
 export const BLOCKED = -32009;
 
 export type Status = { state: "idle" | "busy" | "active" | "killed"; killed_by: string | null };
-export type Shot = { mime: string; data: string; width: number; height: number; calm: boolean; capture_ms: number; encode_ms: number };
+export type Shot = {
+  mime: string;
+  data: string;
+  /** Der ganze Bildschirm. Darin zählen alle Koordinaten für den Daemon. */
+  width: number;
+  height: number;
+  /** Das Bild, das kleiner sein kann. */
+  image_width: number;
+  image_height: number;
+  calm: boolean;
+  capture_ms: number;
+  encode_ms: number;
+};
 
 /** Absage des Daemons. Bricht dagegen die Verbindung ab, ist es ein gewöhnlicher `Error`. */
 export class RpcError extends Error {

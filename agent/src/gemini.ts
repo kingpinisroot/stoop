@@ -24,6 +24,7 @@ const RULE = "You can only reply with tool calls. Put the sentence that starts a
 export class Gemini extends Chat {
   // Auch wenn man nach Pixeln fragt, antwortet Gemini in Tausendsteln.
   override readonly grid = 1000;
+  override readonly picture = { max_pixels: 1280 * 720, quality: 78 };
 
   constructor(key: string, base = "https://generativelanguage.googleapis.com/v1beta/openai", silence_ms?: number) {
     super({

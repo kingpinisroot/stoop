@@ -1,4 +1,5 @@
 // Werkzeuge für das Modell und die festen Regeln, wann vorher ein Mensch gefragt wird.
+import type { Shot } from "./daemon.ts";
 import type { Call, Tool } from "./provider.ts";
 
 /** `safe` fragt bei allem Kritischen. `full` fragt nur noch bei Zerstörerischem und bei Geld. */
@@ -99,14 +100,18 @@ const COMMANDS = any(
   /\|\s*(sudo\s+)?((ba|z|da|fi|k)?sh|python3?|perl|node)\b|\bbase64\s+(-d|--decode)|\beval\s|>\s*\/(dev|etc)\//,
 );
 
-/** Rechnet Stellen in Pixel um. Was außerhalb des Bildes liegt, bleibt es, und der Daemon lehnt es ab. */
-export function pixels(call: Call, grid: number | undefined, { width, height }: { width: number; height: number }): Call {
-  if (!grid || typeof call.args !== "object" || call.args === null) return call;
+/** Rechnet Stellen im Bild in Pixel des Bildschirms um. Was außerhalb liegt, wird zu NaN und damit abgelehnt. */
+export function pixels(call: Call, grid: number | undefined, shot: Pick<Shot, "width" | "height" | "image_width" | "image_height">): Call {
+  if (typeof call.args !== "object" || call.args === null) return call;
   const args = { ...call.args } as Record<string, unknown>;
-  for (const [axis, size] of [["x", width], ["y", height]] as const) {
+  for (const [axis, size, shown] of [["x", shot.width, shot.image_width], ["y", shot.height, shot.image_height]] as const) {
     const value = args[axis];
+    if (typeof value !== "number") continue;
+    if (value < 0 || (grid ? value > grid : value >= shown)) args[axis] = NaN;
     // Der äußerste Wert meint noch das letzte Pixel.
-    if (typeof value === "number") args[axis] = value === grid ? size - 1 : Math.round(value * size / grid);
+    else if (grid) args[axis] = Math.min(Math.round(value * size / grid), size - 1);
+    // Ein Pixel im kleinen Bild steht für eine Fläche, gemeint ist ihre Mitte.
+    else args[axis] = Math.floor((value + 0.5) * size / shown);
   }
   return { ...call, args };
 }
@@ -124,7 +129,7 @@ export function planner(access: Access = "safe"): (call: Call) => Step {
     // Nach einem Klick ins Feld lässt das Modell die Stelle beim Schreiben gern weg.
     if (name === "type" && a.x === undefined && a.y === undefined) Object.assign(a, focus);
     if (["click", "scroll", "type"].includes(name)) {
-      if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { label: name, error: "x and y are missing. Say where on the screenshot this is." };
+      if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { label: name, error: "x and y must both be numbers inside the screenshot. Say where on it this is." };
       a.x = Math.round(a.x), a.y = Math.round(a.y);
     }
     focus = name === "click" || name === "type" ? { x: a.x, y: a.y } : undefined;

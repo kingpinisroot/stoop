@@ -89,7 +89,8 @@ const tasks = TASKS.filter(({ name }) => !positionals.length || positionals.incl
   .flatMap((task) => Array.from({ length: Number(options.repeat) }, () => task));
 const { provider } = choose();
 
-const browser = await openBrowser({ visible: options.desktop });
+const SCREEN = { width: 1920, height: 1080 };
+const browser = await openBrowser({ visible: options.desktop, ...SCREEN });
 let failed = 0;
 try {
   if (options.desktop) {
@@ -169,14 +170,27 @@ async function simulated({ cdp, js }: Page, allow: boolean): Promise<Pick<Daemon
     home: ["Home", 36], end: ["End", 35], pageup: ["PageUp", 33], pagedown: ["PageDown", 34],
   };
   const mouse = (type: string, params: object) => cdp("Input.dispatchMouseEvent", { type, ...params });
+  /** Verkleinert wie der Daemon, durch Mitteln. Chromes eigene Verkleinerung ließe Pixel weg. */
+  const screenshot = async (max_pixels: number, quality: number) => {
+    const scale = Math.min(1, Math.sqrt(max_pixels / SCREEN.width / SCREEN.height));
+    const image_width = Math.round(SCREEN.width * scale), image_height = Math.round(SCREEN.height * scale);
+    const { data } = await cdp("Page.captureScreenshot", { format: "jpeg", quality: scale < 1 ? 100 : quality });
+    if (scale === 1) return { data, image_width, image_height };
+    return { image_width, image_height, data: await js(`(async () => {
+      const bytes = Uint8Array.from(atob("${data}"), (letter) => letter.charCodeAt());
+      const canvas = new OffscreenCanvas(${image_width}, ${image_height}), size = { resizeWidth: canvas.width, resizeHeight: canvas.height, resizeQuality: "high" };
+      canvas.getContext("2d").drawImage(await createImageBitmap(new Blob([bytes]), size), 0, 0);
+      return (new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg", quality: ${quality / 100} })).arrayBuffer())).toBase64();
+    })()`) };
+  };
   const methods: Record<string, (params: any) => Promise<object>> = {
     "session.start": async () => ({}),
     "session.stop": async () => ({}),
     "safety.confirm": async () => ({ allowed: allow, changed: false }),
-    "capture.screenshot": async () => {
-      await sleep(150);
-      const { data } = await cdp("Page.captureScreenshot", { format: "jpeg", quality: 85 });
-      return { mime: "image/jpeg", data, width: 1600, height: 900, calm: true, capture_ms: 0, encode_ms: 0 };
+    "capture.screenshot": async ({ max_pixels = Infinity, quality = 85 } = {}) => {
+      // Ohne das Verkleinern wäre das Bild schneller da als vom Daemon. Mit fester Dauer bleibt der Vergleich fair.
+      const [picture] = await Promise.all([screenshot(max_pixels, quality), sleep(400)]);
+      return { mime: "image/jpeg", ...picture, ...SCREEN, calm: true, capture_ms: 0, encode_ms: 0 };
     },
     "input.pointer": async ({ action, x, y, button = "left", count = 1, dx, dy }) => {
       if (action === "scroll") return mouse("mouseWheel", { x, y, deltaX: dx * 100, deltaY: dy * 100 });

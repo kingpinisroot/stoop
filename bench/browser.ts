@@ -7,8 +7,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 export type Page = { cdp: (method: string, params?: object) => Promise<any>; js: (expression: string) => Promise<any> };
 
-/** Ohne `visible` zeichnet er unsichtbar und genau 1600x900 groß. */
-export async function openBrowser({ visible = false } = {}) {
+/** Ohne `visible` zeichnet er unsichtbar und genau so groß wie angegeben. */
+export async function openBrowser({ visible = false, width = 1600, height = 900 } = {}) {
   const profile = mkdtempSync(join(tmpdir(), "stoop-browser-"));
   const flags = visible ? ["--start-maximized"] : ["--headless=new", "--disable-gpu"];
   const browser = spawn(process.env.BROWSER_BIN ?? "brave-browser", [
@@ -38,7 +38,7 @@ export async function openBrowser({ visible = false } = {}) {
         if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
         return result.value;
       };
-      if (!visible) await cdp("Emulation.setDeviceMetricsOverride", { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
+      if (!visible) await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       await cdp("Page.navigate", { url });
       await js(`new Promise((ok) => document.readyState === "complete" ? ok() : addEventListener("load", () => ok()))
         .then(() => document.fonts.ready).then(() => new Promise((ok) => setTimeout(ok, 100)))`);

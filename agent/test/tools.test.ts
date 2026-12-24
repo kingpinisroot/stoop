@@ -123,11 +123,19 @@ test("jedes Werkzeug beschreibt genau seine Felder", () => {
   }
 });
 
-test("rechnet Tausendstel in Pixel um und lässt Unsinn außerhalb des Bildes", () => {
-  const at = (args: unknown, grid?: number) => pixels({ id: "1", name: "click", args }, grid, { width: 1600, height: 900 }).args;
+test("rechnet Tausendstel und Pixel eines kleineren Bildes in Pixel des Bildschirms um", () => {
+  const at = (args: unknown, grid?: number, image_width = 1600, image_height = 900) =>
+    pixels({ id: "1", name: "click", args }, grid, { width: 1600, height: 900, image_width, image_height }).args;
   assert.deepEqual(at({ x: 500, y: 500, kind: "left" }, 1000), { x: 800, y: 450, kind: "left" });
   assert.deepEqual([at({ x: 0, y: 0 }, 1000), at({ x: 1000, y: 1000 }, 1000), at({ x: 999, y: 999 }, 1000)], [{ x: 0, y: 0 }, { x: 1599, y: 899 }, { x: 1598, y: 899 }]);
-  assert.deepEqual(at({ x: 1200, y: -5 }, 1000), { x: 1920, y: -4 });
-  assert.deepEqual(at({ x: 1200, y: 5 }), { x: 1200, y: 5 });
+  assert.deepEqual([at({ x: 1200, y: 5 }), at({ x: 0, y: 899 })], [{ x: 1200, y: 5 }, { x: 0, y: 899 }]);
+  // Halb so groß: Jedes Pixel steht für vier, getroffen wird die Mitte. Tausendstel hängen nicht an der Bildgröße.
+  assert.deepEqual([at({ x: 0, y: 449 }, undefined, 800, 450), at({ x: 799, y: 100 }, undefined, 800, 450)], [{ x: 1, y: 899 }, { x: 1599, y: 201 }]);
+  assert.deepEqual(at({ x: 500, y: 500 }, 1000, 800, 450), { x: 800, y: 450 });
+  // Unsinn landet nie irgendwo auf dem Bildschirm, sondern wird abgelehnt.
+  for (const args of [at({ x: 1200, y: -5 }, 1000), at({ x: 1600, y: 900 }), at({ x: 900, y: 450 }, undefined, 800, 450)]) {
+    assert.deepEqual(args, { x: NaN, y: NaN });
+    assert.match(planner()({ id: "1", name: "type", args }).error!, /inside the screenshot/);
+  }
   assert.deepEqual([at({ keys: "Tab" }, 1000), at(undefined, 1000), at(null, 1000), at({ x: "7" }, 1000)], [{ keys: "Tab" }, undefined, null, { x: "7" }]);
 });

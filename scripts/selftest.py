@@ -221,6 +221,11 @@ class Test:
             values = [s[field] for s in shots]
             print(f"     {field}: Median {statistics.median(values)}, höchstens {max(values)}")
         self.size = shot["width"], shot["height"]
+        small, image = self.shot(client, max_pixels=1280 * 720, quality=78)
+        fits = image.size == (small["image_width"], small["image_height"]) and image.width * image.height <= 1280 * 721
+        marks = [image.getpixel(p) for p in ((8, 8), (image.width - 9, image.height - 9))]
+        good = fits and (small["width"], small["height"]) == self.size and all(min(r, b) > 40 and g < 0.4 * r for r, g, b in marks)
+        self.check("Verkleinerter Screenshot zeigt den ganzen Bildschirm", good, f"{image.width}x{image.height}, {len(small['data']) * 3 // 4096} KB, {small['encode_ms']} ms")
 
     def act(self, client, method, **params):
         """Eingabe nur, solange das Testfenster den Fokus hat. Wer wegklickt, bricht den Test ab."""

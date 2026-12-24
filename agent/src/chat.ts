@@ -27,6 +27,7 @@ class Refused extends Error {}
 
 export class Chat implements Provider {
   readonly grid?: number;
+  readonly picture?: Provider["picture"];
   #api: Api;
 
   constructor(api: Api) {

@@ -37,5 +37,7 @@ export class Busy extends Error {
 export interface Provider {
   /** In so viele Teile zerlegt das Modell Breite und Höhe des Bildes. Ohne Angabe nennt es Pixel. */
   readonly grid?: number;
+  /** So viel Bild verträgt das Modell gut. Der Daemon verkleinert, was darüber liegt. */
+  readonly picture?: { max_pixels: number; quality: number };
   next(request: Request, signal: AbortSignal): Promise<Reply>;
 }

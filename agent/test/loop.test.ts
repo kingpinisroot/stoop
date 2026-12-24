@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
-import { BLOCKED, CANCELLED, Daemon, KILLED, NO_SESSION } from "../src/daemon.ts";
+import { BLOCKED, CANCELLED, Daemon, INVALID, KILLED, NO_SESSION } from "../src/daemon.ts";
 import { Pause, run, type Options, type Phase, type StepLog } from "../src/loop.ts";
 import { Busy, type Call, type Provider, type Reply, type Request } from "../src/provider.ts";
 
@@ -21,7 +21,7 @@ async function daemon(t: TestContext, handlers: Record<string, Handler> = {}) {
   const answer: Record<string, Handler> = {
     "session.start": () => ({}), "session.stop": () => ({}), "input.pointer": () => ({ input_ms: 1 }), "input.key": () => ({ input_ms: 1 }),
     "input.text": () => ({ delivered: true }), "safety.confirm": () => ({ allowed: true, changed: false }),
-    "capture.screenshot": () => ({ mime: "image/jpeg", data: `Bild${++shots}`, width: 1600, height: 900, calm: true, capture_ms: 1, encode_ms: 1 }),
+    "capture.screenshot": () => ({ mime: "image/jpeg", data: `Bild${++shots}`, width: 1600, height: 900, image_width: 1600, image_height: 900, calm: true, capture_ms: 1, encode_ms: 1 }),
     ...handlers,
   };
   const dir = mkdtempSync(join(tmpdir(), "stoop-test-"));
@@ -182,7 +182,7 @@ test("eine Pause lässt den Rest der Antwort liegen und geht mit einem neuen Bil
   let open = false;
   const fake = await daemon(t, {
     "input.pointer": () => (pause.begin(), {}), "session.start": () => (open = true, {}), "session.stop": () => (open = false, {}),
-    "capture.screenshot": () => (open ? { mime: "image/jpeg", data: `${Math.random()}`, width: 1600, height: 900, capture_ms: 1, encode_ms: 1 } : fail(NO_SESSION)),
+    "capture.screenshot": () => (open ? { mime: "image/jpeg", data: `${Math.random()}`, width: 1600, height: 900, image_width: 1600, image_height: 900, capture_ms: 1, encode_ms: 1 } : fail(NO_SESSION)),
   });
   const model = script(reply("a", click(), ["key", { keys: "Enter", critical: false }]), reply("fertig"));
   const { log, outcome } = start(fake, model, { pause, phase: (phase) => {
@@ -306,4 +306,19 @@ test("was abgelehnt wurde, kommt unter anderem Namen nicht ohne Frage durch", as
   assert.equal(questions.length, 2);
   assert.match(questions[1], /Abbrechen.*You declined something at this spot before\./);
   assert.equal(fake.inputs().length, 2);
+});
+
+test("fordert Bilder in der Größe des Modells an und klickt auf dem ganzen Bildschirm", async (t) => {
+  const fake = await daemon(t, { "capture.screenshot": () => ({ mime: "image/jpeg", data: "Bild", width: 1920, height: 1080, image_width: 1600, image_height: 900, capture_ms: 1, encode_ms: 1 }) });
+  const picture = { max_pixels: 1_440_000, quality: 80 }, model = script(reply("a", click()), reply("fertig"));
+  let system = "";
+  const provider: Provider = { picture, next: (request, signal) => (system = request.system, model.provider.next(request, signal)) };
+  await start(fake, { ...model, provider }).outcome;
+  assert.match(system, /1600x900 pixels/);
+  assert.deepEqual(fake.calls.filter(({ method }) => ["capture.screenshot", "input.pointer"].includes(method)).map(({ params }) => params), [picture, { action: "click", x: 12, y: 24, button: "left", count: 1 }, picture]);
+});
+
+test("ein alter Daemon, der die Bildgröße nicht kennt, wird genannt", async (t) => {
+  const fake = await daemon(t, { "capture.screenshot": () => fail(INVALID, "unknown field `max_pixels`") });
+  await assert.rejects(start(fake, script()).outcome, /Update both/);
 });
