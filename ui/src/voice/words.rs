@@ -113,13 +113,17 @@ const QUOTING: [&str; 13] =
     ["klick", "click", "drück", "press", "tipp", "tap", "type", "wähl", "select", "choose", "schreib", "write", "button"];
 
 /// Damit beginnt ein Satz, der stoop gilt. Hinter dem Namen steht, wie Parakeet ihn bei sechs Stimmen noch verstand.
-/// „So“, „Zu“, „Stop“, „Stu“ und „Tube“ fehlen, denn damit beginnen auch andere Sätze.
-const NAME: [&str; 10] = ["stoop", "stoops", "stoup", "stoob", "zoop", "shoop", "stup", "stupe", "stub", "soup"];
+/// „So“, „Zu“ und „Stop“ fehlen, denn damit beginnen auch andere Sätze.
+const NAME: [&str; 10] = ["stoop", "stoops", "stoup", "stoob", "zoop", "zoup", "shoop", "stup", "stupe", "stub"];
 /// Die ersten davon sind sonst kein Wort. Die übrigen könnten auch der Anfang eines anderen sein.
-const CLEAR: usize = 6;
-/// So geht es nach einer echten Suppe weiter.
-const SOUP: [&str; 16] =
-    ["is", "are", "was", "were", "or", "and", "of", "for", "with", "has", "had", "will", "would", "kitchen", "today", "tomorrow"];
+const CLEAR: usize = 7;
+/// Auch so versteht Parakeet den Namen bei manchen Stimmen. Diese Wörter gibt es aber wirklich, deshalb zählen sie nur
+/// direkt vor einem Befehl: „Tube scroll down“, nicht „Tube strikes are back“.
+const LIKELY: [&str; 7] = ["stu", "stew", "soup", "tube", "tub", "tup", "dupe"];
+const ORDER: &str = "öffne schreib schreibe scroll scrolle klick klicke such suche starte schließ schließe tipp tippe zeig zeige \
+    geh gehe spiel spiele lösch lösche kopier kopiere füg füge drück drücke wechsel wechsle lies lade stell \
+    stelle schalte mach mache wähl wähle markier markiere open tell type write click search start close show go \
+    play delete copy paste press switch read set turn find select launch run send download save create make look";
 /// So klebt der Name am nächsten Wort („Stubscroll weiter“), außer in [`NOT_NAME`].
 const GLUED: [&str; 4] = ["stoop", "stup", "stub", "zoop"];
 const NOT_NAME: [&str; 5] = ["stupid", "stubb", "stube", "stupor", "stupen"];
@@ -170,6 +174,19 @@ fn only(words: &[String], needed: &[&str], allowed: &[&[&str]]) -> bool {
             .all(|word| is_needed(word) || FILLER.contains(&word.as_str()) || allowed.iter().any(|list| list.contains(&word.as_str())))
 }
 
+/// „Hey Stoop“ wird manchmal ein Wort, bei deutschen Stimmen auch „Heißtube“.
+fn is_called(word: &str) -> bool {
+    word.ends_with("stoop") || word.starts_with('h') && ["toop", "tub", "tube", "tup"].iter().any(|end| word.ends_with(end))
+}
+
+/// Ob das ein Befehl ist und nicht irgendein Satz.
+fn orders(text: &str) -> bool {
+    let words = words(text);
+    words.first().is_some_and(|first| ORDER.split(' ').any(|order| order == first))
+        || halts(&words)
+        || matches!(meaning(text), Meaning::Pause | Meaning::Resume)
+}
+
 /// Was hinter dem Namen kommt. Ohne den Namen am Anfang gilt der Satz jemand anderem.
 pub fn after_name(text: &str) -> Option<&str> {
     let mut rest = text;
@@ -179,11 +196,7 @@ pub fn after_name(text: &str) -> Option<&str> {
         let word = rest[..end].to_lowercase();
         let is_glued =
             |start: &&&str| word.len() > start.len() + 2 && word.starts_with(**start) && !NOT_NAME.iter().any(|not| word.starts_with(not));
-        // „Hey Stoop“ wird manchmal ein Wort.
-        let cut = if NAME.contains(&word.as_str()) || word.ends_with("stoop") {
-            if word == "soup" && words(&rest[end..]).first().is_some_and(|next| SOUP.contains(&next.as_str())) {
-                return None;
-            }
+        let cut = if NAME.contains(&word.as_str()) || is_called(&word) || LIKELY.contains(&word.as_str()) && orders(&rest[end..]) {
             end
         } else if let Some(start) = GLUED.iter().find(is_glued) {
             start.len()
@@ -201,7 +214,7 @@ pub fn after_name(text: &str) -> Option<&str> {
 /// Ob der Name so deutlich fiel, dass ihn auch ein späteres Verhören nicht mehr infrage stellt. Aus einem „Stup“ mitten
 /// im Wort wird sonst am Ende „Stupide Idee“.
 pub fn is_clear_name(text: &str) -> bool {
-    words(text).iter().take(3).any(|word| NAME[..CLEAR].iter().any(|name| word.starts_with(name)) || word.ends_with("stoop"))
+    words(text).iter().take(3).any(|word| NAME[..CLEAR].iter().any(|name| word.starts_with(name)) || is_called(word))
 }
 
 fn sentences(text: &str) -> impl DoubleEndedIterator<Item = Vec<String>> {
@@ -296,7 +309,8 @@ pub fn meaning(text: &str) -> Meaning {
 /// Ein Wort für sich, das weder Zustimmung noch Füllwort ist. In einer Pause gesprochen ist es oft ein verhörtes „Stopp“.
 pub fn is_odd(text: &str) -> bool {
     let words = words(text);
-    words.len() == 1 && ![&APPROVAL[..], &FILLER[..], &CALL[..], &NAME[..], &TALK[..]].iter().any(|list| list.contains(&words[0].as_str()))
+    words.len() == 1
+        && ![&APPROVAL[..], &FILLER[..], &CALL[..], &NAME[..], &LIKELY[..], &TALK[..]].iter().any(|list| list.contains(&words[0].as_str()))
 }
 
 /// Ob das nach der Antwort auf eine Rückfrage klingt, auch halb verhört („Ja, erlauben“ als „Yeah, eleven“).
@@ -481,7 +495,14 @@ mod tests {
             ("Okay, hey, stoop open it", "open it"),
             ("Stoop.", ""),
             ("Soup tell Gemini that this is working.", "tell Gemini that this is working."),
-            ("Soup.", ""),
+            ("Tube scroll down a bit.", "scroll down a bit."),
+            ("Dupe open the calculator.", "open the calculator."),
+            ("Tup, schreib Anna, dass ich später komme.", "schreib Anna, dass ich später komme."),
+            ("Stu Pause.", "Pause."),
+            ("Dupe stop.", "stop."),
+            ("Zoup, öffne den Browser", "öffne den Browser"),
+            ("Heißtoop macht den Browser auf.", "macht den Browser auf."),
+            ("HeysTube macht den Browser auf.", "macht den Browser auf."),
             ("Stub, schreib Anna", "schreib Anna"),
             ("Stubscroll weiter nach unten.", "scroll weiter nach unten."),
             ("HeStoop macht den Browser auf.", "macht den Browser auf."),
@@ -503,6 +524,11 @@ mod tests {
             "Stu, can you call me later?",
             "Tube strikes are back tomorrow.",
             "Studenten haben heute frei.",
+            "Soup.",
+            "Stu!",
+            "The tube is closed.",
+            "Hast du den Browser auf?",
+            "Heute geht das nicht.",
         ] {
             assert_eq!(after_name(text), None, "{text}");
         }
