@@ -118,7 +118,10 @@ pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) {
                 tokio::select! { _ = answer(&client, request, &out) => {}, _ = gone.changed(), if waits => {} }
             });
         } else {
-            client.uses_session();
+            // Wer nur eine Meldung zeigt, hält damit keine Sitzung offen.
+            if !request.method.starts_with("desktop.") {
+                client.uses_session();
+            }
             let _ = queue.send(request);
         }
     }
@@ -193,6 +196,16 @@ mod tests {
         // Eine Notification bekommt keine Antwort, die nächste Zeile gehört zur nächsten Anfrage.
         c.0.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"daemon.status\"}\n").await.unwrap();
         assert_eq!(c.call("daemon.status", Value::Null).await["id"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_notification_holds_no_session_open() {
+        let daemon = Daemon::new();
+        let (watcher, mut c) = (daemon.client(), Peer::new(&daemon));
+        assert_eq!(c.call("desktop.notify", json!({ "wrong": 1 })).await["error"]["code"], -32602);
+        assert!(!watcher.is_session_used());
+        c.call("capture.screenshot", json!({})).await;
+        assert!(watcher.is_session_used());
     }
 
     #[tokio::test]

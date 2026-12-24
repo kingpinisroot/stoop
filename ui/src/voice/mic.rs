@@ -1,6 +1,6 @@
 //! Mikrofon über PipeWire. Der Strom lebt nur, solange jemand spricht oder Hands-free an ist.
 
-use std::{thread, time::Duration};
+use std::{cell::RefCell, error::Error, rc::Rc, thread, time::Duration};
 
 use pipewire as pw;
 use pw::spa::{
@@ -39,7 +39,7 @@ impl Drop for Mic {
     }
 }
 
-fn run(mut heard: impl FnMut(&[f32]) + 'static, stop: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
+fn run(mut heard: impl FnMut(&[f32]) + 'static, stop: pw::channel::Receiver<()>) -> Result<(), Box<dyn Error>> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -57,16 +57,21 @@ fn run(mut heard: impl FnMut(&[f32]) + 'static, stop: pw::channel::Receiver<()>)
         },
     )?;
     let mut samples = Vec::new();
+    // Bricht der Strom von selbst ab, muss das jemand erfahren. Sonst wäre Hands-free taub, ohne es zu sagen.
+    let broken = Rc::new(RefCell::new(None));
     // Der Listener muss vor dem Stream fallen (pipewire-rs #123), deshalb steht er darunter.
     let _listener = stream
         .add_local_listener::<()>()
         .state_changed({
-            let mainloop = mainloop.clone();
+            let (mainloop, broken) = (mainloop.clone(), broken.clone());
             move |_, (), _, new| {
-                if let pw::stream::StreamState::Error(e) = &new {
-                    eprintln!("Microphone: {e}");
-                    mainloop.quit();
-                }
+                let why = match new {
+                    pw::stream::StreamState::Error(e) => e,
+                    pw::stream::StreamState::Unconnected => "PipeWire closed the stream".into(),
+                    _ => return,
+                };
+                broken.borrow_mut().get_or_insert(why);
+                mainloop.quit();
             }
         })
         .process(move |stream, ()| {
@@ -100,7 +105,10 @@ fn run(mut heard: impl FnMut(&[f32]) + 'static, stop: pw::channel::Receiver<()>)
         &mut params,
     )?;
     mainloop.run();
-    stream.disconnect()
+    if let Some(why) = broken.take() {
+        return Err(why.into());
+    }
+    Ok(stream.disconnect()?)
 }
 
 /// So lange darf es dauern, bis der erste Ton kommt.

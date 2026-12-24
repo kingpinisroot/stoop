@@ -264,7 +264,9 @@ struct Engine {
     /// Ton, der noch keinen ganzen Rahmen füllt
     rest: Vec<f32>,
     sentence: Sentence,
-    /// Der laufende Satz hat schon etwas bewirkt.
+    /// Ob der Name so deutlich fiel, dass er auch ohne den fertigen Text gilt.
+    sure: bool,
+    /// Der laufende Satz hat schon etwas bewirkt. Danach zählt darin nur noch ein klares „Stopp“.
     obeyed: bool,
     /// Der laufende Satz begann nach einer Pause.
     alone: bool,
@@ -304,6 +306,7 @@ impl Engine {
             segmenter: Segmenter::default(),
             rest: Vec::new(),
             sentence: Sentence::Unknown,
+            sure: false,
             obeyed: false,
             alone: false,
             quiet: ALONE,
@@ -384,9 +387,9 @@ impl Engine {
             Input::Forget => {
                 self.forgetting.fetch_sub(1, Ordering::Relaxed);
                 self.forget_sentence();
-                if self.talk.take().is_some() {
-                    self.tell(Event::TalkOver(false));
-                }
+                self.talk = None;
+                // Vielleicht hat die Oberfläche inzwischen gelesen, dass noch ein Text folgt.
+                self.tell(Event::TalkOver(false));
             }
             Input::Busy(busy) => self.busy = busy,
             Input::Use(backend, language) => {
@@ -467,7 +470,8 @@ impl Engine {
                 }
                 None => self.wait_for_more(),
                 Some(Edge::Start) => {
-                    self.sentence = if self.attentive > 0 { Sentence::Mine } else { Sentence::Unknown };
+                    self.sure = self.attentive > 0;
+                    self.sentence = if self.sure { Sentence::Mine } else { Sentence::Unknown };
                     self.alone = std::mem::take(&mut self.quiet) >= ALONE;
                     (self.glanced, self.settled, self.obeyed, self.draft) = (self.segmenter.speech.len(), false, false, None);
                 }
@@ -537,7 +541,11 @@ impl Engine {
 
     fn finish_talk(&mut self) {
         let Some(talk) = self.talk.take() else { return };
-        self.tell(Event::TalkOver(true));
+        let is_wanted = self.forgetting.load(Ordering::Relaxed) == 0;
+        self.tell(Event::TalkOver(is_wanted));
+        if !is_wanted {
+            return;
+        }
         let mut pcm: Vec<f32> = (talk.lead..LEAD).map(|n| (n as f32 * 1.7).sin() * 0.0005).collect();
         let text = if talk.pcm.len() - talk.lead < SHORTEST {
             Some(String::new())
@@ -588,8 +596,8 @@ impl Engine {
                 let pcm = self.segmenter.speech[length.saturating_sub(WINDOW)..].to_vec();
                 let (text, late) = self.transcribe_in_time(&pcm);
                 let text = text.unwrap_or_default();
-                if length <= WINDOW && after_name(&text).is_some() {
-                    self.sentence = Sentence::Mine;
+                if length <= WINDOW && !self.obeyed && after_name(&text).is_some() {
+                    (self.sentence, self.sure) = (Sentence::Mine, words::is_clear_name(&text));
                     self.attention(true);
                 } else {
                     self.overhear(&text, false);
@@ -628,7 +636,7 @@ impl Engine {
         let start = if sentence == Sentence::Unknown { &pcm[..pcm.len().min(WINDOW)] } else { &pcm[..] };
         let Some(mut text) = draft.or_else(|| self.transcribe(start)) else { return };
         if sentence == Sentence::Unknown {
-            if after_name(&text).is_none() {
+            if self.obeyed || after_name(&text).is_none() {
                 if pcm.len() > WINDOW && self.busy != Busy::No {
                     text = self.transcribe(&pcm[pcm.len() - WINDOW..]).unwrap_or_default();
                 }
@@ -639,6 +647,11 @@ impl Engine {
             }
         }
         let named = after_name(&text);
+        if named.is_none() && sentence == Sentence::Mine && !self.sure {
+            // „Stup…“ war doch der Anfang von „Stupide Idee“.
+            self.attention(false);
+            return self.overhear(&text, true);
+        }
         if self.obey(named.unwrap_or(&text)) {
             self.attentive = 0;
         } else if self.busy == Busy::Paused && named.is_some() {
@@ -657,7 +670,7 @@ impl Engine {
     fn obey(&mut self, text: &str) -> bool {
         let event = match meaning(text) {
             Meaning::Nothing => return false,
-            _ if self.busy == Busy::Asking && words::is_answer(text) => Event::OnlyClicks,
+            _ if self.busy == Busy::Asking && words::is_answer(text) && !words::is_stop(text) => Event::OnlyClicks,
             Meaning::Approval => return false,
             Meaning::Stop => Event::Interrupt(text.into()),
             Meaning::Pause => Event::Pause,
@@ -671,21 +684,24 @@ impl Engine {
     /// Hört Sätze mit, die nicht mit dem Namen beginnen. Ein klares „Stopp“ zählt sofort, ein einzelnes Wort nur, wenn es
     /// für sich steht. Alles andere ist ein Gespräch mit jemand anderem.
     fn overhear(&mut self, text: &str, ended: bool) {
-        if self.obeyed || self.busy == Busy::No {
+        if self.busy == Busy::No {
             return;
         }
         let alone = self.alone && (ended || self.segmenter.silent >= PAUSE);
         let running = matches!(self.busy, Busy::Agent | Busy::Asking);
         let event = match meaning(text) {
             _ if words::is_urgent(text) => Event::Interrupt(text.into()),
-            _ if !alone || self.busy == Busy::Speaking => return,
+            _ if self.obeyed || !alone || self.busy == Busy::Speaking => return,
             Meaning::Pause if self.busy == Busy::Agent => Event::Pause,
-            Meaning::Resume if self.busy == Busy::Paused => Event::Resume,
+            Meaning::Resume if self.busy == Busy::Paused && words::is_clear_resume(text) => Event::Resume,
             _ if self.busy == Busy::Asking && words::is_answer(text) => Event::OnlyClicks,
             Meaning::Stop if running && (words::is_only_stop(text) || ended && words::is_odd(text)) => Event::Interrupt(text.into()),
             _ => return,
         };
         self.obeyed = true;
+        if matches!(event, Event::Interrupt(_)) {
+            self.sentence = Sentence::Other;
+        }
         self.tell(event);
     }
 }
@@ -831,6 +847,39 @@ mod tests {
         assert_eq!(say(Busy::Paused, &["Stoop"], &[]), order(Event::Resume));
         assert_eq!(say(Busy::Paused, &["Stoop", "öffne", "Firefox"], &[]), order(Event::Heard("öffne Firefox".into())));
         assert_eq!(say(Busy::Paused, &["Shop"], &[]), []);
+        for talk in [&["Go", "on."][..], &["Und", "weiter?"], &["Keep", "going!"]] {
+            assert_eq!(say(Busy::Paused, talk, &[]), [], "{talk:?}");
+        }
+        assert_eq!(say(Busy::Paused, &["Stoop", "go", "on"], &[]), order(Event::Resume));
+    }
+
+    #[test]
+    fn a_name_that_was_none_after_all_starts_nothing() {
+        /// Versteht einen Anfang anders als den ganzen Satz.
+        struct Grows(&'static str, &'static str);
+        impl Transcriber for Grows {
+            fn transcribe(&mut self, pcm: &[f32], _: Language) -> Result<String, String> {
+                Ok(if pcm.len() < 25 * FRAME { self.0 } else { self.1 }.into())
+            }
+        }
+        let hear = |busy, start, whole| {
+            let (mut e, mut s) = engine(busy, &[]);
+            e.speech = Some(Box::new(Grows(start, whole)));
+            [feed(&mut e, &mut s, 1, 30), feed(&mut e, &mut s, 0, LONG_SILENCE)].concat()
+        };
+        let flicker = [Event::Hearing(true), Event::Hearing(false)];
+        assert_eq!(hear(Busy::No, "Stup", "Stupide Idee von dir."), flicker);
+        assert_eq!(hear(Busy::No, "Stub", "Stub öffne den Rechner."), order(Event::Heard("öffne den Rechner.".into())));
+        // Ein deutlicher Name gilt, auch wenn er am Ende anders klingt.
+        assert_eq!(hear(Busy::No, "Stoop", "Zu öffne den Rechner."), order(Event::Heard("Zu öffne den Rechner.".into())));
+        // Nach einem „Stopp“ wird aus demselben Satz kein Auftrag mehr.
+        assert_eq!(hear(Busy::Agent, "Stopp", "Stoop öffne den Rechner."), [interrupt("Stopp")]);
+    }
+
+    #[test]
+    fn a_stop_still_counts_after_a_pause_in_the_same_breath() {
+        let seen = say(Busy::Agent, &["Pause", "stopp"], &[0, 8]);
+        assert_eq!(seen, [Event::Pause, interrupt("Pause stopp")]);
     }
 
     #[test]
@@ -853,6 +902,11 @@ mod tests {
         assert_eq!(say(Busy::Asking, &["Yeah", "eleven"], &[]), [Event::OnlyClicks]);
         assert_eq!(say(Busy::Asking, &["Stoop", "ja", "mach", "das"], &[]), order(Event::OnlyClicks));
         assert_eq!(say(Busy::Asking, &["Nein"], &[]), [interrupt("Nein")]);
+        for (text, words) in [("Okay, stopp!", &["Okay,", "stopp!"]), ("Yes, cancel.", &["Yes,", "cancel."])] {
+            assert_eq!(say(Busy::Asking, words, &[]), [interrupt(text)]);
+            let (mut e, mut s) = engine(Busy::Asking, words);
+            assert_eq!(talk(&mut e, &mut s, &[1, 2]), [Event::TalkOver(true), interrupt(text)]);
+        }
     }
 
     #[test]
@@ -899,8 +953,14 @@ mod tests {
         [feed(&mut e, &mut s, 1, 14), feed(&mut e, &mut s, 2, 14)].concat();
         e.forgetting.fetch_add(1, Ordering::Relaxed);
         e.take(Input::Talk(false));
-        assert_eq!(feed(&mut e, &mut s, 0, 7), [Event::TalkOver(true)]);
+        assert_eq!(feed(&mut e, &mut s, 0, 7), [Event::TalkOver(false)]);
         e.take(Input::Forget);
+        assert_eq!(s.try_recv().ok(), Some(Event::TalkOver(false)));
+        // Der Text war schon unterwegs: Auch dann bleibt „Thinking“ nicht stehen.
+        assert_eq!(talk(&mut e, &mut s, &[1, 2])[0], Event::TalkOver(true));
+        e.forgetting.fetch_add(1, Ordering::Relaxed);
+        e.take(Input::Forget);
+        assert_eq!(s.try_recv().ok(), Some(Event::TalkOver(false)));
         assert_eq!(talk(&mut e, &mut s, &[1, 2]).last(), Some(&Event::Heard("öffne Firefox".into())));
         // Beim Sprechen vergessen: Das Loslassen danach wartet auf keinen Text mehr.
         e.take(Input::Talk(true));

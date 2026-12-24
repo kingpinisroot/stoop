@@ -294,7 +294,8 @@ impl App {
             Some(run) if run.phase == Phase::Asking => Busy::Asking,
             Some(_) if self.paused => Busy::Paused,
             Some(_) => Busy::Agent,
-            None if self.foreign => Busy::Agent,
+            // Auch ein Auftrag, der noch auf das Ende des vorigen wartet, lässt sich mit einem „Stopp“ abbrechen.
+            None if self.foreign || self.pending.is_some() => Busy::Agent,
             None if self.speaking.is_some() => Busy::Speaking,
             None if self.paused => Busy::Paused,
             None => Busy::No,
@@ -444,6 +445,8 @@ impl App {
         let active = self.status.state == "active";
         // Nach dem eigenen Lauf bleibt die Sitzung noch einen Moment offen, das ist kein fremder.
         self.foreign = active && (self.foreign || !was_active && self.run.is_none() && !self.cancelling);
+        // Einen fremden Agenten kann stoop nicht ruhen lassen, also behauptet es das auch nicht.
+        self.paused &= !self.foreign;
         if self.is_killed() {
             self.stop_everything();
             if !was_down {
@@ -574,6 +577,7 @@ impl App {
 
     fn pause(&mut self, on: bool) {
         self.note = match (on, self.run.is_some() || self.hands_free) {
+            (true, _) if self.foreign => Some("This agent was not started here, so it cannot be paused. It can be stopped.".into()),
             (true, false) => Some("There is nothing to pause.".into()),
             (false, _) if !self.paused => Some("There is nothing to go on with.".into()),
             _ => {
@@ -706,6 +710,7 @@ impl App {
         } else if !on || self.is_voice_ready() {
             self.hands_free = on;
             self.hearing = false;
+            self.paused &= on || self.run.is_some();
             self.voice.hands_free(on);
         }
     }
@@ -737,20 +742,26 @@ impl App {
             Event::Loading(on) => self.loading = on,
             Event::TalkOver(more) => {
                 self.voice.talk_over();
-                self.recording = self.pressed;
+                // War die Taste inzwischen wieder gedrückt, meldet erst `Live`, dass das Mikrofon etwas hört.
+                self.recording &= self.pressed;
                 self.decoding = more;
             }
             Event::NotUnderstood => {
                 self.decoding = false;
                 self.note = Some("I did not catch that. Hold the orb while you speak.".into());
             }
-            Event::OnlyClicks => self.note = Some("Only a click counts here. Choose Allow or Deny in the GNOME notification.".into()),
+            Event::OnlyClicks => {
+                self.decoding = false;
+                self.note = Some("Only a click counts here. Choose Allow or Deny in the GNOME notification.".into());
+            }
             Event::Failed(why) => {
                 self.voice.off();
                 // Wer sich auf ein gesprochenes „Stopp“ verlässt, soll keinen Agenten haben, der es nicht mehr hört.
                 let task = if self.hands_free { self.cancel() } else { Task::none() };
-                (self.hands_free, self.pressed, self.recording, self.paused) = (false, false, false, false);
+                (self.hands_free, self.pressed, self.recording) = (false, false, false);
                 (self.hearing, self.late, self.decoding) = (false, false, false);
+                // Ein Agent, den du ruhen lässt, läuft nicht wegen des Mikrofons wieder los.
+                self.paused &= self.run.is_some();
                 self.note = Some(why);
                 return task;
             }
@@ -1046,6 +1057,39 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_microphone_does_not_wake_a_paused_agent() {
+        let (mut app, _daemon) = app();
+        start(&mut app, "Open the calculator");
+        let _ = app.update(Message::Pause(true));
+        voice(&mut app, voice::Event::Failed("The microphone is not available".into()));
+        assert!(app.paused && app.run.as_ref().unwrap().resting);
+        let _ = app.update(Message::Pause(false));
+        assert!(!app.run.as_ref().unwrap().resting);
+    }
+
+    #[test]
+    fn a_spoken_yes_leaves_the_agent_free() {
+        let (mut app, _daemon) = app();
+        start(&mut app, "Open the calculator");
+        voice(&mut app, voice::Event::TalkOver(true));
+        assert!(app.run.as_ref().unwrap().resting);
+        voice(&mut app, voice::Event::OnlyClicks);
+        assert!(!app.run.as_ref().unwrap().resting && app.note.is_some());
+    }
+
+    #[test]
+    fn a_task_that_waits_for_the_old_one_can_be_stopped() {
+        let (mut app, mut daemon) = app();
+        start(&mut app, "Open the calculator");
+        say(&mut app, "open Firefox");
+        assert!(app.run.is_none() && app.pending.is_some() && app.busy == Busy::Agent);
+        voice(&mut app, voice::Event::Interrupt("Stopp".into()));
+        let _ = app.update(Message::Cancelled);
+        assert!(app.run.is_none() && app.pending.is_none() && app.busy == Busy::No);
+        assert_eq!(daemon.method(), "safety.cancel");
+    }
+
+    #[test]
     fn stop_alone_starts_nothing() {
         let (mut app, mut daemon) = app();
         start(&mut app, "Open the calculator");
@@ -1105,6 +1149,24 @@ mod tests {
         assert!(app.paused && app.mood() == Mood::Paused && app.busy == Busy::Paused && !app.is_locked());
         say(&mut app, "open Firefox");
         assert!(!app.paused && app.run.is_some());
+    }
+
+    #[test]
+    fn nothing_claims_to_be_paused_that_is_not() {
+        let (mut app, mut daemon) = app();
+        app.hands_free = true;
+        voice(&mut app, voice::Event::Pause);
+        assert!(app.paused);
+        // Ein Agent im Terminal beginnt: Der ruht nicht.
+        state(&mut app, &mut daemon, "active");
+        assert!(app.foreign && !app.paused && app.busy == Busy::Agent);
+        voice(&mut app, voice::Event::Pause);
+        assert!(!app.paused && app.note.as_ref().unwrap().contains("stopped"));
+        state(&mut app, &mut daemon, "idle");
+        voice(&mut app, voice::Event::Pause);
+        assert!(app.paused);
+        let _ = app.update(Message::HandsFree(false));
+        assert!(!app.paused && app.busy == Busy::No);
     }
 
     #[test]

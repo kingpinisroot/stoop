@@ -106,14 +106,20 @@ const APPROVAL: [&str; 14] =
 const LAST: [&str; 7] = ["stop", "stopp", "halt", "abbrechen", "abbruch", "cancel", "abort"];
 /// Was nach dem „Stopp“ noch kommen darf.
 const AFTERWARDS: [&str; 12] = ["it", "that", "now", "please", "everything", "bitte", "jetzt", "sofort", "das", "alles", "mal", "doch"];
+/// Nach diesen Wörtern ist „stop“ kein Befehl.
+const NO_STOP: [&str; 8] = ["bus", "tram", "train", "next", "nearest", "don't", "dont", "non"];
 /// Damit beginnen Wörter, nach denen „Stopp“ die Beschriftung eines Knopfs oder ein Text ist.
 const QUOTING: [&str; 13] =
     ["klick", "click", "drück", "press", "tipp", "tap", "type", "wähl", "select", "choose", "schreib", "write", "button"];
 
 /// Damit beginnt ein Satz, der stoop gilt. Hinter dem Namen steht, wie Parakeet ihn bei sechs Stimmen noch verstand.
-/// „So“, „Zu“ und „Stop“ fehlen, denn damit beginnen auch andere Sätze.
-const NAME: [&str; 14] =
-    ["stoop", "stoops", "stoup", "stoob", "stup", "stupe", "stub", "stu", "stew", "soup", "zoop", "shoop", "dupe", "tube"];
+/// „So“, „Zu“, „Stop“, „Stu“ und „Tube“ fehlen, denn damit beginnen auch andere Sätze.
+const NAME: [&str; 10] = ["stoop", "stoops", "stoup", "stoob", "zoop", "shoop", "stup", "stupe", "stub", "soup"];
+/// Die ersten davon sind sonst kein Wort. Die übrigen könnten auch der Anfang eines anderen sein.
+const CLEAR: usize = 6;
+/// So geht es nach einer echten Suppe weiter.
+const SOUP: [&str; 16] =
+    ["is", "are", "was", "were", "or", "and", "of", "for", "with", "has", "had", "will", "would", "kitchen", "today", "tomorrow"];
 /// So klebt der Name am nächsten Wort („Stubscroll weiter“), außer in [`NOT_NAME`].
 const GLUED: [&str; 4] = ["stoop", "stup", "stub", "zoop"];
 const NOT_NAME: [&str; 5] = ["stupid", "stubb", "stube", "stupor", "stupen"];
@@ -149,7 +155,8 @@ pub enum Meaning {
 }
 
 pub fn words(text: &str) -> Vec<String> {
-    let clean: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
+    let clean: String =
+        text.to_lowercase().replace('’', "'").chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
     clean.split_whitespace().map(str::to_owned).collect()
 }
 
@@ -174,6 +181,9 @@ pub fn after_name(text: &str) -> Option<&str> {
             |start: &&&str| word.len() > start.len() + 2 && word.starts_with(**start) && !NOT_NAME.iter().any(|not| word.starts_with(not));
         // „Hey Stoop“ wird manchmal ein Wort.
         let cut = if NAME.contains(&word.as_str()) || word.ends_with("stoop") {
+            if word == "soup" && words(&rest[end..]).first().is_some_and(|next| SOUP.contains(&next.as_str())) {
+                return None;
+            }
             end
         } else if let Some(start) = GLUED.iter().find(is_glued) {
             start.len()
@@ -188,12 +198,20 @@ pub fn after_name(text: &str) -> Option<&str> {
     None
 }
 
+/// Ob der Name so deutlich fiel, dass ihn auch ein späteres Verhören nicht mehr infrage stellt. Aus einem „Stup“ mitten
+/// im Wort wird sonst am Ende „Stupide Idee“.
+pub fn is_clear_name(text: &str) -> bool {
+    words(text).iter().take(3).any(|word| NAME[..CLEAR].iter().any(|name| word.starts_with(name)) || word.ends_with("stoop"))
+}
+
 fn sentences(text: &str) -> impl DoubleEndedIterator<Item = Vec<String>> {
     text.split(['.', '!', '?', '…']).map(words).filter(|sentence| !sentence.is_empty())
 }
 
 fn halts(sentence: &[String]) -> bool {
-    only(sentence, &STOP, &PAUSE)
+    let has = |list: &[&str]| sentence.iter().any(|word| list.contains(&word.as_str()));
+    // „Mach das auf“ und „Mach den Shop auf“ sind Aufträge, „Mach Schluss“ nicht.
+    only(sentence, &STOP, &PAUSE) && (!has(&["mach", "mache", "machen"]) || has(&LAST) || has(&["schluss", "ende", "aufhören", "genug"]))
 }
 
 /// Ob nichts als Anhalten gemeint ist, auch mit schwachen Wörtern wie „nein“ oder „genug“.
@@ -216,11 +234,17 @@ fn opens_with_stop(text: &str) -> bool {
     halts(&first) && first.iter().any(|word| LAST.contains(&word.as_str()))
 }
 
+/// Ob der letzte Teilsatz ein klares „Stopp“ für sich ist: „Das ist falsch, stopp!“
+fn ends_with_stop(text: &str) -> bool {
+    let last = text.split([',', '.', '!', '?', '…']).map(words).rfind(|clause| !clause.is_empty()).unwrap_or_default();
+    halts(&last) && last.iter().any(|word| LAST.contains(&word.as_str()))
+}
+
 /// Ein klares „Stopp“, auch mitten im Lauf und ohne Namen davor. Einzelne Wörter wie „nein“ sagt man auch zu anderen.
 pub fn is_urgent(text: &str) -> bool {
     let last = sentences(text).next_back().unwrap_or_default();
     let count = |list: &[&str]| last.iter().filter(|word| list.contains(&word.as_str())).count();
-    opens_with_stop(text) || halts(&last) && (count(&LAST) > 0 || count(&STOP) > 1)
+    opens_with_stop(text) || ends_with_stop(text) || halts(&last) && (count(&LAST) > 0 || count(&STOP) > 1)
 }
 
 /// Ob der Text anhalten will: Sein erster oder letzter Satz besteht nur daraus, oder er endet damit. Wer „Öffne den
@@ -228,11 +252,25 @@ pub fn is_urgent(text: &str) -> bool {
 /// „Klick auf Abbrechen“ bleibt ein Auftrag.
 pub fn is_stop(text: &str) -> bool {
     let words = words(text);
-    let last = words.iter().rfind(|word| !AFTERWARDS.contains(&word.as_str()));
+    let last = words.iter().rposition(|word| !AFTERWARDS.contains(&word.as_str()));
     let quoted = || words.iter().any(|word| QUOTING.iter().any(|start| word.starts_with(start)));
+    // „Show me the nearest bus stop“
+    let is_place = |at: usize| at > 0 && NO_STOP.contains(&words[at - 1].as_str());
     opens_with_stop(text)
-        || sentences(text).next_back().is_some_and(|last| halts(&last))
-        || last.is_some_and(|word| LAST.contains(&word.as_str())) && !quoted()
+        || ends_with_stop(text)
+        // Ein „Nein.“ am Ende von „Schreib Anna: Hast du Zeit? Nein.“ gehört zum Text.
+        || sentences(text).next_back().is_some_and(|last| halts(&last)) && !quoted()
+        || last.is_some_and(|at| LAST.contains(&words[at].as_str()) && !is_place(at)) && !quoted()
+}
+
+/// Ein „Weiter“, das auch ohne den Namen zählt. „Und weiter?“ oder „Go on“ sagt man auch zu anderen.
+pub fn is_clear_resume(text: &str) -> bool {
+    let words = words(text);
+    let clear = ["weiter", "weitermachen", "fortsetzen", "fortfahren", "continue", "resume", "unpause"];
+    meaning(text) == Meaning::Resume
+        && !text.contains('?')
+        && words.iter().any(|word| clear.contains(&word.as_str()))
+        && !["und", "and"].contains(&words[0].as_str())
 }
 
 pub fn meaning(text: &str) -> Meaning {
@@ -335,6 +373,9 @@ mod tests {
             "Top it.",
             "Open the calculator and compute 12 times 12. Top it.",
             "Öffne den Rechner. Shop.",
+            "Mach Schluss!",
+            "Mach das aus, stopp!",
+            "Schreib Anna: Hast du Zeit? Stopp!",
         ] {
             assert_eq!(meaning(text), Meaning::Stop, "{text}");
         }
@@ -360,6 +401,13 @@ mod tests {
             "Scroll to the top",
             "Öffne Firefox. Und dann den Rechner.",
             "Open example.com",
+            "Mach das auf.",
+            "Mach das aus!",
+            "Mach den Shop auf.",
+            "Show me the nearest bus stop.",
+            "Play Don't Stop.",
+            "Play Don’t Stop.",
+            "Schreib Anna: Hast du Zeit? Nein.",
         ] {
             assert_eq!(meaning(text), Meaning::Command, "{text}");
         }
@@ -391,6 +439,10 @@ mod tests {
             "Ich glaube, das ist falsch. Stopp!",
             "Stopp, warte!",
             "Stop, that is wrong.",
+            "Shit, stop!",
+            "Ja, stopp!",
+            "Das ist falsch, stopp!",
+            "Falsches Fenster, abbrechen!",
         ] {
             assert!(is_urgent(text), "{text}");
         }
@@ -403,6 +455,7 @@ mod tests {
             "The bus did not stop",
             "Er hat nicht gehalten.",
             "Stopp mal den Film",
+            "Ich komme später, nein",
             "",
         ] {
             assert!(!is_urgent(text), "{text}");
@@ -427,6 +480,8 @@ mod tests {
             ("Hey Stoop! Open the browser.", "Open the browser."),
             ("Okay, hey, stoop open it", "open it"),
             ("Stoop.", ""),
+            ("Soup tell Gemini that this is working.", "tell Gemini that this is working."),
+            ("Soup.", ""),
             ("Stub, schreib Anna", "schreib Anna"),
             ("Stubscroll weiter nach unten.", "scroll weiter nach unten."),
             ("HeStoop macht den Browser auf.", "macht den Browser auf."),
@@ -443,8 +498,29 @@ mod tests {
             "Stopp, das ist falsch",
             "Super, danke",
             "So machen wir das",
+            "Soup is ready, come downstairs.",
+            "Okay, soup or salad?",
+            "Stu, can you call me later?",
+            "Tube strikes are back tomorrow.",
+            "Studenten haben heute frei.",
         ] {
             assert_eq!(after_name(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_half_heard_name_is_not_a_clear_one() {
+        assert!(is_clear_name("Stoop") && is_clear_name("Hey Stoop, open") && is_clear_name("HeStoop macht") && is_clear_name("Zoop"));
+        assert!(!is_clear_name("Stup") && !is_clear_name("Stub") && !is_clear_name("Soup") && !is_clear_name(""));
+    }
+
+    #[test]
+    fn only_a_clear_resume_needs_no_name() {
+        for text in ["Weiter.", "Mach weiter!", "Okay, weiter geht's.", "Continue please.", "Du kannst weitermachen."] {
+            assert!(is_clear_resume(text), "{text}");
+        }
+        for text in ["Und weiter?", "Weiter?", "Go on.", "Keep going!", "Carry on", "Scroll weiter nach unten.", ""] {
+            assert!(!is_clear_resume(text), "{text}");
         }
     }
 

@@ -227,6 +227,11 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_session_used(&self) -> bool {
+        !self.daemon.usage.lock().unwrap().users.is_empty()
+    }
+
     /// Die Verbindung ist getrennt. Aktionen, die noch laufen, halten die Sitzung nicht offen.
     pub fn leave(&self) {
         let mut usage = self.daemon.usage.lock().unwrap();
