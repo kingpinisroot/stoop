@@ -216,7 +216,12 @@ fn command(app: &App) -> View<'_> {
     };
     let (normal, hovered, color) = if message.is_some() { (ACCENT, TEXT, BASE) } else { (SURFACE, SURFACE, MUTED) };
     let send = button(icon.view(20.0, color)).padding(12).style(theme::fill(normal, hovered, color, 12.0)).on_press_maybe(message);
-    row![field, send].spacing(8).align_y(Alignment::Center).into()
+    // Einen fremden Lauf kann stoop nur beenden.
+    let pause = (app.run.is_some() || app.paused).then(|| {
+        let icon = if app.paused { Icon::Play } else { Icon::Pause };
+        button(icon.view(20.0, TEXT)).padding(12).style(theme::fill(RAISED, HOVER, TEXT, 12.0)).on_press(Message::Pause(!app.paused))
+    });
+    row![field, pause, send].spacing(8).align_y(Alignment::Center).into()
 }
 
 /// Bleibt immer an derselben Stelle, damit man ihn blind findet.

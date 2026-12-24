@@ -42,6 +42,7 @@ pub enum Phase {
     Thinking,
     Acting,
     Asking,
+    Paused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -69,38 +70,49 @@ pub enum Event {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stop {
-    No,
-    Soft,
-    Hard,
+enum Wish {
+    Run,
+    /// Zwischen zwei Eingaben ruhen
+    Rest,
+    Cancel,
+    Kill,
 }
 
 /// Hält den Agenten an. Fällt der Griff weg, endet der Agent ebenfalls.
 #[derive(Debug)]
-pub struct Handle(watch::Sender<Stop>);
+pub struct Handle(watch::Sender<Wish>);
 
 impl Handle {
+    /// Nach einem Abbruch gibt es kein Zurück.
+    fn wish(&self, wish: Wish) {
+        self.0.send_if_modified(|now| !matches!(now, Wish::Cancel | Wish::Kill) && std::mem::replace(now, wish) != wish);
+    }
+
+    pub fn rest(&self, on: bool) {
+        self.wish(if on { Wish::Rest } else { Wish::Run });
+    }
+
     pub fn cancel(&self) {
-        self.0.send_if_modified(|stop| *stop == Stop::No && std::mem::replace(stop, Stop::Soft) == Stop::No);
+        self.wish(Wish::Cancel);
     }
 
     /// Beendet den Prozess, ohne ihm Zeit zu lassen.
     pub fn kill(&self) {
-        self.0.send_replace(Stop::Hard);
+        self.0.send_replace(Wish::Kill);
     }
 }
 
 /// Der Strom endet immer mit genau einem [`Event::End`].
 pub fn start(job: Job) -> (Handle, impl Stream<Item = Event> + Send + 'static) {
-    let (stop, stopped) = watch::channel(Stop::No);
+    let (wish, wishes) = watch::channel(Wish::Run);
     let stream = iced::stream::channel(64, async move |mut out: Sender<Event>| {
-        let end = run(job, stopped, &mut out).await.unwrap_or_else(|text| Event::End { result: Outcome::Error, text });
+        let end = run(job, wishes, &mut out).await.unwrap_or_else(|text| Event::End { result: Outcome::Error, text });
         let _ = out.send(end).await;
     });
-    (Handle(stop), stream)
+    (Handle(wish), stream)
 }
 
-async fn run(job: Job, mut stopped: watch::Receiver<Stop>, out: &mut Sender<Event>) -> Result<Event, String> {
+async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event>) -> Result<Event, String> {
     let (program, args) = command();
     let mut child = Command::new(&program)
         .args(args)
@@ -143,15 +155,23 @@ async fn run(job: Job, mut stopped: watch::Receiver<Stop>, out: &mut Sender<Even
                 },
                 _ => break,
             },
-            changed = stopped.changed(), if connected => {
+            changed = wishes.changed(), if connected => {
                 connected = changed.is_ok();
-                if *stopped.borrow() == Stop::Hard {
-                    let _ = child.kill().await;
-                    return Ok(cancelled());
-                }
+                let wish = *wishes.borrow_and_update();
+                let line: &[u8] = match wish {
+                    Wish::Kill => {
+                        let _ = child.kill().await;
+                        return Ok(cancelled());
+                    }
+                    // Fällt der Griff weg, endet der Lauf auch.
+                    _ if !connected => b"cancel\n",
+                    Wish::Cancel => b"cancel\n",
+                    Wish::Rest => b"pause\n",
+                    Wish::Run => b"resume\n",
+                };
                 if deadline.is_none() {
-                    deadline = Some(Instant::now() + GRACE);
-                    let _ = stdin.write_all(b"cancel\n").await;
+                    deadline = line.starts_with(b"cancel").then(|| Instant::now() + GRACE);
+                    let _ = stdin.write_all(line).await;
                 }
             }
             _ = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {
@@ -240,6 +260,21 @@ mod tests {
         );
         let (seen, took) = run(&polite, Handle::cancel).await;
         assert_eq!((seen.last(), took < GRACE), (Some(&end(Outcome::Cancelled, "x")), true));
+        // Pause und Weiter gehen durch, ein Abbruch danach auch.
+        let resting = format!(
+            "read -r job; {phase}; read -r a; read -r b; read -r c; echo \"{{\\\"type\\\":\\\"end\\\",\\\"result\\\":\\\"cancelled\\\",\\\"text\\\":\\\"$a $b $c\\\"}}\""
+        );
+        let (seen, _) = run(&resting, |handle| {
+            let handle = Handle(handle.0.clone());
+            std::thread::spawn(move || {
+                for step in [|h: &Handle| h.rest(true), |h: &Handle| h.rest(false), Handle::cancel, |h: &Handle| h.rest(true)] {
+                    step(&handle);
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            });
+        })
+        .await;
+        assert_eq!(seen.last(), Some(&end(Outcome::Cancelled, "pause resume cancel")));
         let deaf = format!("{phase}; exec sleep 20");
         let (seen, took) = run(&deaf, Handle::cancel).await;
         assert_eq!((seen.last(), took < GRACE * 2), (Some(&end(Outcome::Cancelled, "Cancelled.")), true));

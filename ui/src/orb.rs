@@ -29,6 +29,7 @@ pub enum Mood {
     Thinking,
     Acting,
     Asking,
+    Paused,
     Speaking,
     Locked,
 }
@@ -42,6 +43,7 @@ impl Mood {
             Self::Thinking => (Color::from_rgb8(0x9B, 0xA6, 0xFF), Color::from_rgb8(0x4A, 0x3C, 0xC8)),
             Self::Acting => (Color::from_rgb8(0xE2, 0x9B, 0xFF), Color::from_rgb8(0x8A, 0x3F, 0xD6)),
             Self::Asking => (AMBER, Color::from_rgb8(0xA8, 0x66, 0x1E)),
+            Self::Paused => (MUTED, DEEP),
             Self::Locked => (Color::from_rgb8(0xF0, 0x6A, 0x6E), DANGER),
         }
     }
@@ -50,7 +52,7 @@ impl Mood {
     fn glow(self) -> f32 {
         match self {
             Self::Offline => 0.0,
-            Self::Idle => 0.45,
+            Self::Idle | Self::Paused => 0.45,
             Self::Locked => 0.6,
             _ => 1.0,
         }
@@ -62,13 +64,14 @@ impl Mood {
             Self::Thinking => Icon::Dots,
             Self::Acting => Icon::Pointer,
             Self::Asking => Icon::Question,
+            Self::Paused => Icon::Pause,
             Self::Speaking => Icon::Wave,
             Self::Locked => Icon::Lock,
         }
     }
 
     fn moves(self) -> bool {
-        !matches!(self, Self::Offline | Self::Idle | Self::Locked)
+        !matches!(self, Self::Offline | Self::Idle | Self::Paused | Self::Locked)
     }
 }
 
@@ -260,6 +263,8 @@ pub enum Icon {
     Lock,
     Send,
     Stop,
+    Pause,
+    Play,
     Minimize,
     Close,
 }
@@ -330,6 +335,19 @@ impl Icon {
                 lines(frame, &[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)]);
             }
             Self::Stop => frame.fill(&square(6.0, 6.0, 12.0, 12.0, 2.5), color),
+            Self::Pause => {
+                frame.fill(&square(6.0, 5.0, 4.0, 14.0, 1.5), color);
+                frame.fill(&square(14.0, 5.0, 4.0, 14.0, 1.5), color);
+            }
+            Self::Play => {
+                let path = Path::new(|path| {
+                    path.move_to(at(8.0, 5.5));
+                    [(18.5, 12.0), (8.0, 18.5)].iter().for_each(|&(x, y)| path.line_to(at(x, y)));
+                    path.close();
+                });
+                frame.fill(&path, color);
+                frame.stroke(&path, stroke);
+            }
             Self::Minimize => lines(frame, &[(6.0, 12.0), (18.0, 12.0)]),
             Self::Close => {
                 lines(frame, &[(7.0, 7.0), (17.0, 17.0)]);
@@ -379,7 +397,7 @@ mod tests {
 
     #[test]
     fn stands_still_when_nothing_happens() {
-        for mood in [Mood::Idle, Mood::Offline, Mood::Locked] {
+        for mood in [Mood::Idle, Mood::Offline, Mood::Paused, Mood::Locked] {
             let mut orb = Orb::default();
             orb.show(mood);
             let ticks = (0..200).take_while(|_| orb.is_moving().then(|| orb.tick(0.033)).is_some()).count();

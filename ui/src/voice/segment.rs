@@ -4,15 +4,14 @@ use std::collections::VecDeque;
 
 /// Ein Rahmen der VAD, 32 ms.
 pub const FRAME: usize = 512;
-/// So viel Ton vor dem erkannten Anfang gehört noch dazu, sonst fehlt der erste Laut.
-const BEFORE: usize = 12;
-/// Drei Rahmen Sprache in Folge sind ein Anfang, 0,7 Sekunden Stille ein Ende.
+/// So viel Ton vor dem erkannten Anfang gehört noch dazu, sonst fehlt der erste Laut (eine halbe Sekunde).
+pub const BEFORE: usize = 16;
+/// Drei Rahmen Sprache in Folge sind ein Anfang.
 const START: usize = 3;
-const SILENCE: usize = 22;
 /// Ein kurzes Wort hat etwa zehn Rahmen Sprache, ein Klopfen weniger als fünf.
 const SHORTEST: usize = 5;
-/// 30 Sekunden
-const LONGEST: usize = 940;
+/// 60 Sekunden, wie bei der Sprechtaste
+const LONGEST: usize = 1875;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
@@ -24,6 +23,7 @@ pub enum Edge {
 
 #[derive(Default)]
 pub struct Segmenter {
+    /// Der letzte Ton, solange niemand spricht
     before: VecDeque<f32>,
     /// Der laufende Satz samt Vorlauf
     pub speech: Vec<f32>,
@@ -36,8 +36,8 @@ pub struct Segmenter {
 }
 
 impl Segmenter {
-    /// `probability` ist die Wahrscheinlichkeit für Sprache in diesem Rahmen.
-    pub fn push(&mut self, frame: &[f32], probability: f32) -> Option<Edge> {
+    /// `probability` ist die Wahrscheinlichkeit für Sprache in diesem Rahmen. Nach `patience` stillen ist der Satz zu Ende.
+    pub fn push(&mut self, frame: &[f32], probability: f32, patience: usize) -> Option<Edge> {
         if !self.active {
             self.before.extend(frame);
             let excess = self.before.len().saturating_sub(BEFORE * FRAME);
@@ -58,11 +58,14 @@ impl Segmenter {
         } else {
             self.silent += 1;
         }
-        if self.silent < SILENCE && self.speech.len() < LONGEST * FRAME {
+        if self.silent < patience && self.speech.len() < LONGEST * FRAME {
             return None;
         }
         let voiced = std::mem::take(&mut self.voiced);
         self.active = false;
+        // Die Stille am Ende ist schon der Vorlauf des nächsten Satzes. Wer gleich weiterspricht, verlöre sonst den Anfang.
+        let quiet = self.silent.min(BEFORE) * FRAME;
+        self.before = self.speech[self.speech.len() - quiet..].iter().copied().collect();
         Some(if voiced < SHORTEST { Edge::Noise } else { Edge::End })
     }
 
@@ -76,6 +79,12 @@ impl Segmenter {
         (self.speech.len() / FRAME).saturating_sub(self.silent + self.lead)
     }
 
+    /// Der Ton bis jetzt, höchstens eine halbe Sekunde.
+    pub fn recent(&self) -> Vec<f32> {
+        let end = &self.speech[self.speech.len().saturating_sub(BEFORE * FRAME)..];
+        if self.active { end.into() } else { self.before.iter().copied().collect() }
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -85,8 +94,10 @@ impl Segmenter {
 mod tests {
     use super::*;
 
+    const SILENCE: usize = 22;
+
     fn feed(segmenter: &mut Segmenter, count: usize, probability: f32) -> Vec<Edge> {
-        (0..count).filter_map(|_| segmenter.push(&[probability; FRAME], probability)).collect()
+        (0..count).filter_map(|_| segmenter.push(&[probability; FRAME], probability, SILENCE)).collect()
     }
 
     #[test]
@@ -105,12 +116,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_right_after_another_keeps_its_beginning() {
+        let mut s = Segmenter::default();
+        feed(&mut s, 30, 0.9);
+        assert_eq!(feed(&mut s, SILENCE, 0.1), [Edge::End]);
+        assert_eq!((s.recent().len(), s.recent()[0]), (BEFORE * FRAME, 0.1));
+        assert_eq!(feed(&mut s, START, 0.9), [Edge::Start]);
+        // Kein Laut des vorigen Satzes, aber die ganze Stille davor
+        assert_eq!(s.speech.len(), BEFORE * FRAME);
+        assert_eq!((s.speech[0], s.spoken()), (0.1, 3));
+    }
+
+    #[test]
     fn ignores_noise_and_limits_length() {
         let mut s = Segmenter::default();
         assert_eq!(feed(&mut s, 2, 0.9), []);
         assert_eq!(feed(&mut s, 5, 0.1), []);
         assert_eq!(feed(&mut s, 4, 0.9), [Edge::Start]);
         assert_eq!(feed(&mut s, SILENCE, 0.1), [Edge::Noise]);
-        assert_eq!(feed(&mut s, LONGEST, 0.9), [Edge::Start, Edge::End]);
+        assert_eq!(feed(&mut s, LONGEST - BEFORE + START, 0.9), [Edge::Start, Edge::End]);
     }
 }

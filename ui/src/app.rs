@@ -1,7 +1,7 @@
 //! Zustand und Ablauf des Control Centers.
 
 use std::{
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -30,7 +30,7 @@ use crate::{
     voice::{
         self, Busy, Voice, speak,
         stt::{Backend, Place},
-        words::{self, Meaning},
+        words,
     },
 };
 
@@ -58,6 +58,9 @@ pub enum Message {
     Talk(bool),
     /// Maustaste oder Fokus losgelassen, egal wo
     Release,
+    /// Das Fenster hat den Tastaturfokus bekommen oder verloren.
+    Focus(bool),
+    Pause(bool),
     Cancel,
     Kill,
     Unlock,
@@ -97,6 +100,8 @@ pub struct Run {
     id: u64,
     task: String,
     pub phase: Phase,
+    /// Ob der Agent gerade ruhen soll
+    resting: bool,
     handle: agent::Handle,
 }
 
@@ -151,7 +156,16 @@ pub struct App {
     busy: Busy,
     pressed: bool,
     recording: bool,
+    /// Hands-free: Der Name ist gefallen.
     hearing: bool,
+    /// Die Erkennung rechnet noch, ob das ein „Stopp“ war.
+    late: bool,
+    /// Du hast den Lauf angehalten, oder ohne Lauf das Zuhören. Weiter geht es erst, wenn du es sagst.
+    pub paused: bool,
+    /// Das Fenster hat den Fokus.
+    focused: bool,
+    /// Es hat sich für einen Lauf selbst minimiert.
+    hidden: bool,
     loading: bool,
     /// Die Aufnahme ist zu Ende, der Text noch nicht da.
     decoding: bool,
@@ -234,6 +248,10 @@ impl App {
             pressed: false,
             recording: false,
             hearing: false,
+            late: false,
+            paused: false,
+            focused: false,
+            hidden: false,
             loading: false,
             decoding: false,
             speaking: None,
@@ -244,21 +262,35 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let clock = if self.orb.is_moving() { time::every(Duration::from_millis(33)).map(Message::Tick) } else { Subscription::none() };
+        let clock = if self.orb.is_moving() && !self.hidden {
+            time::every(Duration::from_millis(33)).map(Message::Tick)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([iced::event::listen_with(input), window::close_requests().map(|_| Message::Close), clock])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.react(message);
+        // Solange du mit stoop sprichst, tut der Agent nichts. Was du sagst, könnte ihn ja anhalten.
+        let rest = self.paused || self.late || self.is_heard();
+        if let Some(run) = &mut self.run
+            && run.resting != rest
+        {
+            run.resting = rest;
+            run.handle.rest(rest);
+        }
         self.orb.show(self.mood());
         if !self.orb.is_moving() {
             self.last_tick = None;
         }
         let busy = match &self.run {
             Some(run) if run.phase == Phase::Asking => Busy::Asking,
+            Some(_) if self.paused => Busy::Paused,
             Some(_) => Busy::Agent,
             None if self.foreign => Busy::Agent,
             None if self.speaking.is_some() => Busy::Speaking,
+            None if self.paused => Busy::Paused,
             None => Busy::No,
         };
         if busy != self.busy {
@@ -305,8 +337,18 @@ impl App {
             Message::Spoken => self.speaking = None,
             Message::Talk(true) => return self.press(),
             Message::Talk(false) | Message::Release => self.release(),
+            Message::Focus(on) => {
+                self.focused = on;
+                if on {
+                    self.hidden = false;
+                } else {
+                    self.release();
+                }
+            }
+            Message::Pause(on) => self.pause(on),
             Message::Cancel => {
                 self.note = None;
+                self.forget();
                 return self.cancel();
             }
             Message::Kill => return self.kill(),
@@ -460,7 +502,19 @@ impl App {
         self.pending = None;
         self.voice.off();
         self.hush();
-        (self.hands_free, self.pressed, self.recording, self.hearing, self.decoding) = (false, false, false, false, false);
+        (self.hands_free, self.pressed, self.recording, self.paused) = (false, false, false, false);
+        (self.hearing, self.late, self.decoding) = (false, false, false);
+    }
+
+    /// Verwirft, was gerade gesagt wird. Nach einem Abbruch darf daraus kein neuer Auftrag mehr werden.
+    fn forget(&mut self) {
+        self.voice.forget();
+        (self.hearing, self.late, self.decoding, self.paused) = (false, false, false, false);
+    }
+
+    /// Ob du gerade mit stoop sprichst oder es das Gesagte noch versteht.
+    fn is_heard(&self) -> bool {
+        self.pressed || self.recording || self.decoding || self.hearing
     }
 
     // Agent
@@ -491,16 +545,35 @@ impl App {
             return Task::none();
         }
         self.runs += 1;
+        self.paused = false;
         let (id, task) = (self.runs, job.task.clone());
         let (handle, events) = agent::start(job);
-        self.run = Some(Run { id, task, phase: Phase::Thinking, handle });
-        Task::run(events, move |event| Message::Agent(id, event))
+        self.run = Some(Run { id, task, phase: Phase::Thinking, resting: false, handle });
+        let events = Task::run(events, move |event| Message::Agent(id, event));
+        if !self.focused {
+            return events;
+        }
+        // Dann gibt GNOME den Fokus dem Fenster darunter. Dort will der Agent tippen.
+        self.hidden = true;
+        Task::batch([window::latest().and_then(|id| window::minimize(id, true)), events])
+    }
+
+    fn pause(&mut self, on: bool) {
+        self.note = match (on, self.run.is_some() || self.hands_free) {
+            (true, false) => Some("There is nothing to pause.".into()),
+            (false, _) if !self.paused => Some("There is nothing to go on with.".into()),
+            _ => {
+                self.paused = on;
+                None
+            }
+        };
     }
 
     /// Hält an, was gerade läuft: den eigenen Agenten, einen fremden oder die Sprachausgabe.
     fn cancel(&mut self) -> Task<Message> {
         self.hush();
         self.pending = None;
+        self.paused = false;
         if let Some(run) = self.run.take() {
             run.handle.cancel();
             self.remember(run.task, "Interrupted by the user before it was finished.");
@@ -533,8 +606,13 @@ impl App {
             }
             agent::Event::End { result, text } => {
                 self.note = None;
+                self.paused = false;
                 if let Some(run) = self.run.take() {
                     self.remember(run.task, &text);
+                }
+                // Selbst wieder aufklappen kann sich ein Fenster unter Wayland nicht. Ein Klick auf die Nachricht tut es.
+                if self.hidden {
+                    notify(&text);
                 }
                 if result != Outcome::Killed {
                     self.line(if result == Outcome::Error { Kind::Failure } else { Kind::Answer }, &text);
@@ -582,10 +660,13 @@ impl App {
             return Task::none();
         }
         self.note = None;
-        (self.pressed, self.recording, self.decoding) = (true, true, false);
-        self.voice.talk(true);
-        // Wer die Sprechtaste drückt, will jetzt das Wort.
-        self.cancel()
+        self.decoding = false;
+        self.pressed = true;
+        // „Listening“ erscheint erst, wenn wirklich Ton kommt. Was vorher gesagt wird, hört niemand.
+        self.recording = self.voice.talk(true);
+        self.hush();
+        // Der eigene Agent ruht, bis klar ist, was du willst. Einen fremden kann stoop nur anhalten.
+        if self.foreign { self.cancel() } else { Task::none() }
     }
 
     fn release(&mut self) {
@@ -620,13 +701,20 @@ impl App {
     fn heard(&mut self, event: voice::Event) -> Task<Message> {
         use voice::Event;
         match event {
+            Event::Live => self.recording = self.pressed,
             Event::Level(level) => self.orb.hear(level),
-            Event::Hearing(on) => self.hearing = on,
+            Event::Hearing(on) => {
+                self.hearing = on;
+                if on {
+                    self.hush();
+                }
+            }
+            Event::Late(on) => self.late = on,
             Event::Loading(on) => self.loading = on,
-            Event::TalkOver => {
+            Event::TalkOver(more) => {
                 self.voice.talk_over();
                 self.recording = self.pressed;
-                self.decoding = !self.pressed;
+                self.decoding = more;
             }
             Event::NotUnderstood => {
                 self.decoding = false;
@@ -637,30 +725,31 @@ impl App {
                 self.voice.off();
                 // Wer sich auf ein gesprochenes „Stopp“ verlässt, soll keinen Agenten haben, der es nicht mehr hört.
                 let task = if self.hands_free { self.cancel() } else { Task::none() };
-                (self.hands_free, self.pressed, self.recording, self.hearing, self.decoding) = (false, false, false, false, false);
+                (self.hands_free, self.pressed, self.recording, self.paused) = (false, false, false, false);
+                (self.hearing, self.late, self.decoding) = (false, false, false);
                 self.note = Some(why);
                 return task;
             }
+            // Ab hier ist das Gesagte verstanden. Kill und Unlock gehen nur mit der Hand.
+            Event::Interrupt(_) | Event::Heard(_) if self.is_down() => {}
             Event::Interrupt(text) => {
+                (self.decoding, self.hearing) = (false, false);
+                let runs = self.run.is_some() || self.foreign || self.pending.is_some() || self.speaking.is_some();
                 let task = self.cancel();
-                self.note = Some(match text.as_str() {
-                    "" => "Stopped, because someone spoke.".into(),
-                    text => format!("Stopped, because you said “{}”.", short(text)),
+                self.note = Some(match words::is_stop(&text) {
+                    _ if runs => format!("Stopped, because you said “{}”.", short(&text)),
+                    true => format!("You said “{}”, so nothing was started.", short(&text)),
+                    false => format!("I heard “{}”. Say a whole sentence to start a task.", short(&text)),
                 });
                 return task;
             }
-            Event::Brief(text) => self.note = Some(too_short(&text)),
+            Event::Pause | Event::Resume => {
+                (self.decoding, self.hearing) = (false, false);
+                self.pause(event == Event::Pause);
+            }
             Event::Heard(text) => {
-                self.decoding = false;
-                // Kill und Unlock gehen nur mit der Hand.
-                if self.is_down() {
-                    return Task::none();
-                }
-                match words::meaning(&text) {
-                    _ if words::is_stop(&text) => self.note = Some(format!("You said “{}”, so nothing was started.", short(&text))),
-                    Meaning::Command => return self.begin(text),
-                    _ => self.note = Some(too_short(&text)),
-                }
+                (self.decoding, self.hearing) = (false, false);
+                return self.begin(text);
             }
         }
         Task::none()
@@ -715,10 +804,11 @@ impl App {
         }
         match &self.run {
             _ if self.stoopd.is_none() => Mood::Offline,
+            Some(run) if run.phase == Phase::Asking => Mood::Asking,
+            _ if self.paused => Mood::Paused,
             Some(run) => match run.phase {
-                Phase::Looking | Phase::Thinking => Mood::Thinking,
                 Phase::Acting => Mood::Acting,
-                Phase::Asking => Mood::Asking,
+                _ => Mood::Thinking,
             },
             None if self.decoding || self.loading || self.pending.is_some() => Mood::Thinking,
             None if self.foreign => Mood::Acting,
@@ -737,6 +827,7 @@ impl App {
             Mood::Acting if self.foreign => "Another agent is acting",
             Mood::Acting => "Acting",
             Mood::Asking => "Waiting for you",
+            Mood::Paused => "Paused",
             Mood::Speaking => "Speaking",
             Mood::Locked if self.is_killed() => "Locked",
             Mood::Locked => "Stopping",
@@ -751,16 +842,18 @@ impl App {
         match self.mood() {
             Mood::Offline => "Starting stoopd".into(),
             Mood::Idle if self.hands_free => match (cloud, self.access) {
-                (Some(backend), _) => format!("Always listening. Everything you say goes to {backend}."),
-                (None, Access::Full) => "Always listening. What it hears runs without asking.".into(),
-                (None, Access::Safe) => "Always listening. Just say what to do.".into(),
+                (Some(backend), _) => format!("Say “Stoop” and what to do. All you say goes to {backend}."),
+                (None, Access::Full) => "Say “Stoop” and what to do. It runs without asking.".into(),
+                (None, Access::Safe) => "Say “Stoop” and what to do".into(),
             },
             Mood::Idle => "Hold the orb or Space and speak".into(),
             Mood::Listening if self.pressed => "Let go when you are done".into(),
+            Mood::Paused if self.hands_free => "Say “continue” or “Stoop” to go on".into(),
+            Mood::Paused => "The desktop is yours until you go on".into(),
             Mood::Thinking if self.loading => "This takes up to half a minute the first time".into(),
             Mood::Thinking if self.run.is_none() => String::new(),
-            Mood::Thinking | Mood::Acting if self.hands_free => "Say “stop” or press Esc to cancel".into(),
-            Mood::Thinking | Mood::Acting => "Press Esc to cancel, or hold Space to interrupt".into(),
+            Mood::Thinking | Mood::Acting if self.hands_free => "Say “stop” or “pause”, or press Esc to cancel".into(),
+            Mood::Thinking | Mood::Acting => "Press Esc to cancel, or hold Space to speak".into(),
             Mood::Asking => "Choose Allow or Deny in the GNOME notification".into(),
             Mood::Speaking if self.hands_free => "Say “stop” or press Esc for silence".into(),
             Mood::Speaking => "Press Esc for silence".into(),
@@ -786,8 +879,22 @@ fn spawn_or_drop(stoopd: Arc<Stoopd>) -> std::io::Result<std::thread::JoinHandle
     std::thread::Builder::new().spawn(move || drop(stoopd))
 }
 
-fn too_short(text: &str) -> String {
-    format!("I heard “{}”. Say a whole sentence to start a task.", short(text))
+/// Zeigt ein Ergebnis als GNOME-Nachricht. Mit `desktop-entry` öffnet ein Klick darauf wieder das Fenster.
+fn notify(text: &str) {
+    let quoted = |text: &str| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', " "));
+    // GNOME liest den Text als Markup.
+    let plain = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let hints = format!("{{'desktop-entry': <'{}'>}}", crate::launcher::ID);
+    let sent = Command::new("gdbus")
+        .args(["call", "--session", "--timeout=5", "--dest=org.freedesktop.Notifications", "--object-path=/org/freedesktop/Notifications"])
+        .args(["--method=org.freedesktop.Notifications.Notify", "'stoop'", "0", "''", "'stoop'", &quoted(&plain), "[]", &hints, "-1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = sent {
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 /// Gehörtes für einen Hinweis: ohne Satzzeichen am Ende, und von langen Sätzen nur das Ende, darin steckt das „Stopp“.
@@ -806,7 +913,9 @@ fn input(event: Event, handled: Handled, _: window::Id) -> Option<Message> {
             _ => None,
         },
         Event::Keyboard(keyboard::Event::KeyReleased { key: Key::Named(Named::Space), .. }) => Some(Message::Talk(false)),
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Window(window::Event::Unfocused) => Some(Message::Release),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::Release),
+        Event::Window(window::Event::Focused) => Some(Message::Focus(true)),
+        Event::Window(window::Event::Unfocused) => Some(Message::Focus(false)),
         _ => None,
     }
 }
@@ -931,11 +1040,73 @@ mod tests {
         let _ = app.update(Message::Voice(voice::Event::Interrupt("Stopp".into())));
         assert_eq!(daemon.method(), "safety.cancel");
         let _ = app.update(Message::Cancelled);
-        for text in ["Stopp", "Shop", "Ja bitte", "Open the calculator. Stop it!"] {
-            say(&mut app, text);
-            assert!(app.run.is_none(), "{text}");
+        for text in ["Stopp", "Shop", "Open the calculator. Stop it!"] {
+            let _ = app.update(Message::Voice(voice::Event::Interrupt(text.into())));
+            assert!(app.run.is_none() && app.note.is_some(), "{text}");
         }
         assert!(daemon.is_silent());
+    }
+
+    fn voice(app: &mut App, event: voice::Event) {
+        let _ = app.update(Message::Voice(event));
+    }
+
+    #[test]
+    fn the_agent_rests_while_you_speak_and_while_paused() {
+        use voice::Event;
+        let (mut app, mut daemon) = app();
+        start(&mut app, "Open the calculator");
+        let resting = |app: &App| app.run.as_ref().unwrap().resting;
+        assert!(!resting(&app));
+        // „Stoop …“, und dann kommt nichts Brauchbares
+        voice(&mut app, Event::Hearing(true));
+        assert!(resting(&app) && app.mood() == Mood::Listening);
+        voice(&mut app, Event::Hearing(false));
+        assert!(!resting(&app));
+        voice(&mut app, Event::Late(true));
+        assert!(resting(&app));
+        voice(&mut app, Event::Late(false));
+
+        voice(&mut app, Event::Hearing(true));
+        voice(&mut app, Event::Pause);
+        voice(&mut app, Event::Hearing(false));
+        assert!(resting(&app) && app.mood() == Mood::Paused && app.busy == Busy::Paused);
+        voice(&mut app, Event::Resume);
+        assert!(!resting(&app) && app.busy == Busy::Agent);
+        let _ = app.update(Message::Pause(true));
+        assert!(resting(&app));
+        // Ein neuer Auftrag ersetzt den ruhenden und ruht selbst nicht.
+        say(&mut app, "open Firefox");
+        assert_eq!(daemon.method(), "safety.cancel");
+        let _ = app.update(Message::Cancelled);
+        assert!(!resting(&app) && !app.paused);
+        assert!(daemon.is_silent());
+    }
+
+    #[test]
+    fn only_a_run_or_listening_can_be_paused() {
+        let (mut app, _daemon) = app();
+        voice(&mut app, voice::Event::Pause);
+        assert!(!app.paused && app.note.is_some());
+        app.hands_free = true;
+        voice(&mut app, voice::Event::Pause);
+        assert!(app.paused && app.mood() == Mood::Paused && app.busy == Busy::Paused && !app.is_locked());
+        say(&mut app, "open Firefox");
+        assert!(!app.paused && app.run.is_some());
+    }
+
+    #[test]
+    fn the_window_steps_aside_only_when_it_has_the_focus() {
+        for focused in [true, false] {
+            let (mut app, _daemon) = app();
+            let _ = app.update(Message::Focus(focused));
+            start(&mut app, "Open the calculator");
+            assert_eq!(app.hidden, focused);
+            // Ohne Zuschauer dreht sich auch kein Orb.
+            let _ = app.update(Message::Focus(false));
+            let _ = app.update(Message::Focus(true));
+            assert!(!app.hidden);
+        }
     }
 
     #[test]

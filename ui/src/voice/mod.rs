@@ -1,7 +1,8 @@
 //! Sprachsteuerung: Mikrofon, Sprecherkennung und Spracherkennung in eigenen Threads.
 //!
-//! Ein laufender Agent wartet nie auf das Ende eines Satzes. Schon während jemand spricht, schaut die Erkennung
-//! mehrmals je Sekunde auf das bisher Gesagte und meldet [`Event::Interrupt`], sobald es kein Geräusch mehr ist.
+//! Hands-free gilt nur, was mit dem Namen „Stoop“ beginnt. Ein laufender Agent wartet dabei nie auf das Ende eines
+//! Satzes: Schon während jemand spricht, schaut die Erkennung mehrmals je Sekunde auf das bisher Gesagte und meldet
+//! ein „Stopp“ sofort, auch ohne den Namen davor.
 
 pub mod mic;
 pub mod segment;
@@ -12,7 +13,7 @@ pub mod words;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -25,7 +26,7 @@ use crate::settings::Language;
 use mic::{Mic, PATIENCE, RATE};
 use segment::{Edge, FRAME, Segmenter};
 use stt::{Backend, Transcriber};
-use words::{Meaning, meaning};
+use words::{Meaning, after_name, meaning};
 
 /// Nach dem Loslassen der Sprechtaste gehört noch so viel Ton dazu, sonst fehlt die letzte Silbe.
 const TAIL: usize = RATE as usize / 5;
@@ -33,16 +34,32 @@ const TAIL: usize = RATE as usize / 5;
 const SHORTEST: usize = RATE as usize * 2 / 5;
 /// So lange hält die Sprechtaste höchstens.
 const LONGEST: usize = RATE as usize * 60;
-/// Bei einer Rückfrage zählt ein einzelnes Wort erst nach so vielen stillen Rahmen (0,2 Sekunden).
+/// Beginnt der Ton mitten im Laut, verschluckt die Erkennung das erste Wort. Mit so viel Stille davor seltener.
+const LEAD: usize = RATE as usize * 3 / 10;
+/// Der Name steht am Anfang. Weiter als 2,5 Sekunden schaut niemand danach.
+const WINDOW: usize = 78 * FRAME;
+/// So oft lohnt sich der Blick danach, solange nichts läuft, das jemand anhalten könnte.
+const CALM: Duration = Duration::from_millis(500);
+/// Ein Satz, der jemand anderem gilt, ist nach 0,3 Sekunden Stille vorbei. Der nächste könnte mit dem Namen beginnen.
+const APART: usize = 10;
+/// Ein Auftrag darf kleine Pausen haben. Nach 0,6 Sekunden steht fest, ob er mitten im Satz hängt.
+const CHECK: usize = 18;
+const PATIENT: usize = 28;
+const UNFINISHED: usize = 60;
+/// Nach dem Namen allein ist so lange Zeit für den Auftrag (8 Sekunden).
+const ATTENTIVE: usize = 250;
+/// Ein einzelnes Wort ohne den Namen zählt nur, wenn es für sich steht: so viele stille Rahmen davor …
+const ALONE: usize = 22;
+/// … und so viele danach.
 const PAUSE: usize = 6;
-/// Hands-free ist alles, was kürzer dauert (0,7 Sekunden), höchstens ein „Stopp“ und nie ein Auftrag.
+/// Was höchstens so lange dauert (0,7 Sekunden), kann ein verhörtes „Stopp“ sein.
 const BRIEF: usize = 22;
-/// So lange darf ein Blick auf den Satz rechnen. Danach hält der Agent an, ohne auf die Erkennung zu warten.
+/// So lange darf ein Blick auf den Satz rechnen. Danach hält der Agent inne, ohne auf die Erkennung zu warten.
 const LATE: Duration = Duration::from_secs(1);
 /// Danach gibt ein unbenutztes Modell seinen Speicher frei.
 const UNLOAD: Duration = Duration::from_secs(300);
 
-/// Was gerade passiert und wen Sprache deshalb unterbricht.
+/// Was gerade passiert. Davon hängt ab, welche Wörter ohne den Namen zählen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Busy {
     #[default]
@@ -50,25 +67,31 @@ pub enum Busy {
     Agent,
     /// Der Agent wartet auf den Klick bei einer Rückfrage.
     Asking,
+    /// Alles ruht, bis jemand „Weiter“ sagt.
+    Paused,
     /// Das Mikrofon hört die eigene Sprachausgabe mit.
     Speaking,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// Lautstärke von 0 bis 1, nur solange jemand spricht
+    /// Das Mikrofon liefert Ton.
+    Live,
+    /// Lautstärke von 0 bis 1, nur solange jemand mit stoop spricht
     Level(f32),
-    /// Hands-free: Jemand fängt an oder hört auf zu sprechen.
+    /// Hands-free: Der Name ist gefallen, oder der Satz danach ist zu Ende.
     Hearing(bool),
+    /// Die Erkennung kommt nicht nach. Bis klar ist, ob das ein „Stopp“ war, soll der Agent ruhen.
+    Late(bool),
     Loading(bool),
-    /// Sofort anhalten. Der Text ist leer, wenn die Erkennung noch rechnet. Ein neuer Auftrag folgt als [`Event::Heard`].
+    /// Sofort anhalten. Was danach noch gesagt wird, gehört nicht mehr dazu.
     Interrupt(String),
-    /// Ein fertiger Satz
+    Pause,
+    Resume,
+    /// Ein fertiger Auftrag, ohne den Namen
     Heard(String),
-    /// Zu kurz gesprochen für einen Auftrag. Oft ist das ein verhörtes „Stopp“.
-    Brief(String),
-    /// Die Aufnahme mit der Sprechtaste ist im Kasten.
-    TalkOver,
+    /// Die Aufnahme mit der Sprechtaste ist im Kasten. Ob noch eine Antwort der Erkennung folgt, steht dabei.
+    TalkOver(bool),
     NotUnderstood,
     /// Jemand hat eine Rückfrage mit „Ja“ beantwortet. Das zählt nicht.
     OnlyClicks,
@@ -83,6 +106,8 @@ enum Input {
     Talk(bool),
     HandsFree(bool),
     Prepare,
+    /// Alles vergessen, was bis hierhin gesagt wurde.
+    Forget,
     Busy(Busy),
     Use(Option<Backend>, Language),
 }
@@ -95,6 +120,8 @@ pub struct Voice {
     mic: Option<Mic>,
     /// Ob gerade die Lautstärke interessiert.
     meter: Arc<AtomicBool>,
+    /// So viele [`Input::Forget`] sind noch unterwegs. Bis dahin zählt nichts Verstandenes.
+    forgetting: Arc<AtomicUsize>,
     pressed: bool,
     hands_free: bool,
 }
@@ -103,12 +130,12 @@ impl Voice {
     pub fn new() -> (Self, UnboundedReceiver<Event>) {
         let (inputs, receiver) = mpsc::channel();
         let (events, stream) = unbounded();
-        let meter = Arc::new(AtomicBool::new(false));
-        let engine = Engine::new(events.clone(), meter.clone());
+        let (meter, forgetting) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let engine = Engine::new(events.clone(), meter.clone(), forgetting.clone());
         if let Err(e) = thread::Builder::new().name("voice".into()).spawn(move || engine.run(&receiver)) {
             eprintln!("No thread for the speech recognition: {e}");
         }
-        (Self { inputs, events, mic: None, meter, pressed: false, hands_free: false }, stream)
+        (Self { inputs, events, mic: None, meter, forgetting, pressed: false, hands_free: false }, stream)
     }
 
     pub fn select(&self, backend: Option<Backend>, language: Language) {
@@ -124,14 +151,23 @@ impl Voice {
         self.send(Input::Busy(busy));
     }
 
-    /// Sprechtaste. Beim Loslassen bleibt das Mikrofon noch bis [`Event::TalkOver`] offen.
-    pub fn talk(&mut self, pressed: bool) {
+    /// Verwirft, was gerade gesagt wird oder noch in der Erkennung steckt. Das Mikrofon bleibt, wie es ist.
+    pub fn forget(&self) {
+        self.forgetting.fetch_add(1, Ordering::Relaxed);
+        self.send(Input::Forget);
+    }
+
+    /// Sprechtaste. Beim Loslassen bleibt das Mikrofon noch bis [`Event::TalkOver`] offen. War es schon vorher offen,
+    /// liefert der Druck `true`. Sonst folgt [`Event::Live`], sobald wirklich Ton kommt.
+    pub fn talk(&mut self, pressed: bool) -> bool {
         self.pressed = pressed;
+        let open = self.mic.is_some();
         if pressed {
             self.meter.store(true, Ordering::Relaxed);
             self.open();
         }
         self.send(Input::Talk(pressed));
+        open
     }
 
     /// Nach [`Event::TalkOver`]. Vielleicht ist die Taste schon wieder gedrückt.
@@ -153,6 +189,7 @@ impl Voice {
         (self.pressed, self.hands_free) = (false, false);
         self.meter.store(false, Ordering::Relaxed);
         self.mic = None;
+        self.forget();
         self.send(Input::HandsFree(false));
     }
 
@@ -195,13 +232,25 @@ fn loudness(power: f32) -> f32 {
 
 struct Talk {
     pcm: Vec<f32>,
+    /// So viel davon ist Vorlauf.
+    lead: usize,
     /// Nach dem Loslassen: bei so vielen Werten ist Schluss.
     end: usize,
+}
+
+/// Wem der laufende Satz gilt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Sentence {
+    #[default]
+    Unknown,
+    Mine,
+    Other,
 }
 
 struct Engine {
     events: UnboundedSender<Event>,
     meter: Arc<AtomicBool>,
+    forgetting: Arc<AtomicUsize>,
     backend: Option<Backend>,
     language: Language,
     speech: Option<Box<dyn Transcriber>>,
@@ -212,8 +261,19 @@ struct Engine {
     segmenter: Segmenter,
     /// Ton, der noch keinen ganzen Rahmen füllt
     rest: Vec<f32>,
-    /// Was der laufende Satz schon unterbrochen hat, und mit wie vielen Wörtern für „Stopp“
-    interrupted: Option<(Busy, usize)>,
+    sentence: Sentence,
+    /// Der laufende Satz hat schon etwas bewirkt.
+    obeyed: bool,
+    /// Der laufende Satz begann nach einer Pause.
+    alone: bool,
+    /// Stille Rahmen seit dem letzten Satz
+    quiet: usize,
+    /// So viele stille Rahmen lang gilt der nächste Satz auch ohne den Namen.
+    attentive: usize,
+    /// Ob [`Event::Hearing`] gerade an ist
+    hearing: bool,
+    /// Der Text des eigenen Satzes bis zu seiner letzten Pause
+    draft: Option<String>,
     /// Länge des Satzes beim letzten Blick darauf
     glanced: usize,
     opened: Option<Instant>,
@@ -225,10 +285,11 @@ struct Engine {
 type Ears = Box<dyn FnMut(&[f32]) -> f32 + Send>;
 
 impl Engine {
-    fn new(events: UnboundedSender<Event>, meter: Arc<AtomicBool>) -> Self {
+    fn new(events: UnboundedSender<Event>, meter: Arc<AtomicBool>, forgetting: Arc<AtomicUsize>) -> Self {
         Self {
             events,
             meter,
+            forgetting,
             backend: None,
             language: Language::Auto,
             speech: None,
@@ -238,7 +299,13 @@ impl Engine {
             talk: None,
             segmenter: Segmenter::default(),
             rest: Vec::new(),
-            interrupted: None,
+            sentence: Sentence::Unknown,
+            obeyed: false,
+            alone: false,
+            quiet: ALONE,
+            attentive: 0,
+            hearing: false,
+            draft: None,
             glanced: 0,
             opened: None,
             trace: std::env::var_os("STOOP_TRACE").is_some(),
@@ -272,7 +339,10 @@ impl Engine {
     }
 
     fn tell(&self, event: Event) {
-        let _ = self.events.unbounded_send(event);
+        let result = matches!(event, Event::Heard(_) | Event::Interrupt(_) | Event::Pause | Event::Resume | Event::NotUnderstood);
+        if !result || self.forgetting.load(Ordering::Relaxed) == 0 {
+            let _ = self.events.unbounded_send(event);
+        }
     }
 
     fn take(&mut self, input: Input) {
@@ -284,14 +354,17 @@ impl Engine {
             }
             Input::Opened => self.opened = Some(Instant::now()),
             Input::Talk(true) => {
-                self.talk = Some(Talk { pcm: Vec::new(), end: LONGEST });
+                // Bei offenem Mikrofon ist der Anfang schon da, auch wenn der Finger später kommt als das Wort.
+                let mut pcm = if self.hands_free { self.segmenter.recent() } else { Vec::new() };
+                pcm.append(&mut self.rest);
+                self.talk = Some(Talk { lead: pcm.len(), end: LONGEST + pcm.len(), pcm });
                 self.forget_sentence();
                 self.prepare();
             }
             Input::Talk(false) => match &mut self.talk {
-                Some(talk) => talk.end = (talk.pcm.len() + TAIL).min(LONGEST),
-                // Die Aufnahme war schon voll.
-                None => self.tell(Event::TalkOver),
+                Some(talk) => talk.end = talk.end.min(talk.pcm.len() + TAIL),
+                // Die Aufnahme war schon voll oder ist vergessen.
+                None => self.tell(Event::TalkOver(false)),
             },
             Input::HandsFree(on) => {
                 self.hands_free = on;
@@ -299,10 +372,17 @@ impl Engine {
                 if on {
                     self.prepare();
                 } else if self.talk.take().is_some() || self.opened.take().is_some() {
-                    self.tell(Event::TalkOver);
+                    self.tell(Event::TalkOver(false));
                 }
             }
             Input::Prepare => self.prepare(),
+            Input::Forget => {
+                self.forgetting.fetch_sub(1, Ordering::Relaxed);
+                self.forget_sentence();
+                if self.talk.take().is_some() {
+                    self.tell(Event::TalkOver(false));
+                }
+            }
             Input::Busy(busy) => self.busy = busy,
             Input::Use(backend, language) => {
                 self.language = language;
@@ -316,13 +396,12 @@ impl Engine {
         }
     }
 
+    /// Was noch folgt, bis der Satz zu Ende ist, zählt nur, wenn es selbst mit dem Namen beginnt.
     fn forget_sentence(&mut self) {
-        if self.segmenter.active {
-            self.hearing(false);
-        }
         self.segmenter.reset();
         self.rest.clear();
-        self.interrupted = None;
+        (self.sentence, self.draft, self.attentive, self.quiet) = (Sentence::Unknown, None, 0, 0);
+        self.attention(false);
     }
 
     /// Lädt die Modelle, solange noch niemand auf sie wartet.
@@ -347,7 +426,16 @@ impl Engine {
     }
 
     fn audio(&mut self, pcm: &[f32]) {
-        self.opened = None;
+        // Ein Gerät, das gerade aufwacht, liefert zuerst Nullen. Ein stummgeschaltetes liefert nichts anderes.
+        if let Some(at) = self.opened
+            && (pcm.iter().any(|sample| *sample != 0.0) || at.elapsed() > Duration::from_millis(500))
+        {
+            self.opened = None;
+            self.tell(Event::Live);
+            if self.trace {
+                eprintln!("[voice] first sound {} ms after opening the microphone", at.elapsed().as_millis());
+            }
+        }
         if let Some(talk) = &mut self.talk {
             talk.pcm.extend(pcm);
             if talk.pcm.len() >= talk.end {
@@ -365,27 +453,65 @@ impl Engine {
         for frame in frames {
             let Some(ears) = &mut self.ears else { return };
             let probability = ears(frame);
-            match self.segmenter.push(frame, probability) {
-                None => {}
+            let patience = self.patience();
+            match self.segmenter.push(frame, probability, patience) {
+                None if self.segmenter.active => {
+                    if self.segmenter.silent == 0 {
+                        self.draft = None;
+                    }
+                }
+                None => self.wait_for_more(),
                 Some(Edge::Start) => {
-                    self.glanced = self.segmenter.speech.len();
-                    self.hearing(true);
+                    self.sentence = if self.attentive > 0 { Sentence::Mine } else { Sentence::Unknown };
+                    self.alone = std::mem::take(&mut self.quiet) >= ALONE;
+                    (self.glanced, self.obeyed, self.draft) = (self.segmenter.speech.len(), false, None);
                 }
                 Some(Edge::Noise) => {
-                    self.interrupted = None;
-                    self.hearing(false);
+                    self.quiet = self.segmenter.silent;
+                    if self.attentive == 0 {
+                        self.attention(false);
+                    }
                 }
                 Some(Edge::End) => {
-                    self.hearing(false);
                     self.finish_sentence();
+                    self.quiet = self.segmenter.silent;
                 }
             }
         }
     }
 
-    fn hearing(&self, on: bool) {
-        self.meter.store(on, Ordering::Relaxed);
-        self.tell(Event::Hearing(on));
+    /// Ein stiller Rahmen zwischen zwei Sätzen
+    fn wait_for_more(&mut self) {
+        self.quiet += 1;
+        if self.attentive > 0 {
+            self.attentive -= 1;
+            if self.attentive == 0 {
+                self.attention(false);
+            }
+        }
+    }
+
+    /// Nach so vielen stillen Rahmen ist der laufende Satz zu Ende.
+    fn patience(&self) -> usize {
+        let draft = self.draft.as_deref().map(|text| after_name(text).unwrap_or(text));
+        match (self.sentence, draft) {
+            // Anhalten, Pause und Weiter brauchen keine Bedenkzeit.
+            (Sentence::Mine, Some(text)) if words::is_stop(text) || matches!(meaning(text), Meaning::Pause | Meaning::Resume) => CHECK,
+            (Sentence::Mine, Some(text)) if words::is_unfinished(text) => UNFINISHED,
+            (Sentence::Mine, _) => PATIENT,
+            // „Also … ich glaube“ ist kein verhörtes „Stopp“.
+            (Sentence::Unknown, _) if self.alone && self.busy != Busy::No && self.segmenter.spoken() < BRIEF => ALONE,
+            _ => APART,
+        }
+    }
+
+    /// Ob stoop gerade gemeint ist.
+    fn attention(&mut self, on: bool) {
+        if self.hearing != on {
+            self.hearing = on;
+            self.meter.store(on, Ordering::Relaxed);
+            self.tell(Event::Hearing(on));
+        }
     }
 
     fn transcribe(&mut self, pcm: &[f32]) -> Option<String> {
@@ -406,45 +532,70 @@ impl Engine {
 
     fn finish_talk(&mut self) {
         let Some(talk) = self.talk.take() else { return };
-        self.tell(Event::TalkOver);
-        let text = if talk.pcm.len() < SHORTEST { Some(String::new()) } else { self.transcribe(&talk.pcm) };
-        match text {
-            Some(text) if meaning(&text) != Meaning::Nothing => self.tell(Event::Heard(text)),
-            Some(_) => self.tell(Event::NotUnderstood),
-            None => {}
+        self.tell(Event::TalkOver(true));
+        let mut pcm: Vec<f32> = (talk.lead..LEAD).map(|n| (n as f32 * 1.7).sin() * 0.0005).collect();
+        let text = if talk.pcm.len() - talk.lead < SHORTEST {
+            Some(String::new())
+        } else {
+            pcm.extend(talk.pcm);
+            self.transcribe(&pcm)
+        };
+        if let Some(text) = text
+            && !self.obey(after_name(&text).unwrap_or(&text))
+        {
+            self.tell(Event::NotUnderstood);
         }
     }
 
-    /// Schaut in einen Satz, der noch läuft, solange er etwas unterbrechen könnte.
+    /// Schaut in einen Satz, der noch läuft: ob er mit dem Namen beginnt und ob er etwas anhalten soll.
     fn glance(&mut self) {
         let length = self.segmenter.speech.len();
-        let pause = self.backend.as_ref().map_or(Duration::ZERO, Backend::glance).as_millis() as usize * RATE as usize / 1000;
-        if !self.segmenter.is_word() || self.busy == Busy::No || self.interrupted.is_some() || length < self.glanced + pause {
-            return;
-        }
-        self.glanced = length;
-        let pcm = self.segmenter.speech.clone();
-        let (text, late) = self.transcribe_in_time(&pcm);
-        let text = text.unwrap_or_default();
-        let stop = words::is_stop(&text);
-        let clear = match (self.busy, meaning(&text)) {
-            (_, Meaning::Nothing) => false,
-            // Jedes Wort hält den Agenten an, auch ein verhörtes oder halbes.
-            (Busy::Agent, _) => true,
-            (Busy::Asking, _) if words::is_answer(&text) => false,
-            // Ein einzelnes Wort kann hier noch der Anfang einer Antwort sein.
-            (Busy::Asking, meaning) => stop || meaning == Meaning::Command || self.segmenter.silent >= PAUSE,
-            _ => stop,
-        };
-        if clear || late {
-            self.interrupted = Some((self.busy, if stop { words::words(&text).len() } else { 0 }));
-        }
-        if clear && !late {
-            self.tell(Event::Interrupt(text));
+        let often = self.backend.as_ref().map_or(Duration::ZERO, Backend::glance);
+        let pause = if self.busy == Busy::No { often.max(CALM) } else { often }.as_millis() as usize * RATE as usize / 1000;
+        let is_due = length >= self.glanced + pause;
+        match self.sentence {
+            _ if !self.segmenter.is_word() => {}
+            Sentence::Other => {}
+            Sentence::Mine if self.segmenter.silent >= CHECK => {
+                if self.draft.is_none() {
+                    let pcm = self.segmenter.speech.clone();
+                    self.draft = self.transcribe(&pcm);
+                }
+            }
+            // „Stoop, stopp“ wartet nicht auf das Ende des Satzes, und was dahinter kommt, gehört nicht mehr dazu.
+            Sentence::Mine if is_due && length <= WINDOW && matches!(self.busy, Busy::Agent | Busy::Asking) => {
+                self.glanced = length;
+                let pcm = self.segmenter.speech.clone();
+                let text = self.transcribe(&pcm).unwrap_or_default();
+                let text = after_name(&text).unwrap_or(&text);
+                if words::is_urgent(text) {
+                    self.tell(Event::Interrupt(text.into()));
+                    (self.sentence, self.attentive) = (Sentence::Other, 0);
+                    self.attention(false);
+                }
+            }
+            Sentence::Mine => {}
+            Sentence::Unknown if self.busy == Busy::No && length > WINDOW => self.sentence = Sentence::Other,
+            Sentence::Unknown if !is_due => {}
+            Sentence::Unknown => {
+                self.glanced = length;
+                let pcm = self.segmenter.speech[length.saturating_sub(WINDOW)..].to_vec();
+                let (text, late) = self.transcribe_in_time(&pcm);
+                let text = text.unwrap_or_default();
+                if length <= WINDOW && after_name(&text).is_some() {
+                    self.sentence = Sentence::Mine;
+                    self.attention(true);
+                } else {
+                    self.overhear(&text, false);
+                }
+                if late {
+                    self.tell(Event::Late(false));
+                }
+            }
         }
     }
 
-    /// Hält einen Agenten nach [`LATE`] an, wenn die Erkennung dann noch rechnet. Das meldet der zweite Wert.
+    /// Lässt einen Agenten nach [`LATE`] innehalten, wenn die Erkennung dann noch rechnet. Das meldet der zweite Wert.
     fn transcribe_in_time(&mut self, pcm: &[f32]) -> (Option<String>, bool) {
         if self.busy != Busy::Agent {
             return (self.transcribe(pcm), false);
@@ -454,7 +605,7 @@ impl Engine {
         thread::scope(|scope| {
             let clock = scope.spawn(move || {
                 let late = waiting.recv_timeout(LATE) == Err(RecvTimeoutError::Timeout);
-                late && events.unbounded_send(Event::Interrupt(String::new())).is_ok()
+                late && events.unbounded_send(Event::Late(true)).is_ok()
             });
             let text = self.transcribe(pcm);
             drop(done);
@@ -463,37 +614,73 @@ impl Engine {
     }
 
     fn finish_sentence(&mut self) {
-        let interrupted = self.interrupted.take();
-        let (busy, stop_words) = interrupted.unwrap_or((self.busy, 0));
-        let brief = self.segmenter.spoken() < BRIEF;
         let pcm = std::mem::take(&mut self.segmenter.speech);
-        if brief && interrupted.is_some() {
+        let (sentence, draft) = (std::mem::take(&mut self.sentence), self.draft.take());
+        if sentence == Sentence::Other || sentence == Sentence::Unknown && self.speech.is_none() {
             return;
         }
-        let Some(text) = self.transcribe(&pcm) else { return };
-        let interrupt = |text: &str| {
-            if interrupted.is_none() {
-                self.tell(Event::Interrupt(text.into()));
-            }
-        };
-        // War schon ein „Stopp“ zu hören, braucht ein Auftrag dahinter mehr als ein weiteres Wort. Sonst hat die
-        // Erkennung nur dasselbe Wort beim zweiten Mal falsch verstanden („Hör auf“ als „Hüre rauf“).
-        let only_stop = brief || stop_words > 0 && words::words(&text).len() < stop_words + 2;
-        match (busy, meaning(&text)) {
-            (_, Meaning::Nothing) => {}
-            (Busy::No, _) => self.tell(if brief { Event::Brief(text) } else { Event::Heard(text) }),
-            (Busy::Speaking, _) => {
-                if words::is_stop(&text) {
-                    interrupt(&text);
+        let start = if sentence == Sentence::Unknown { &pcm[..pcm.len().min(WINDOW)] } else { &pcm[..] };
+        let Some(mut text) = draft.or_else(|| self.transcribe(start)) else { return };
+        if sentence == Sentence::Unknown {
+            if after_name(&text).is_none() {
+                if pcm.len() > WINDOW && self.busy != Busy::No {
+                    text = self.transcribe(&pcm[pcm.len() - WINDOW..]).unwrap_or_default();
                 }
+                return self.overhear(&text, true);
             }
-            (Busy::Asking, _) if words::is_answer(&text) => self.tell(Event::OnlyClicks),
-            (_, Meaning::Command) if !only_stop => {
-                interrupt(&text);
-                self.tell(Event::Heard(text));
+            if pcm.len() > WINDOW {
+                text = self.transcribe(&pcm).unwrap_or_default();
             }
-            _ => interrupt(&text),
         }
+        let named = after_name(&text);
+        if self.obey(named.unwrap_or(&text)) {
+            self.attentive = 0;
+        } else if self.busy == Busy::Paused && named.is_some() {
+            self.tell(Event::Resume);
+            self.attentive = 0;
+        } else if named.is_some() || sentence == Sentence::Unknown {
+            self.attentive = ATTENTIVE;
+            self.attention(true);
+        }
+        if self.attentive == 0 {
+            self.attention(false);
+        }
+    }
+
+    /// Tut, was jemand zu stoop gesagt hat. `false`, wenn es nichts zu tun gab.
+    fn obey(&mut self, text: &str) -> bool {
+        let event = match meaning(text) {
+            Meaning::Nothing => return false,
+            _ if self.busy == Busy::Asking && words::is_answer(text) => Event::OnlyClicks,
+            Meaning::Approval => return false,
+            Meaning::Stop => Event::Interrupt(text.into()),
+            Meaning::Pause => Event::Pause,
+            Meaning::Resume => Event::Resume,
+            Meaning::Command => Event::Heard(text.into()),
+        };
+        self.tell(event);
+        true
+    }
+
+    /// Hört Sätze mit, die nicht mit dem Namen beginnen. Ein klares „Stopp“ zählt sofort, ein einzelnes Wort nur, wenn es
+    /// für sich steht. Alles andere ist ein Gespräch mit jemand anderem.
+    fn overhear(&mut self, text: &str, ended: bool) {
+        if self.obeyed || self.busy == Busy::No {
+            return;
+        }
+        let alone = self.alone && (ended || self.segmenter.silent >= PAUSE);
+        let running = matches!(self.busy, Busy::Agent | Busy::Asking);
+        let event = match meaning(text) {
+            _ if words::is_urgent(text) => Event::Interrupt(text.into()),
+            _ if !alone || self.busy == Busy::Speaking => return,
+            Meaning::Pause if self.busy == Busy::Agent => Event::Pause,
+            Meaning::Resume if self.busy == Busy::Paused => Event::Resume,
+            _ if self.busy == Busy::Asking && words::is_answer(text) => Event::OnlyClicks,
+            Meaning::Stop if running && (words::is_only_stop(text) || ended && words::is_odd(text)) => Event::Interrupt(text.into()),
+            _ => return,
+        };
+        self.obeyed = true;
+        self.tell(event);
     }
 }
 
@@ -521,26 +708,34 @@ mod tests {
 
     fn engine(busy: Busy, script: &'static [&'static str]) -> (Engine, UnboundedReceiver<Event>) {
         let (events, stream) = unbounded();
-        let mut engine = Engine::new(events, Arc::default());
+        let mut engine = Engine::new(events, Arc::default(), Arc::default());
         engine.speech = Some(Box::new(Script(script)));
-        engine.ears = Some(Box::new(|frame: &[f32]| f32::from(frame[0] > 0.0)));
+        engine.ears = Some(Box::new(|frame: &[f32]| f32::from(frame[0] >= 1.0)));
         (engine.hands_free, engine.busy) = (true, busy);
         (engine, stream)
     }
 
-    /// Spricht jedes Wort zehn Rahmen lang und danach eine Sekunde nichts.
-    fn say(engine: &mut Engine, stream: &mut UnboundedReceiver<Event>, words: usize) -> Vec<(usize, Event)> {
+    fn feed(engine: &mut Engine, stream: &mut UnboundedReceiver<Event>, word: usize, frames: usize) -> Vec<Event> {
         let mut seen = Vec::new();
-        for frame in 0..words * 10 + 32 {
-            let word = if frame < words * 10 { frame / 10 + 1 } else { 0 };
+        for _ in 0..frames {
             engine.take(Input::Audio(vec![word as f32; FRAME]));
             engine.glance();
-            while let Ok(event) = stream.try_recv() {
-                if !matches!(event, Event::Hearing(_)) {
-                    seen.push((frame, event));
-                }
-            }
+            seen.extend(std::iter::from_fn(|| stream.try_recv().ok()));
         }
+        seen
+    }
+
+    const LONG_SILENCE: usize = 70;
+
+    /// Spricht nach einer Stille jedes Wort zehn Rahmen lang, mit so vielen stillen Rahmen vor jedem.
+    fn say(busy: Busy, script: &'static [&'static str], gaps: &[usize]) -> Vec<Event> {
+        let (mut e, mut s) = engine(busy, script);
+        let mut seen = feed(&mut e, &mut s, 0, 40);
+        for word in 1..=script.len() {
+            seen.extend(feed(&mut e, &mut s, 0, gaps.get(word - 1).copied().unwrap_or(0)));
+            seen.extend(feed(&mut e, &mut s, word, 10));
+        }
+        seen.extend(feed(&mut e, &mut s, 0, LONG_SILENCE));
         seen
     }
 
@@ -548,125 +743,206 @@ mod tests {
         Event::Interrupt(text.into())
     }
 
-    fn heard(text: &str) -> Event {
-        Event::Heard(text.into())
+    /// Ein Auftrag samt dem Aufleuchten davor und danach
+    fn order(event: Event) -> [Event; 3] {
+        [Event::Hearing(true), event, Event::Hearing(false)]
+    }
+
+    #[test]
+    fn only_the_name_starts_something() {
+        assert_eq!(say(Busy::No, &["Stoop", "öffne", "jetzt", "Firefox"], &[]), order(Event::Heard("öffne jetzt Firefox".into())));
+        assert_eq!(say(Busy::No, &["Hey", "Stoop", "öffne", "Firefox"], &[]), order(Event::Heard("öffne Firefox".into())));
+        for busy in [Busy::No, Busy::Agent, Busy::Asking, Busy::Paused, Busy::Speaking] {
+            assert_eq!(say(busy, &["öffne", "jetzt", "Firefox"], &[]), [], "{busy:?}");
+            assert_eq!(say(busy, &["ich", "habe", "heute", "Stoop", "benutzt"], &[0, 0, 12, 0, 12]), [], "{busy:?}");
+        }
+        // Nach einer Pause mitten im Gespräch
+        let talk = say(Busy::No, &["Moment", "mal", "Stoop", "öffne", "Firefox"], &[0, 0, 12]);
+        assert_eq!(talk, order(Event::Heard("öffne Firefox".into())));
+    }
+
+    #[test]
+    fn a_new_command_replaces_the_run() {
+        assert_eq!(say(Busy::Agent, &["Stoop", "öffne", "den", "Editor"], &[]), order(Event::Heard("öffne den Editor".into())));
+    }
+
+    #[test]
+    fn after_the_name_alone_the_next_sentence_counts() {
+        let seen = say(Busy::No, &["Stoop", "öffne", "Firefox"], &[0, 90]);
+        assert_eq!(seen, order(Event::Heard("öffne Firefox".into())));
+        let (mut e, mut s) = engine(Busy::No, &["Stoop", "ach", "egal"]);
+        assert_eq!(feed(&mut e, &mut s, 1, 10), []);
+        assert_eq!(feed(&mut e, &mut s, 0, 100), [Event::Hearing(true)]);
+        assert_eq!(feed(&mut e, &mut s, 0, ATTENTIVE), [Event::Hearing(false)]);
+        assert_eq!([feed(&mut e, &mut s, 2, 10), feed(&mut e, &mut s, 3, 10), feed(&mut e, &mut s, 0, 40)].concat(), []);
+    }
+
+    #[test]
+    fn a_command_may_hang_in_the_middle() {
+        let seen = say(Busy::No, &["Stoop", "öffne", "Firefox", "und", "schreib", "Hallo"], &[0, 0, 20, 0, 45]);
+        assert_eq!(seen, order(Event::Heard("öffne Firefox und schreib Hallo".into())));
     }
 
     #[test]
     fn stop_interrupts_while_the_word_is_still_spoken() {
         let (mut e, mut s) = engine(Busy::Agent, &["Stopp", "sofort"]);
-        let seen = say(&mut e, &mut s, 2);
-        assert_eq!(seen.iter().map(|(_, event)| event.clone()).collect::<Vec<_>>(), [interrupt("Stopp")]);
-        assert!(seen[0].0 < 10, "erst bei Rahmen {}", seen[0].0);
+        assert_eq!(feed(&mut e, &mut s, 1, 8), [interrupt("Stopp")]);
+        assert_eq!([feed(&mut e, &mut s, 2, 10), feed(&mut e, &mut s, 0, 40)].concat(), []);
+        assert_eq!(say(Busy::Agent, &["Stoop", "stopp"], &[]), order(interrupt("stopp")));
+        // Auch am Ende eines langen Satzes, in dem niemand mehr nach dem Namen sucht
+        let long = &["ich", "habe", "gestern", "lange", "mit", "Anna", "geredet", "und", "dann", "gegessen.", "Stopp"];
+        let seen = say(Busy::Agent, long, &[]);
+        assert!(matches!(&seen[..], [Event::Interrupt(text)] if text.ends_with("gegessen. Stopp")), "{seen:?}");
     }
 
     #[test]
-    fn a_new_command_interrupts_first_and_arrives_in_full() {
-        let (mut e, mut s) = engine(Busy::Agent, &["öffne", "lieber", "den", "Rechner"]);
-        let seen = say(&mut e, &mut s, 4);
-        assert_eq!(
-            seen.iter().map(|(_, event)| event.clone()).collect::<Vec<_>>(),
-            [interrupt("öffne"), heard("öffne lieber den Rechner")]
-        );
-        assert!(seen[0].0 < 10);
-        // Die Oberfläche hat den Lauf beim ersten Ereignis beendet. Der Satz gehört trotzdem noch dazu.
-        let (mut e, mut s) = engine(Busy::Agent, &["Stopp", "öffne", "den", "Rechner"]);
-        for frame in 0..80 {
-            if e.interrupted.is_some() {
-                e.take(Input::Busy(Busy::No));
-            }
-            e.take(Input::Audio(vec![if frame < 40 { frame / 10 + 1 } else { 0 } as f32; FRAME]));
-            e.glance();
+    fn what_follows_a_stop_starts_nothing() {
+        for gap in [0, 12, 30] {
+            let seen = say(Busy::Agent, &["Stopp", "öffne", "den", "Rechner"], &[0, gap]);
+            assert_eq!(seen, [interrupt("Stopp")], "{gap}");
+            let seen = say(Busy::Agent, &["Stoop", "stopp", "öffne", "Firefox"], &[0, 0, gap]);
+            assert_eq!(seen, order(interrupt("stopp")), "{gap}");
         }
-        let events: Vec<Event> = std::iter::from_fn(|| s.try_recv().ok()).filter(|event| matches!(event, Event::Interrupt(_))).collect();
-        assert_eq!(events, [interrupt("Stopp")]);
     }
 
     #[test]
-    fn a_misheard_word_stops_too() {
-        let (mut e, mut s) = engine(Busy::Agent, &["Shop"]);
-        assert_eq!(say(&mut e, &mut s, 1).last().unwrap().1, interrupt("Shop"));
-    }
-
-    /// „Hör auf“ ist beim ersten Blick richtig, am Ende des Satzes aber falsch verstanden.
-    #[test]
-    fn a_stop_misheard_at_the_end_starts_nothing() {
-        struct Fickle(usize, [&'static str; 2]);
-        impl Transcriber for Fickle {
-            fn transcribe(&mut self, _: &[f32], _: Language) -> Result<String, String> {
-                self.0 += 1;
-                Ok(self.1[usize::from(self.0 > 1)].into())
-            }
-        }
-        for (texts, words) in [(["Hör auf", "Hüre rauf"], 1), (["Hör auf", "Hüre rauf"], 4), (["", "Habt ihr"], 1)] {
-            let (mut e, mut s) = engine(Busy::Agent, &[]);
-            e.speech = Some(Box::new(Fickle(0, texts)));
-            let events: Vec<Event> = say(&mut e, &mut s, words).into_iter().map(|(_, event)| event).collect();
-            assert_eq!(events.len(), 1, "{events:?}");
-            assert!(matches!(events[0], Event::Interrupt(_)));
-        }
-        let (mut e, mut s) = engine(Busy::No, &["Habt"]);
-        assert_eq!(say(&mut e, &mut s, 1).last().unwrap().1, Event::Brief("Habt".into()));
+    fn a_lone_misheard_word_stops_but_talk_does_not() {
+        assert_eq!(say(Busy::Agent, &["Shop"], &[]), [interrupt("Shop")]);
+        assert_eq!(say(Busy::Agent, &["nein"], &[]), [interrupt("nein")]);
+        assert_eq!(say(Busy::Agent, &["Also", "Montag", "geht", "nicht"], &[0, 15, 0, 15]), []);
+        assert_eq!(say(Busy::Agent, &["nein", "das", "passt"], &[]), []);
+        assert_eq!(say(Busy::No, &["Shop"], &[]), []);
     }
 
     #[test]
-    fn a_slow_recognition_stops_the_agent_in_time() {
+    fn pause_and_go_on() {
+        assert_eq!(say(Busy::Agent, &["Pause"], &[]), [Event::Pause]);
+        assert_eq!(say(Busy::Agent, &["Stoop", "Pause"], &[]), order(Event::Pause));
+        assert_eq!(say(Busy::No, &["Stoop", "Pause"], &[]), order(Event::Pause));
+        assert_eq!(say(Busy::Agent, &["die", "Pause", "war", "kurz"], &[]), []);
+        assert_eq!(say(Busy::Paused, &["weiter"], &[]), [Event::Resume]);
+        assert_eq!(say(Busy::Paused, &["Stoop", "weiter"], &[]), order(Event::Resume));
+        assert_eq!(say(Busy::Paused, &["Stoop"], &[]), order(Event::Resume));
+        assert_eq!(say(Busy::Paused, &["Stoop", "öffne", "Firefox"], &[]), order(Event::Heard("öffne Firefox".into())));
+        assert_eq!(say(Busy::Paused, &["Shop"], &[]), []);
+    }
+
+    #[test]
+    fn a_slow_recognition_lets_the_agent_rest() {
         struct Slow;
         impl Transcriber for Slow {
             fn transcribe(&mut self, _: &[f32], _: Language) -> Result<String, String> {
-                thread::sleep(LATE + Duration::from_millis(300));
-                Ok("öffne den Rechner".into())
+                thread::sleep(LATE + Duration::from_millis(100));
+                Ok("wir sehen uns morgen".into())
             }
         }
         let (mut e, mut s) = engine(Busy::Agent, &[]);
         e.speech = Some(Box::new(Slow));
-        let start = Instant::now();
-        let events: Vec<Event> = say(&mut e, &mut s, 4).into_iter().map(|(_, event)| event).collect();
-        // Einmal beim Blick und einmal am Ende gerechnet
-        assert!(start.elapsed() < LATE * 3);
-        assert_eq!(events, [interrupt(""), heard("öffne den Rechner")]);
+        assert_eq!(feed(&mut e, &mut s, 1, 5), [Event::Late(true), Event::Late(false)]);
     }
 
     #[test]
     fn a_yes_does_not_answer_the_question() {
-        let (mut e, mut s) = engine(Busy::Asking, &["Ja"]);
-        assert_eq!(say(&mut e, &mut s, 1).last().unwrap().1, Event::OnlyClicks);
-        let (mut e, mut s) = engine(Busy::Asking, &["Yeah", "eleven"]);
-        assert_eq!(say(&mut e, &mut s, 2), [(41, Event::OnlyClicks)]);
-        let (mut e, mut s) = engine(Busy::Asking, &["Nein"]);
-        assert_eq!(say(&mut e, &mut s, 1).last().unwrap().1, interrupt("Nein"));
+        assert_eq!(say(Busy::Asking, &["Ja"], &[]), [Event::OnlyClicks]);
+        assert_eq!(say(Busy::Asking, &["Yeah", "eleven"], &[]), [Event::OnlyClicks]);
+        assert_eq!(say(Busy::Asking, &["Stoop", "ja", "mach", "das"], &[]), order(Event::OnlyClicks));
+        assert_eq!(say(Busy::Asking, &["Nein"], &[]), [interrupt("Nein")]);
     }
 
     #[test]
     fn own_voice_is_ignored_except_for_stop() {
-        let (mut e, mut s) = engine(Busy::Speaking, &["The", "calculator", "is", "open"]);
-        assert_eq!(say(&mut e, &mut s, 4), []);
-        let (mut e, mut s) = engine(Busy::Speaking, &["Stop"]);
-        assert_eq!(say(&mut e, &mut s, 1).last().unwrap().1, interrupt("Stop"));
+        assert_eq!(say(Busy::Speaking, &["The", "calculator", "is", "open"], &[]), []);
+        assert_eq!(say(Busy::Speaking, &["Okay"], &[]), []);
+        assert_eq!(say(Busy::Speaking, &["Stop"], &[]), [interrupt("Stop")]);
     }
 
-    #[test]
-    fn idle_sentences_arrive_once() {
-        let (mut e, mut s) = engine(Busy::No, &["öffne", "jetzt", "Firefox"]);
-        let seen = say(&mut e, &mut s, 3);
-        assert_eq!(seen.into_iter().map(|(_, event)| event).collect::<Vec<_>>(), [heard("öffne jetzt Firefox")]);
+    fn talk(engine: &mut Engine, stream: &mut UnboundedReceiver<Event>, words: &[usize]) -> Vec<Event> {
+        engine.take(Input::Talk(true));
+        let mut seen: Vec<Event> = words.iter().flat_map(|&word| feed(engine, stream, word, 14)).collect();
+        engine.take(Input::Talk(false));
+        seen.extend(feed(engine, stream, 0, 7));
+        seen
     }
 
     #[test]
     fn push_to_talk_keeps_the_last_syllable() {
-        let (mut e, mut s) = engine(Busy::No, &["Rechner"]);
+        let (mut e, mut s) = engine(Busy::No, &["öffne", "Firefox", "Stoop", "Stopp"]);
         e.hands_free = false;
-        e.take(Input::Talk(true));
-        (0..14).for_each(|_| e.take(Input::Audio(vec![1.0; FRAME])));
-        e.take(Input::Talk(false));
-        assert!(s.try_recv().is_err());
-        (0..7).for_each(|_| e.take(Input::Audio(vec![0.0; FRAME])));
-        assert_eq!(s.try_recv().unwrap(), Event::TalkOver);
-        assert_eq!(s.try_recv().unwrap(), heard("Rechner"));
+        assert_eq!(talk(&mut e, &mut s, &[1, 2]), [Event::TalkOver(true), Event::Heard("öffne Firefox".into())]);
+        // Der Name schadet nicht, und nach „Stopp“ kommt nichts mehr.
+        assert_eq!(talk(&mut e, &mut s, &[3, 1, 2]), [Event::TalkOver(true), Event::Heard("öffne Firefox".into())]);
+        assert_eq!(talk(&mut e, &mut s, &[4]), [Event::TalkOver(true), interrupt("Stopp")]);
         // Nur kurz angetippt
+        assert_eq!(talk(&mut e, &mut s, &[]), [Event::TalkOver(true), Event::NotUnderstood]);
+    }
+
+    /// Mit offenem Mikrofon zählt auch, was kurz vor dem Druck auf die Taste kam.
+    #[test]
+    fn push_to_talk_keeps_the_first_word() {
+        let (mut e, mut s) = engine(Busy::No, &["Tell", "Gemini", "that", "it", "works"]);
+        feed(&mut e, &mut s, 0, 20);
+        feed(&mut e, &mut s, 1, 6);
+        assert_eq!(talk(&mut e, &mut s, &[2, 3, 4, 5]).last(), Some(&Event::Heard("Tell Gemini that it works".into())));
+    }
+
+    #[test]
+    fn what_is_forgotten_never_arrives() {
+        let (mut e, mut s) = engine(Busy::No, &["öffne", "Firefox"]);
+        // Mitten in der Aufnahme: Die Oberfläche hat „Abbrechen“ gemeldet, aber die Erkennung noch nichts davon gelesen.
         e.take(Input::Talk(true));
+        [feed(&mut e, &mut s, 1, 14), feed(&mut e, &mut s, 2, 14)].concat();
+        e.forgetting.fetch_add(1, Ordering::Relaxed);
         e.take(Input::Talk(false));
-        (0..7).for_each(|_| e.take(Input::Audio(vec![0.0; FRAME])));
-        assert_eq!((s.try_recv().unwrap(), s.try_recv().unwrap()), (Event::TalkOver, Event::NotUnderstood));
+        assert_eq!(feed(&mut e, &mut s, 0, 7), [Event::TalkOver(true)]);
+        e.take(Input::Forget);
+        assert_eq!(talk(&mut e, &mut s, &[1, 2]).last(), Some(&Event::Heard("öffne Firefox".into())));
+        // Beim Sprechen vergessen: Das Loslassen danach wartet auf keinen Text mehr.
+        e.take(Input::Talk(true));
+        feed(&mut e, &mut s, 1, 14);
+        e.forgetting.fetch_add(1, Ordering::Relaxed);
+        e.take(Input::Forget);
+        e.take(Input::Talk(false));
+        assert_eq!([s.try_recv().unwrap(), s.try_recv().unwrap()], [Event::TalkOver(false), Event::TalkOver(false)]);
+        assert!(s.try_recv().is_err());
+    }
+
+    /// Echte Aufnahmen durch das echte Modell: `STOOP_CLIPS="de-*.wav …"` und `STOOP_BUSY=agent` oder nichts.
+    /// Schreibt zu jeder Datei (16 kHz, mono) auf, was die Oberfläche davon mitbekäme.
+    #[cfg(feature = "local-stt")]
+    #[test]
+    #[ignore = "needs the speech models and recordings in STOOP_CLIPS"]
+    fn real_recordings() {
+        let busy = match std::env::var("STOOP_BUSY").as_deref() {
+            Ok("agent") => Busy::Agent,
+            Ok("paused") => Busy::Paused,
+            _ => Busy::No,
+        };
+        let (events, mut stream) = unbounded();
+        let mut engine = Engine::new(events, Arc::default(), Arc::default());
+        (engine.backend, engine.hands_free) = (Backend::all().into_iter().next(), true);
+        engine.prepare();
+        let mut seed = 1u32;
+        let mut noise = |count: usize| -> Vec<f32> {
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 16_777_216.0 - 0.5
+            };
+            (0..count * FRAME).map(|_| next() * 0.002).collect()
+        };
+        for file in std::env::var("STOOP_CLIPS").unwrap().split_whitespace() {
+            engine.take(Input::HandsFree(true));
+            engine.take(Input::Busy(busy));
+            let clip =
+                std::fs::read(file).unwrap()[44..].as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
+            let sound = [noise(30), clip, noise(75)].concat();
+            for frame in sound.chunks(FRAME) {
+                engine.take(Input::Audio(frame.into()));
+                engine.glance();
+            }
+            let seen: Vec<Event> = std::iter::from_fn(|| stream.try_recv().ok())
+                .filter(|event| !matches!(event, Event::Hearing(_) | Event::Loading(_)))
+                .collect();
+            println!("{}: {seen:?}", file.rsplit('/').next().unwrap());
+        }
     }
 }
