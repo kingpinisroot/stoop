@@ -3,14 +3,15 @@
 //
 // `stoop --json` is for other programs such as the control center. It reads one line of JSON from stdin:
 // {"task": "…", "access": "safe" | "full", "previous": {"task": "…", "outcome": "…"}}
-// It then writes one event per line to stdout. The line "cancel" or the end of stdin stops the run.
+// It then writes one event per line to stdout. The line "cancel" or the end of stdin stops the run,
+// "pause" and "resume" hold it between two inputs.
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface as readLines } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { CANCELLED, KILLED, RpcError, openDaemon, type Status } from "./daemon.ts";
-import { run, type Options, type StepLog } from "./loop.ts";
+import { Pause, run, type Options, type StepLog } from "./loop.ts";
 import { SECRETS, choose } from "./providers.ts";
 import type { Access } from "./tools.ts";
 
@@ -20,8 +21,8 @@ const LOGS = join(process.env.XDG_STATE_HOME || join(HOME, ".local/state"), "sto
 type Job = { task: string; access: Access; previous?: Options["previous"] };
 
 async function main(): Promise<number> {
-  const stop = new AbortController();
-  if (process.argv[2] === "--json") return json(await job(stop), stop);
+  const stop = new AbortController(), pause = new Pause();
+  if (process.argv[2] === "--json") return json(await job(stop, pause), stop, pause);
   const task = process.argv.slice(2).join(" ").trim();
   // Auch `--help` landet hier, statt als Aufgabe auf dem Desktop.
   if (!task || task.startsWith("-")) throw new Error('Usage: stoop "Open the calculator"');
@@ -79,11 +80,13 @@ function prepare() {
 }
 
 /** Liest den Auftrag von stdin. Danach bricht dort jedes „cancel“ und das Ende der Eingabe den Lauf ab. */
-function job(stop: AbortController): Promise<Job> {
+function job(stop: AbortController, pause: Pause): Promise<Job> {
   return new Promise((resolve, reject) => {
     let started = false;
     readLines({ input: process.stdin }).on("line", (line) => {
       if (line.trim() === "cancel") stop.abort(new Error("cancelled"));
+      if (line.trim() === "pause") pause.begin();
+      if (line.trim() === "resume") pause.end();
       if (started) return;
       started = true;
       try {
@@ -99,7 +102,7 @@ function job(stop: AbortController): Promise<Job> {
 }
 
 /** Meldet jeden Schritt als Zeile JSON. Anhalten übernimmt der Aufrufer über den Daemon, gesperrt wird hier nichts. */
-async function json({ task, access, previous }: Job, stop: AbortController): Promise<number> {
+async function json({ task, access, previous }: Job, stop: AbortController, pause: Pause): Promise<number> {
   const send = (event: object) => console.log(JSON.stringify(event));
   const end = (result: string, text: string) => (send({ type: "end", result, text }), result === "done" ? 0 : 1);
   for (const cause of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(cause, () => stop.abort(new Error("cancelled")));
@@ -111,7 +114,7 @@ async function json({ task, access, previous }: Job, stop: AbortController): Pro
     write({ at: new Date().toISOString(), task, access, previous, provider: choice });
     try {
       const outcome = await run({
-        task, access, previous, provider, daemon: opened.daemon, signal: stop.signal,
+        task, access, previous, provider, daemon: opened.daemon, signal: stop.signal, pause,
         phase: (phase) => send({ type: "phase", phase }),
         report: (step) => (write(step), send({ type: "step", ...step })),
       });

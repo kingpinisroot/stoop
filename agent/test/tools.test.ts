@@ -19,10 +19,23 @@ test("übersetzt Aufrufe in Methoden des Daemons", () => {
 
 test("unbrauchbare Aufrufe werden benannt statt ausgeführt", () => {
   const bad = [plan("click", undefined), plan("quatsch", {}), plan("scroll", { x: 1, y: 1, direction: "schräg", amount: 1 })];
+  bad.push(plan("click", { target: "T", x: 5 }), plan("scroll", { direction: "up", amount: 1 }), plan("type", { target: "T", text: "a" }), plan("click", { target: "T", x: "links", y: 1 }));
   for (const step of bad) {
     assert.ok(step.error);
     assert.equal(step.run, undefined);
   }
+});
+
+test("schreibt ohne Stelle dorthin, wo gerade geklickt wurde", () => {
+  const after = (...before: [string, object][]) => {
+    const plan = planner();
+    for (const [name, args] of before) plan({ id: "1", name, args });
+    return plan({ id: "2", name: "type", args: { target: "Feld", text: "a", critical: false } });
+  };
+  const click: [string, object] = ["click", { target: "Feld", x: 7, y: 8, critical: false }];
+  assert.deepEqual(after(click).run![0], ["input.pointer", { action: "click", x: 7, y: 8 }]);
+  // Nach einer Taste kann der Fokus woanders sein.
+  assert.ok(after(click, ["key", { keys: "Tab", critical: false }]).error);
 });
 
 test("fragt bei allem Riskanten, auch wenn das Modell es für harmlos hält", () => {

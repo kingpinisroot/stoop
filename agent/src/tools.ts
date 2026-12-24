@@ -115,10 +115,19 @@ export function pixels(call: Call, grid: number | undefined, { width, height }: 
 export function planner(access: Access = "safe"): (call: Call) => Step {
   const full = access === "full";
   let command = "";
+  /** Dort wurde zuletzt geklickt, und seitdem kann der Fokus nicht gewandert sein. */
+  let focus: { x: number; y: number } | undefined;
 
   return ({ name, args }) => {
     if (typeof args !== "object" || args === null) return { label: name, error: "The arguments are not a valid JSON object." };
-    const a = args as Record<string, any>;
+    const a = { ...args } as Record<string, any>;
+    // Nach einem Klick ins Feld lässt das Modell die Stelle beim Schreiben gern weg.
+    if (name === "type" && a.x === undefined && a.y === undefined) Object.assign(a, focus);
+    if (["click", "scroll", "type"].includes(name)) {
+      if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { label: name, error: "x and y are missing. Say where on the screenshot this is." };
+      a.x = Math.round(a.x), a.y = Math.round(a.y);
+    }
+    focus = name === "click" || name === "type" ? { x: a.x, y: a.y } : undefined;
     // Fehlt die Angabe, zählt der Schritt als kritisch.
     const flagged = a.critical === false ? undefined : "The model marks this as critical.";
     // Ohne Beschriftung greifen die festen Regeln nicht, dann entscheidest du. Den Aufruf abzuweisen hilft nicht:

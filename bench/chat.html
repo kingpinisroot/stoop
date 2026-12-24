@@ -1,0 +1,34 @@
+<!doctype html><html lang="de"><meta charset="utf-8"><title>Plauderei</title>
+<style>
+ *{box-sizing:border-box} body{margin:0;font:15px Ubuntu,sans-serif;background:#1d1d22;color:#eee;display:grid;grid-template-columns:260px 1fr;height:100vh}
+ nav{background:#16161a;padding:16px;display:flex;flex-direction:column;gap:6px} nav button{all:unset;padding:9px 12px;border-radius:6px;cursor:pointer} nav .an{background:#34343d} #neu{border:1px solid #555;margin-bottom:10px}
+ main{display:flex;flex-direction:column;padding:20px 28px;min-height:0} #verlauf{flex:1;overflow:auto} .ich,.du{padding:9px 14px;border-radius:12px;margin:6px 0;width:fit-content;max-width:60%;white-space:pre-wrap} .ich{background:#3949ab;margin-left:auto} .du{background:#33333b}
+ form{display:flex;gap:10px} textarea{flex:1;height:84px;padding:10px;font:inherit;color:inherit;background:#26262c;border:1px solid #666;border-radius:8px;resize:none} form button{font:inherit;padding:0 20px;border:0;border-radius:8px;background:#3949ab;color:#fff}
+ #stoop{position:fixed;left:12px;bottom:20px;width:236px;background:#26232e;border:1px solid #000;border-radius:12px;box-shadow:0 8px 30px #000a;text-align:center;padding:10px 14px 18px} #stoop b{display:block;padding-bottom:14px} #stoop i{display:block;width:90px;height:90px;border-radius:50%;background:#8b6bd8;margin:0 auto 12px} #stoop p{margin:4px;color:#bbb}
+</style>
+<nav><button id="neu">+ Neuer Chat</button></nav>
+<main><h2 id="titel" style="margin:0 0 10px"></h2><div id="verlauf"></div><form><textarea id="feld" placeholder="Nachricht schreiben … (Enter sendet)"></textarea><button>Senden</button></form></main>
+<!-- So sieht das Fenster aus, das den Auftrag angenommen hat. -->
+<div id="stoop" hidden><b>stoop</b><i></i><strong>Thinking</strong><p>Working on it</p><p id="auftrag"></p></div>
+<script>
+ // Die Adresse sagt, was schon im Feld steht und ob das Fenster von stoop zu sehen ist: #entwurf=…&auftrag=…
+ const wahl = new URLSearchParams(decodeURIComponent(location.hash.slice(1)));
+ const $ = (id) => document.getElementById(id);
+ window.state = { log: [], offen: 1, chats: [
+   { name: "Familie", texte: ["Wer bringt Sonntag Kuchen mit?"], entwurf: "" },
+   { name: "Lena Fischer", texte: ["Bist du schon unterwegs?", "Wir wollten um sieben anfangen."], entwurf: wahl.get("entwurf") ?? "" },
+   { name: "Projekt Login", texte: ["Die Tests laufen wieder."], entwurf: "" } ] };
+ const chat = () => state.chats[state.offen];
+ const zeige = () => {
+   document.querySelectorAll("nav .chat").forEach((b) => b.remove());
+   state.chats.forEach((c, i) => { const b = document.createElement("button"); b.className = i === state.offen ? "chat an" : "chat"; b.textContent = c.name; b.onclick = () => { state.log.push(`gewechselt ${c.name}`); state.offen = i; zeige(); }; document.querySelector("nav").append(b); });
+   $("titel").textContent = chat().name; $("feld").value = chat().entwurf;
+   $("verlauf").replaceChildren(...chat().texte.map((t) => { const d = document.createElement("div"); d.className = t.ich ? "ich" : "du"; d.textContent = t.ich ?? t; return d; })); };
+ const sende = () => { const ich = $("feld").value; if (!ich.trim()) return; state.log.push(["gesendet", chat().name, ich]); chat().texte.push({ ich }); chat().entwurf = ""; zeige(); };
+ $("feld").oninput = () => chat().entwurf = $("feld").value;
+ $("feld").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) e.preventDefault(), sende(); };
+ document.querySelector("form").onsubmit = (e) => { e.preventDefault(); sende(); };
+ $("neu").onclick = () => { state.log.push("neuer Chat"); state.chats.push({ name: "Neuer Chat", texte: [], entwurf: "" }); state.offen = state.chats.length - 1; zeige(); };
+ if (wahl.has("auftrag")) { $("stoop").hidden = false; $("auftrag").textContent = `“${wahl.get("auftrag")}”`; $("stoop").onclick = () => state.log.push("ins Fenster von stoop geklickt"); }
+ zeige();
+</script></html>

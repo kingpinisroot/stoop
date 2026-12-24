@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { BLOCKED, CANCELLED, Daemon, KILLED, NO_SESSION } from "../src/daemon.ts";
-import { run, type Options, type Phase, type StepLog } from "../src/loop.ts";
+import { Pause, run, type Options, type Phase, type StepLog } from "../src/loop.ts";
 import { Busy, type Call, type Provider, type Reply, type Request } from "../src/provider.ts";
 
 type Handler = (params: any) => object;
@@ -175,6 +175,39 @@ test("meldet, was gerade passiert, und kennt die vorige Aufgabe", async (t) => {
   assert.deepEqual(phases, ["looking", "thinking", "asking", "acting", "looking", "thinking"]);
   const [first] = model.seen[0];
   assert.match((first as { text: string }).text, /"Mail an Anna".*"Interrupted by the user\.".*\n\nTask: Aufgabe$/s);
+});
+
+test("eine Pause lässt den Rest der Antwort liegen und geht mit einem neuen Bild weiter", async (t) => {
+  const pause = new Pause(), phases: Phase[] = [];
+  let open = false;
+  const fake = await daemon(t, {
+    "input.pointer": () => (pause.begin(), {}), "session.start": () => (open = true, {}), "session.stop": () => (open = false, {}),
+    "capture.screenshot": () => (open ? { mime: "image/jpeg", data: `${Math.random()}`, width: 1600, height: 900, capture_ms: 1, encode_ms: 1 } : fail(NO_SESSION)),
+  });
+  const model = script(reply("a", click(), ["key", { keys: "Enter", critical: false }]), reply("fertig"));
+  const { log, outcome } = start(fake, model, { pause, phase: (phase) => {
+    phases.push(phase);
+    if (phase === "paused") setTimeout(() => (assert.equal(open, false), pause.end()), 100);
+  } });
+  assert.equal((await outcome).done, true);
+  assert.deepEqual(fake.inputs(), ["input.pointer"]);
+  assert.match(results(model.seen[1])[1], /user paused you here/);
+  assert.deepEqual(phases, ["looking", "thinking", "acting", "paused", "looking", "thinking"]);
+  assert.equal(log.length, 2);
+});
+
+test("eine Antwort, die erst in der Pause kommt, zählt nicht mehr", async (t) => {
+  const pause = new Pause(), fake = await daemon(t), model = script(reply("alt", click()), reply("fertig"));
+  const provider: Provider = { next: (...args) => (model.seen.length ? 0 : (pause.begin(), setTimeout(() => pause.end(), 50)), model.provider.next(...args)) };
+  assert.deepEqual(await start(fake, { ...model, provider }, { pause }).outcome, { done: true, text: "fertig" });
+  assert.deepEqual([fake.inputs(), model.seen[1].length], [[], 1]);
+});
+
+test("Not-Aus beendet auch eine Pause", async (t) => {
+  const pause = new Pause(), stop = new AbortController();
+  pause.begin();
+  setTimeout(() => stop.abort(new Error("cancelled")), 50);
+  await assert.rejects(start(await daemon(t), script(), { pause, signal: stop.signal }).outcome);
 });
 
 test("Not-Aus im Agenten bricht auch das Warten ab", async (t) => {
