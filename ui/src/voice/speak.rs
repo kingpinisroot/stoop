@@ -30,5 +30,9 @@ pub async fn say(text: String, language: Language) {
 }
 
 pub fn hush() {
-    let _ = std::process::Command::new("spd-say").arg("--cancel").stdin(Stdio::null()).spawn().map(|mut child| std::thread::spawn(move || child.wait()));
+    let _ = std::process::Command::new("spd-say")
+        .arg("--cancel")
+        .stdin(Stdio::null())
+        .spawn()
+        .map(|mut child| std::thread::spawn(move || child.wait()));
 }

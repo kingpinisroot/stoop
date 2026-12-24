@@ -36,7 +36,11 @@ pub struct Backend {
 enum Kind {
     Model(&'static Model),
     /// Endpunkt nach Art von OpenAI: `whisper-server`, ein Parakeet-Server oder ein Cloud-Dienst
-    Endpoint { url: String, model: String, key: Option<String> },
+    Endpoint {
+        url: String,
+        model: String,
+        key: Option<String>,
+    },
 }
 
 impl std::fmt::Display for Backend {
@@ -143,7 +147,12 @@ impl Transcriber for Endpoint {
         if let Some(code) = language.code() {
             field("language", code);
         }
-        body.extend(format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").bytes());
+        body.extend(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+            )
+            .bytes(),
+        );
         body.extend(wav(pcm));
         body.extend(format!("\r\n--{BOUNDARY}--\r\n").bytes());
         let mut request = self.agent.post(&self.url).header("Content-Type", format!("multipart/form-data; boundary={BOUNDARY}"));
@@ -195,7 +204,8 @@ pub mod local {
             transcribe_cpp::disable_logging();
             let _ = transcribe_cpp::init_backends_default();
         });
-        Weights::load_with(path, &ModelOptions { backend, ..Default::default() }).map_err(|e| format!("The speech model does not load: {e}"))
+        Weights::load_with(path, &ModelOptions { backend, ..Default::default() })
+            .map_err(|e| format!("The speech model does not load: {e}"))
     }
 
     /// Parakeet und Whisper, beide über transcribe.cpp. Auf der Grafikkarte, wenn der Build sie kennt.
@@ -260,7 +270,13 @@ mod tests {
         for url in ["http://localhost:8080/v1", "http://127.0.0.1:8000", "http://[::1]:9000/v1", "http://127.0.0.53/"] {
             assert!(is_loopback(url), "{url}");
         }
-        for url in ["https://api.groq.com/openai/v1", "http://192.168.1.5:8080", "http://localhost.evil.com", "http://localhost@evil.com/v1", "http://127.0.0.1.evil.com"] {
+        for url in [
+            "https://api.groq.com/openai/v1",
+            "http://192.168.1.5:8080",
+            "http://localhost.evil.com",
+            "http://localhost@evil.com/v1",
+            "http://127.0.0.1.evil.com",
+        ] {
             assert!(!is_loopback(url), "{url}");
         }
     }
@@ -270,7 +286,10 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/", server.local_addr().unwrap());
         let handle = thread::spawn(move || {
-            let answers = ["HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\n{\"text\":\" Hallo.  \"}", "HTTP/1.1 401 Unauthorized\r\ncontent-length: 29\r\n\r\n{\"error\":{\"message\":\"falsch\"}}"];
+            let answers = [
+                "HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\n{\"text\":\" Hallo.  \"}",
+                "HTTP/1.1 401 Unauthorized\r\ncontent-length: 29\r\n\r\n{\"error\":{\"message\":\"falsch\"}}",
+            ];
             answers.map(|answer| {
                 let (mut stream, _) = server.accept().unwrap();
                 let (mut request, mut buffer) = (Vec::new(), [0; 4096]);

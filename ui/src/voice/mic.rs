@@ -95,7 +95,8 @@ fn run(mut heard: impl FnMut(&[f32]) + 'static, stop: pw::channel::Receiver<()>)
     info.set_rate(RATE);
     info.set_channels(1);
     let object = Object { type_: SpaTypes::ObjectParamFormat.as_raw(), id: ParamType::EnumFormat.as_raw(), properties: info.into() };
-    let format = PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)).expect("our own format is valid").0.into_inner();
+    let format =
+        PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)).expect("our own format is valid").0.into_inner();
     let mut params = [Pod::from_bytes(&format).expect("our own format is valid")];
     stream.connect(
         Direction::Input,

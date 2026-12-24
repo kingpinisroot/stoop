@@ -29,6 +29,8 @@ pub struct Segmenter {
     pub speech: Vec<f32>,
     pub active: bool,
     voiced: usize,
+    /// Rahmen in `speech` vor dem ersten Laut. Kurz nach dem Öffnen des Mikrofons sind das weniger als sonst.
+    lead: usize,
     /// Stille Rahmen in Folge
     pub silent: usize,
 }
@@ -45,6 +47,7 @@ impl Segmenter {
                 return None;
             }
             self.speech = self.before.drain(..).collect();
+            self.lead = self.speech.len() / FRAME - START;
             (self.active, self.silent) = (true, 0);
             return Some(Edge::Start);
         }
@@ -61,6 +64,16 @@ impl Segmenter {
         let voiced = std::mem::take(&mut self.voiced);
         self.active = false;
         Some(if voiced < SHORTEST { Edge::Noise } else { Edge::End })
+    }
+
+    /// Ob der laufende Satz schon mehr als ein Klopfen ist.
+    pub fn is_word(&self) -> bool {
+        self.active && self.voiced >= SHORTEST
+    }
+
+    /// Rahmen vom ersten bis zum letzten Laut, auch noch nach dem Ende des Satzes
+    pub fn spoken(&self) -> usize {
+        (self.speech.len() / FRAME).saturating_sub(self.silent + self.lead)
     }
 
     pub fn reset(&mut self) {
@@ -86,7 +99,9 @@ mod tests {
         assert_eq!(feed(&mut s, SILENCE, 0.1), [Edge::End]);
         // Vorlauf, darin schon die ersten drei Rahmen Sprache, dann der Rest
         assert_eq!(s.speech.len(), (BEFORE + 17 + 10 + 5 + SILENCE) * FRAME);
+        assert_eq!(s.spoken(), 20 + 10 + 5);
         assert_eq!(feed(&mut s, 3, 0.9), [Edge::Start]);
+        assert_eq!((s.spoken(), s.is_word()), (3, false));
     }
 
     #[test]

@@ -40,7 +40,12 @@ pub fn card(_: &Theme) -> container::Style {
 
 /// Kleines Schild. Die Farbe steht nie allein, darin steht immer auch ein Wort.
 pub fn badge(color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style { background: Some(color.scale_alpha(0.16).into()), text_color: Some(color), border: rounded(6), ..Default::default() }
+    move |_| container::Style {
+        background: Some(color.scale_alpha(0.16).into()),
+        text_color: Some(color),
+        border: rounded(6),
+        ..Default::default()
+    }
 }
 
 /// Knopf aus einer Fläche, einer helleren beim Zeigen und einer Schriftfarbe.
@@ -51,7 +56,13 @@ pub fn fill(normal: Color, hovered: Color, text: Color, radius: f32) -> impl Fn(
             button::Status::Hovered | button::Status::Pressed => (hovered, text),
             button::Status::Disabled => (normal, text.scale_alpha(0.45)),
         };
-        button::Style { background: Some(background.into()), text_color: text, border: rounded(radius), shadow: Shadow::default(), snap: true }
+        button::Style {
+            background: Some(background.into()),
+            text_color: text,
+            border: rounded(radius),
+            shadow: Shadow::default(),
+            snap: true,
+        }
     }
 }
 
@@ -123,9 +134,21 @@ mod tests {
     #[test]
     fn text_is_readable_on_every_surface() {
         let pairs = [
-            (TEXT, BASE), (TEXT, SURFACE), (TEXT, RAISED), (TEXT, HOVER), (Color::WHITE, DANGER), (TEXT, DEEP),
-            (MUTED, BASE), (MUTED, SURFACE), (MUTED, RAISED), (AMBER, SURFACE), (AMBER, BASE), (GREEN, SURFACE),
-            (DANGER_TEXT, SURFACE), (DANGER_TEXT, BASE), (BASE, ACCENT),
+            (TEXT, BASE),
+            (TEXT, SURFACE),
+            (TEXT, RAISED),
+            (TEXT, HOVER),
+            (Color::WHITE, DANGER),
+            (TEXT, DEEP),
+            (MUTED, BASE),
+            (MUTED, SURFACE),
+            (MUTED, RAISED),
+            (AMBER, SURFACE),
+            (AMBER, BASE),
+            (GREEN, SURFACE),
+            (DANGER_TEXT, SURFACE),
+            (DANGER_TEXT, BASE),
+            (BASE, ACCENT),
         ];
         for (text, background) in pairs {
             let contrast = text.relative_contrast(background);

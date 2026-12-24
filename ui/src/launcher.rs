@@ -13,7 +13,11 @@ fn files() -> [PathBuf; 3] {
     let base = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()).map(PathBuf::from);
     let base = base.unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/share"));
     let applications = base.join("applications");
-    [applications.join(format!("{ID}.desktop")), base.join(format!("icons/hicolor/scalable/apps/{ID}.svg")), applications.join(format!("{ID}d.desktop"))]
+    [
+        applications.join(format!("{ID}.desktop")),
+        base.join(format!("icons/hicolor/scalable/apps/{ID}.svg")),
+        applications.join(format!("{ID}d.desktop")),
+    ]
 }
 
 pub fn install() -> io::Result<()> {

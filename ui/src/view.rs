@@ -44,10 +44,15 @@ fn header<'a>() -> View<'a> {
     let small = |icon: Icon, message| {
         button(icon.view(16.0, MUTED)).padding(8).style(theme::fill(Color::TRANSPARENT, RAISED, MUTED, 8.0)).on_press(message)
     };
-    let bar = row![text("stoop").size(14).font(BOLD), Space::new().width(Length::Fill), small(Icon::Minimize, Message::Minimize), small(Icon::Close, Message::Close)]
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .padding(Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 20.0 });
+    let bar = row![
+        text("stoop").size(14).font(BOLD),
+        Space::new().width(Length::Fill),
+        small(Icon::Minimize, Message::Minimize),
+        small(Icon::Close, Message::Close)
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center)
+    .padding(Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 20.0 });
     mouse_area(bar).on_press(Message::Drag).into()
 }
 
@@ -68,7 +73,11 @@ fn mode(app: &App) -> View<'_> {
             .style(theme::fill(normal, hovered, color, 9.0))
             .on_press_maybe((!app.is_locked()).then_some(Message::Access(access)))
     };
-    let switch = container(row![choice("Safe", Access::Safe, TEXT, HOVER), choice("Full Access", Access::Full, AMBER, AMBER.scale_alpha(0.18))].spacing(4)).padding(4).style(theme::card);
+    let switch = container(
+        row![choice("Safe", Access::Safe, TEXT, HOVER), choice("Full Access", Access::Full, AMBER, AMBER.scale_alpha(0.18))].spacing(4),
+    )
+    .padding(4)
+    .style(theme::card);
     let about = match app.access {
         Access::Safe => text("Asks you before anything risky").color(MUTED),
         Access::Full => text("At your own risk: clicks and forms run without asking").color(AMBER),
@@ -143,10 +152,24 @@ fn ticker(app: &App) -> View<'_> {
             Kind::Stopped => "Stopped",
             Kind::Answer => "stoop",
         };
-        row![text(mark).size(12).font(BOLD).color(color).width(50), text(&line.text).size(SMALL).color(if line.kind == Kind::Step { MUTED } else { TEXT })].spacing(6).into()
+        row![
+            text(mark).size(12).font(BOLD).color(color).width(50),
+            text(&line.text).size(SMALL).color(if line.kind == Kind::Step { MUTED } else { TEXT })
+        ]
+        .spacing(6)
+        .into()
     });
     let list = column(lines).spacing(5).padding([10, 14]).width(Length::Fill);
-    container(scrollable(list).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4))).anchor_bottom().height(TICKER).width(Length::Fill).style(theme::scroll)).style(theme::card).into()
+    container(
+        scrollable(list)
+            .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+            .anchor_bottom()
+            .height(TICKER)
+            .width(Length::Fill)
+            .style(theme::scroll),
+    )
+    .style(theme::card)
+    .into()
 }
 
 fn download(offer: &Offer) -> View<'_> {
@@ -156,8 +179,14 @@ fn download(offer: &Offer) -> View<'_> {
     };
     let content = match offer.done {
         None => column![
-            text(format!("{} is not on this computer yet. Download {} MB from huggingface.co? Your voice stays here.", offer.models[0].name, size(offer.total()).max(1))).size(SMALL),
-            row![action("Download", Message::Download(true), ACCENT, BASE), action("Not now", Message::Download(false), RAISED, TEXT)].spacing(8),
+            text(format!(
+                "{} is not on this computer yet. Download {} MB from huggingface.co? Your voice stays here.",
+                offer.models[0].name,
+                size(offer.total()).max(1)
+            ))
+            .size(SMALL),
+            row![action("Download", Message::Download(true), ACCENT, BASE), action("Not now", Message::Download(false), RAISED, TEXT)]
+                .spacing(8),
         ],
         Some(done) => column![
             text(format!("Downloading {}: {} of {} MB", offer.models[0].name, size(done), size(offer.total()))).size(SMALL),
@@ -177,7 +206,11 @@ fn command(app: &App) -> View<'_> {
         .size(14)
         .padding([12, 14])
         .style(theme::input);
-    let (icon, message) = if running { (Icon::Stop, Some(Message::Cancel)) } else { (Icon::Send, (free && !app.draft.trim().is_empty()).then_some(Message::Submit)) };
+    let (icon, message) = if running {
+        (Icon::Stop, Some(Message::Cancel))
+    } else {
+        (Icon::Send, (free && !app.draft.trim().is_empty()).then_some(Message::Submit))
+    };
     let (normal, hovered, color) = if message.is_some() { (ACCENT, TEXT, BASE) } else { (SURFACE, SURFACE, MUTED) };
     let send = button(icon.view(20.0, color)).padding(12).style(theme::fill(normal, hovered, color, 12.0)).on_press_maybe(message);
     row![field, send].spacing(8).align_y(Alignment::Center).into()

@@ -136,7 +136,8 @@ impl Orb {
         let rest = 0.5_f32.powf(seconds / SETTLE);
         let (light, dark) = self.mood.color();
         let near = |from: f32, to: f32| if (from - to).abs() < 0.004 { to } else { to + (from - to) * rest };
-        let blend = |from: Color, to: Color| Color { r: near(from.r, to.r), g: near(from.g, to.g), b: near(from.b, to.b), a: near(from.a, to.a) };
+        let blend =
+            |from: Color, to: Color| Color { r: near(from.r, to.r), g: near(from.g, to.g), b: near(from.b, to.b), a: near(from.a, to.a) };
         (self.light, self.dark) = (blend(self.light, light), blend(self.dark, dark));
         self.glow = near(self.glow, self.mood.glow());
         self.level = near(self.level, self.loudness);
@@ -187,7 +188,13 @@ impl Orb {
             }
         }
         let size = 34.0;
-        self.mood.icon().draw(frame, center, size, Color::WHITE.scale_alpha(if self.mood == Mood::Offline { 0.6 } else { 0.96 }), self.time);
+        self.mood.icon().draw(
+            frame,
+            center,
+            size,
+            Color::WHITE.scale_alpha(if self.mood == Mood::Offline { 0.6 } else { 0.96 }),
+            self.time,
+        );
     }
 
     fn is_waving(&self) -> bool {
@@ -221,7 +228,8 @@ struct View<'a, Message> {
 
 impl<Message> View<'_, Message> {
     fn is_over(&self, bounds: Rectangle, cursor: Cursor) -> bool {
-        self.on_press.is_some() && cursor.position_in(bounds).is_some_and(|at| at.distance(Point::new(bounds.width / 2.0, bounds.height / 2.0)) <= RADIUS + 8.0)
+        self.on_press.is_some()
+            && cursor.position_in(bounds).is_some_and(|at| at.distance(Point::new(bounds.width / 2.0, bounds.height / 2.0)) <= RADIUS + 8.0)
     }
 }
 
@@ -277,7 +285,9 @@ impl Icon {
             let arc = Arc { center: at(x, y), radius: radius * scale, start_angle: Degrees(from).into(), end_angle: Degrees(to).into() };
             frame.stroke(&Path::new(|path| path.arc(arc)), stroke);
         };
-        let square = |x: f32, y: f32, width: f32, height: f32, radius: f32| Path::rounded_rectangle(at(x, y), Size::new(width * scale, height * scale), (radius * scale).into());
+        let square = |x: f32, y: f32, width: f32, height: f32, radius: f32| {
+            Path::rounded_rectangle(at(x, y), Size::new(width * scale, height * scale), (radius * scale).into())
+        };
         match self {
             Self::Mic => {
                 frame.fill(&square(9.0, 2.0, 6.0, 13.0, 3.0), color);

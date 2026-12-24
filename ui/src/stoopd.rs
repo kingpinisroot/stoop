@@ -190,7 +190,8 @@ mod tests {
         let stoopd = Stoopd::with(ours, None).unwrap();
         let (wait, status) = (stoopd.changed("idle"), stoopd.call("daemon.status", json!({})));
         let mut lines = BufReader::new(theirs.try_clone().unwrap()).lines();
-        let ids: Vec<Value> = (0..2).map(|_| serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap()["id"].take()).collect();
+        let ids: Vec<Value> =
+            (0..2).map(|_| serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap()["id"].take()).collect();
         // Die zweite Antwort kommt zuerst.
         let mut theirs = theirs;
         writeln!(theirs, "{}", json!({ "id": ids[1], "error": { "message": "nein" } })).unwrap();

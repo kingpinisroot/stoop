@@ -331,14 +331,21 @@ impl App {
                 self.selected();
             }
             Message::Draft(draft) if !self.is_locked() => self.draft = draft,
-            Message::Submit if !self.is_locked() => {
+            // Ohne Daemon bleibt der Text im Feld stehen.
+            Message::Submit if !self.is_locked() && self.stoopd.is_some() => {
                 let task = self.draft.trim().to_owned();
                 if !task.is_empty() {
                     self.draft.clear();
                     return self.begin(task);
                 }
             }
-            Message::Access(_) | Message::HandsFree(_) | Message::Speak(_) | Message::Language(_) | Message::Backend(_) | Message::Draft(_) | Message::Submit => {}
+            Message::Access(_)
+            | Message::HandsFree(_)
+            | Message::Speak(_)
+            | Message::Language(_)
+            | Message::Backend(_)
+            | Message::Draft(_)
+            | Message::Submit => {}
             Message::Download(yes) => return self.download(yes),
             Message::Progress(done) => {
                 if let Some(offer) = &mut self.offer {
@@ -404,7 +411,8 @@ impl App {
         let old = why.contains("daemon.wait");
         self.stop_everything();
         (self.foreign, self.cancelling, self.killing) = (false, false, false);
-        self.note = Some(if old { "The running stoopd is older than this control center. Update it: cargo install stoopd".into() } else { why });
+        self.note =
+            Some(if old { "The running stoopd is older than this control center. Update it: cargo install stoopd".into() } else { why });
         connect(Duration::from_secs(1))
     }
 
@@ -458,7 +466,8 @@ impl App {
             return Task::none();
         }
         let cancel = self.cancel();
-        let previous = self.previous.as_ref().filter(|(.., at)| at.elapsed() < CONTEXT).map(|(task, outcome, _)| (task.clone(), outcome.clone()));
+        let previous =
+            self.previous.as_ref().filter(|(.., at)| at.elapsed() < CONTEXT).map(|(task, outcome, _)| (task.clone(), outcome.clone()));
         self.line(Kind::Task, &task);
         let job = Job { task, access: self.access, previous };
         if self.cancelling {
@@ -623,22 +632,25 @@ impl App {
                 self.note = Some(why);
                 return task;
             }
-            Event::Interrupt { text, .. } => {
+            Event::Interrupt(text) => {
                 let task = self.cancel();
-                self.note = Some(format!("Stopped, because you said “{}”.", short(&text)));
+                self.note = Some(match text.as_str() {
+                    "" => "Stopped, because someone spoke.".into(),
+                    text => format!("Stopped, because you said “{}”.", short(text)),
+                });
                 return task;
             }
-            Event::Heard { text, pushed, .. } => {
+            Event::Brief(text) => self.note = Some(too_short(&text)),
+            Event::Heard(text) => {
                 self.decoding = false;
                 // Kill und Unlock gehen nur mit der Hand.
                 if self.is_down() {
                     return Task::none();
                 }
                 match words::meaning(&text) {
-                    _ if words::is_stop(&text) => self.note = Some("Nothing is running.".into()),
+                    _ if words::is_stop(&text) => self.note = Some(format!("You said “{}”, so nothing was started.", short(&text))),
                     Meaning::Command => return self.begin(text),
-                    _ if pushed => return self.begin(text),
-                    _ => self.note = Some(format!("I heard “{}”. Say a whole sentence to start a task.", short(&text))),
+                    _ => self.note = Some(too_short(&text)),
                 }
             }
         }
@@ -755,10 +767,15 @@ fn spawn_or_drop(stoopd: Arc<Stoopd>) -> std::io::Result<std::thread::JoinHandle
     std::thread::Builder::new().spawn(move || drop(stoopd))
 }
 
-/// Gehörtes für einen Hinweis, ohne Satzzeichen am Ende
+fn too_short(text: &str) -> String {
+    format!("I heard “{}”. Say a whole sentence to start a task.", short(text))
+}
+
+/// Gehörtes für einen Hinweis: ohne Satzzeichen am Ende, und von langen Sätzen nur das Ende, darin steckt das „Stopp“.
 pub fn short(text: &str) -> String {
     let text = text.trim_end_matches(['.', '!', '?']);
-    if text.chars().count() <= 40 { text.into() } else { text.chars().take(39).chain(['…']).collect() }
+    let excess = text.chars().count().saturating_sub(40);
+    if excess == 0 { text.into() } else { ['…'].into_iter().chain(text.chars().skip(excess)).collect() }
 }
 
 fn input(event: Event, handled: Handled, _: window::Id) -> Option<Message> {
@@ -821,7 +838,7 @@ mod tests {
     }
 
     fn say(app: &mut App, text: &str) {
-        let _ = app.update(Message::Voice(voice::Event::Heard { text: text.into(), pushed: false, took: Duration::ZERO }));
+        let _ = app.update(Message::Voice(voice::Event::Heard(text.into())));
     }
 
     #[test]
@@ -862,7 +879,7 @@ mod tests {
         let (mut app, mut daemon) = app();
         start(&mut app, "Open the calculator");
         let first = app.run.as_ref().unwrap().id;
-        let _ = app.update(Message::Voice(voice::Event::Interrupt { text: "nein öffne".into(), stop: false }));
+        let _ = app.update(Message::Voice(voice::Event::Interrupt("nein öffne".into())));
         assert_eq!(daemon.method(), "safety.cancel");
         assert!(app.run.is_none());
         say(&mut app, "nein öffne den Editor");
@@ -892,10 +909,10 @@ mod tests {
     fn stop_alone_starts_nothing() {
         let (mut app, mut daemon) = app();
         start(&mut app, "Open the calculator");
-        let _ = app.update(Message::Voice(voice::Event::Interrupt { text: "Stopp".into(), stop: true }));
+        let _ = app.update(Message::Voice(voice::Event::Interrupt("Stopp".into())));
         assert_eq!(daemon.method(), "safety.cancel");
         let _ = app.update(Message::Cancelled);
-        for text in ["Stopp", "Shop", "Ja bitte"] {
+        for text in ["Stopp", "Shop", "Ja bitte", "Open the calculator. Stop it!"] {
             say(&mut app, text);
             assert!(app.run.is_none(), "{text}");
         }

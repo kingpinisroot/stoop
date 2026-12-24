@@ -111,7 +111,9 @@ async fn run(job: Job, mut stopped: watch::Receiver<Stop>, out: &mut Sender<Even
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!("{} is missing. Install Node.js 24 and run: npm install -g stoop-cli", program.display()),
+            std::io::ErrorKind::NotFound => {
+                format!("{} is missing. Install Node.js 24 and run: npm install -g stoop-cli", program.display())
+            }
             _ => format!("The agent does not start: {e}"),
         })?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
@@ -225,11 +227,17 @@ mod tests {
         let phase = r#"echo '{"type":"phase","phase":"acting"}'"#;
 
         // Der Auftrag kommt an, und zwar über stdin.
-        let (seen, _) = run(r#"read -r job; case "$job" in *'"access":"full"'*'"task":"Test"'*) echo '{"type":"end","result":"done","text":"ok"}';; esac"#, |_| {}).await;
+        let (seen, _) = run(
+            r#"read -r job; case "$job" in *'"access":"full"'*'"task":"Test"'*) echo '{"type":"end","result":"done","text":"ok"}';; esac"#,
+            |_| {},
+        )
+        .await;
         assert_eq!(seen, [end(Outcome::Done, "ok")]);
         let (seen, _) = run("echo Erste >&2; echo 'Key is missing' >&2; exit 1", |_| {}).await;
         assert_eq!(seen, [end(Outcome::Error, "Key is missing")]);
-        let polite = format!("read -r job; {phase}; read -r word; [ \"$word\" = cancel ] && echo '{{\"type\":\"end\",\"result\":\"cancelled\",\"text\":\"x\"}}'");
+        let polite = format!(
+            "read -r job; {phase}; read -r word; [ \"$word\" = cancel ] && echo '{{\"type\":\"end\",\"result\":\"cancelled\",\"text\":\"x\"}}'"
+        );
         let (seen, took) = run(&polite, Handle::cancel).await;
         assert_eq!((seen.last(), took < GRACE), (Some(&end(Outcome::Cancelled, "x")), true));
         let deaf = format!("{phase}; exec sleep 20");
