@@ -35,7 +35,7 @@ async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[],
   await once(server, "listening");
   t.after(() => (server.closeAllConnections(), server.close()));
   const provider = new Kind("geheim", { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, ...more });
-  return { seen, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
+  return { seen, provider, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
 }
 const send = (...chunks: string[]) => (res: ServerResponse) => {
   // Absichtlich an unpassenden Stellen zerteilt, so kommt es auch aus dem Netz.
@@ -78,6 +78,17 @@ suite("DeepSeek", { concurrency: true }, () => {
     const { seen, next } = await serve(t, [status(503), send(chunk({ content: "ok" }, "stop"))]);
     assert.equal((await next()).text, "ok");
     assert.equal(seen.length, 2);
+  });
+
+  test("reicht Argumente in Stücken weiter und fragt danach nicht von selbst noch einmal", async (t) => {
+    const cut = [part(0, "a", "act", '{"act'), part(0, undefined, undefined, 'ions": []'), chunk({}, "insufficient_system_resource")];
+    const { seen, provider } = await serve(t, [send(...cut), send(...cut), send(chunk({ content: "ganz" }, "stop"))]);
+    const heard: string[][] = [], signal = new AbortController().signal;
+    await assert.rejects(provider.next(REQUEST, signal, (...piece) => heard.push(piece)), /cut off/);
+    assert.deepEqual(heard, [["a", "act", '{"act'], ["a", "act", 'ions": []']]);
+    assert.equal(seen.length, 1);
+    // Hört niemand zu, ist auch nichts passiert, und ein zweiter Versuch schadet nicht.
+    assert.equal((await provider.next(REQUEST, signal)).text, "ganz");
   });
 
   test("versucht es nach einer abgebrochenen Antwort noch einmal", async (t) => {

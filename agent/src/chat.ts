@@ -1,7 +1,7 @@
 // Die OpenAI-kompatible Chat-API, wie sie mehrere Anbieter sprechen. Was sie unterscheidet, steht in `Api`.
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Pace } from "./pace.ts";
-import { Busy, type Image, type Provider, type Reply, type Request, type Turn } from "./provider.ts";
+import { Busy, type Image, type Listen, type Provider, type Reply, type Request, type Turn } from "./provider.ts";
 
 const ATTEMPTS = 3;
 
@@ -41,7 +41,7 @@ export class Chat implements Provider {
     this.#api = api;
   }
 
-  async next({ system, tools, turns }: Request, signal: AbortSignal): Promise<Reply> {
+  async next({ system, tools, turns }: Request, signal: AbortSignal, listen?: Listen): Promise<Reply> {
     const start = performance.now();
     const { options, pictures_from_user } = this.#api;
     const body = JSON.stringify({
@@ -49,17 +49,19 @@ export class Chat implements Provider {
       tools: tools.map((tool) => ({ type: "function", function: tool })),
       messages: [{ role: "system", content: system }, ...turns.flatMap((turn) => messages(turn, pictures_from_user))],
     });
+    let heard = false;
+    const pass: Listen = (...piece) => (heard = true, listen?.(...piece));
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.#ask(body, start, signal);
+        return await this.#ask(body, start, signal, pass);
       } catch (error) {
-        if (signal.aborted || error instanceof Refused || error instanceof Busy || attempt === ATTEMPTS) throw error;
+        if (signal.aborted || listen && heard || error instanceof Refused || error instanceof Busy || attempt === ATTEMPTS) throw error;
         await sleep(attempt * 1000, undefined, { signal });
       }
     }
   }
 
-  async #ask(body: string, start: number, signal: AbortSignal): Promise<Reply> {
+  async #ask(body: string, start: number, signal: AbortSignal, listen: Listen): Promise<Reply> {
     const { name, key, base, pace, silence_ms = 30_000 } = this.#api;
     const early = pace?.take();
     if (early) throw new Busy(full(name), early);
@@ -82,6 +84,7 @@ export class Chat implements Provider {
         const { index = calls.length, function: piece, ...extra } = part;
         const call = (calls[index] ??= { ...extra, type: "function", function: { name: piece.name, arguments: "" } });
         call.function.arguments += piece?.arguments ?? "";
+        if (piece?.arguments) listen(call.id, call.function.name, piece.arguments);
       }
       finish = finish_reason ?? finish;
       usage = data.usage ?? usage;

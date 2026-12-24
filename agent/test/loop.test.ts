@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { suite, test, type TestContext } from "node:test";
-import { BLOCKED, CANCELLED, Daemon, INVALID, KILLED, NO_SESSION } from "../src/daemon.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { BLOCKED, CANCELLED, Daemon, INVALID, KILLED, NO_SESSION, RpcError } from "../src/daemon.ts";
 import { Pause, run, type Options, type Phase, type StepLog } from "../src/loop.ts";
 import { Busy, type Call, type Provider, type Reply, type Request } from "../src/provider.ts";
 
@@ -386,5 +387,112 @@ suite("mehrere Aktionen in einem Aufruf", () => {
     await start(fake, model, { pause, phase: (phase) => { if (phase === "paused") setTimeout(() => pause.end(), 20); } }).outcome;
     assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. .*user paused you here/);
     assert.ok(!fake.inputs().includes("input.key"));
+  });
+});
+
+suite("Aktionen, während die Antwort noch ankommt", () => {
+  const press = (keys: string, critical = false) => ({ action: "key", keys, critical });
+  /** Schickt die Liste Aktion für Aktion und wartet nach jeder auf `gap`. Danach kommt die ganze Antwort oder ein Fehler. */
+  function streaming(actions: object[], gap: (i: number) => unknown = () => sleep(30), end?: Error, args: unknown = { actions }) {
+    const whole = { ...reply("a"), calls: [{ id: "x", name: "act", args }] };
+    const model = script(...(end ? [] : [whole]), reply("fertig")), listened: boolean[] = [];
+    let first = true;
+    const provider: Provider = {
+      next: async (request, signal, listen) => {
+        listened.push(!!listen);
+        if (!first) return model.provider.next(request, signal);
+        first = false;
+        listen?.("x", "act", '{"actions": [');
+        for (const [i, action] of actions.entries()) {
+          listen?.("x", "act", `${i ? ", " : ""}${JSON.stringify(action)}`);
+          await gap(i);
+          signal.throwIfAborted();
+        }
+        if (end) throw end;
+        return model.provider.next(request, signal);
+      },
+    };
+    return { ...model, provider, listened };
+  }
+
+  test("laufen sofort und nur einmal", async (t) => {
+    const early: string[][] = [], fake = await daemon(t);
+    const model = streaming([press("a"), press("b"), press("c")], async () => { await sleep(30); early.push(fake.inputs()); });
+    const { log, outcome } = start(fake, model);
+    assert.equal((await outcome).done, true);
+    assert.deepEqual(early.map(({ length }) => length), [1, 2, 3]);
+    assert.deepEqual(fake.calls.filter(({ method }) => method === "input.key").map(({ params }) => params.keys), ["a", "b", "c"]);
+    assert.deepEqual(results(model.seen[1]), ["All 3 actions done."]);
+    assert.deepEqual(log[0].actions.map(({ result }) => result), ["Done.", "Done.", "Done."]);
+  });
+
+  test("ab der ersten kritischen Aktion wartet alles auf die ganze Antwort und auf den Nutzer", async (t) => {
+    const early: number[] = [], fake = await daemon(t, { "safety.confirm": () => ({ allowed: false, changed: false }) });
+    const model = streaming([press("a"), press("Delete"), press("c")], async () => { await sleep(30); early.push(fake.inputs().length); });
+    await start(fake, model).outcome;
+    assert.deepEqual(early, [1, 1, 1]);
+    assert.deepEqual(fake.inputs(), ["input.key"]);
+    const question = fake.calls.find(({ method }) => method === "safety.confirm")!.params.text;
+    assert.match(question, /Press Delete.*\nAlso: “Press c”/);
+    assert.doesNotMatch(question, /Press a/);
+    assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. Not executed because the user declined.*\n3\. Not executed because the user declined/);
+  });
+
+  test("bricht die Antwort ab, läuft nichts doppelt und das Modell erfährt, was schon geschah", async (t) => {
+    const fake = await daemon(t), model = streaming([press("a"), press("b")], undefined, new Error("connection lost"));
+    const { log, outcome } = start(fake, model);
+    assert.deepEqual(await outcome, { done: true, text: "fertig" });
+    assert.equal(fake.inputs().length, 2);
+    assert.deepEqual(log.length, 1);
+    assert.match((model.seen[0][0] as { text: string }).text, /broke off.*\nPress a: Done\.\nPress b: Done\.\nLook at the new screenshot/s);
+    // Danach ohne Streaming, denn mit dieser Verbindung stimmt etwas nicht.
+    assert.deepEqual(model.listened, [true, false]);
+  });
+
+  test("bricht sie ab, bevor etwas lief, wird einfach noch einmal gefragt", async (t) => {
+    const fake = await daemon(t), model = streaming([press("Delete")], undefined, new Error("connection lost"));
+    assert.equal((await start(fake, model).outcome).done, true);
+    assert.deepEqual(fake.inputs(), []);
+    assert.doesNotMatch((model.seen[0][0] as { text: string }).text, /broke off/);
+  });
+
+  for (const code of [KILLED, CANCELLED]) {
+    test(`Fehler ${code} beendet auch die Anfrage an das Modell`, async (t) => {
+      const begin = performance.now(), fake = await daemon(t, { "input.key": () => fail(code) });
+      const model = streaming([press("a"), press("b")], () => sleep(200));
+      await assert.rejects(start(fake, model).outcome, (error) => error instanceof RpcError && error.code === code);
+      assert.ok(performance.now() - begin < 1000);
+      assert.deepEqual(fake.inputs(), ["input.key"]);
+      assert.equal(model.seen.length, 0);
+    });
+  }
+
+  test("ein Abbruch mitten im Strom lässt die nächste Aktion nicht mehr laufen", async (t) => {
+    const stop = new AbortController(), fake = await daemon(t);
+    const model = streaming([press("a"), press("b"), press("c")], (i) => (i === 1 ? stop.abort(new Error("cancelled")) : sleep(30)));
+    await assert.rejects(start(fake, model, { signal: stop.signal }).outcome, /cancelled/);
+    assert.ok(fake.inputs().length <= 2);
+    assert.equal(model.seen.length, 0);
+  });
+
+  test("scheitert eine Aktion, bleibt der Rest liegen", async (t) => {
+    const fake = await daemon(t, { "input.key": () => fail(-32005, "nein") }), model = streaming([press("a"), press("b")]);
+    await start(fake, model).outcome;
+    assert.equal(fake.inputs().length, 1);
+    assert.match(results(model.seen[1])[0], /^1\. Failed: nein\n2\. Not executed because an earlier action/);
+  });
+
+  test("in einer Pause bleibt der Rest liegen, und was lief, geht nicht verloren", async (t) => {
+    const pause = new Pause(), fake = await daemon(t, { "input.key": () => (pause.begin(), {}) }), model = streaming([press("a"), press("b")]);
+    await start(fake, model, { pause, phase: (phase) => { if (phase === "paused") setTimeout(() => pause.end(), 20); } }).outcome;
+    assert.equal(fake.inputs().length, 1);
+    assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. .*paused/);
+  });
+
+  test("ist die Antwort am Ende kaputt, steht das neben dem, was schon lief", async (t) => {
+    const fake = await daemon(t), model = streaming([press("a")], undefined, undefined, null);
+    await start(fake, model).outcome;
+    assert.equal(fake.inputs().length, 1);
+    assert.match(results(model.seen[1])[0], /^1\. Done\.\n2\. The arguments are not a valid JSON object/);
   });
 });

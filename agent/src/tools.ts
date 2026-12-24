@@ -1,6 +1,7 @@
 // Werkzeuge für das Modell und die festen Regeln, wann vorher ein Mensch gefragt wird.
 import type { Shot } from "./daemon.ts";
-import type { Call, Tool } from "./provider.ts";
+import { Items } from "./partial.ts";
+import type { Call, Listen, Tool } from "./provider.ts";
 
 /** `safe` fragt bei allem Kritischen. `full` fragt nur noch bei Zerstörerischem und bei Geld. */
 export type Access = "safe" | "full";
@@ -78,11 +79,23 @@ export function unpack(call: Call): Call[] {
   if (call.name !== "act") return [call];
   const list = (call.args as { actions?: unknown } | null | undefined)?.actions;
   if (!Array.isArray(list) || !list.length) return [{ ...call, args: undefined }];
-  return list.map((item) => {
-    if (typeof item !== "object" || item === null) return { ...call, args: undefined };
-    const { action, ...args } = item;
-    return { id: call.id, name: String(action), args };
-  });
+  return list.map((item) => single(call.id, item));
+}
+
+function single(id: string, item: unknown): Call {
+  if (typeof item !== "object" || item === null) return { id, name: "act", args: undefined };
+  const { action, ...args } = item as Record<string, unknown>;
+  return { id, name: String(action), args };
+}
+
+/** Wie `unpack`, aber für eine Antwort, die noch ankommt: liefert jede Aktion, sobald sie vollständig ist. */
+export function unpacker(): (...piece: Parameters<Listen>) => Call[] {
+  const lists = new Map<string, Items>();
+  return (id, name, piece) => {
+    if (name !== "act") return [];
+    if (!lists.has(id)) lists.set(id, new Items("actions"));
+    return lists.get(id)!.push(piece).map((item) => single(id, item));
+  };
 }
 
 const CLICKS: Record<string, [string, string, number]> = {

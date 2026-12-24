@@ -34,10 +34,14 @@ export class Busy extends Error {
   }
 }
 
+/** Bekommt die Argumente eines Aufrufs in Stücken, während die Antwort noch ankommt. */
+export type Listen = (id: string, name: string, piece: string) => void;
+
 export interface Provider {
   /** In so viele Teile zerlegt das Modell Breite und Höhe des Bildes. Ohne Angabe nennt es Pixel. */
   readonly grid?: number;
   /** So viel Bild verträgt das Modell gut. Der Daemon verkleinert, was darüber liegt. */
   readonly picture?: { max_pixels: number; quality: number };
-  next(request: Request, signal: AbortSignal): Promise<Reply>;
+  /** Hat `listen` schon etwas bekommen, versucht es ein Anbieter nach einem Fehler nicht selbst noch einmal. */
+  next(request: Request, signal: AbortSignal, listen?: Listen): Promise<Reply>;
 }

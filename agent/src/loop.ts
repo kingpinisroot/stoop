@@ -2,8 +2,8 @@
 import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BLOCKED, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError, type Daemon, type Shot } from "./daemon.ts";
-import { Busy, type Image, type Provider, type Reply, type Turn } from "./provider.ts";
-import { pixels, planner, short, toolbox, unpack, type Access, type Step } from "./tools.ts";
+import { Busy, type Call, type Image, type Listen, type Provider, type Reply, type Turn } from "./provider.ts";
+import { pixels, planner, short, toolbox, unpack, unpacker, type Access, type Step } from "./tools.ts";
 
 export type StepLog = {
   step: number;
@@ -13,7 +13,7 @@ export type StepLog = {
   encode_ms: number;
   ttft_ms: number;
   model_ms: number;
-  /** Eingaben samt Warten, ohne die Zeit, in der eine Rückfrage offen war. */
+  /** Eingaben samt Warten, ohne die Zeit, in der eine Rückfrage offen war. Was davon lief, während die Antwort noch kam, steckt auch in `model_ms`. */
   input_ms: number;
   confirm_ms: number;
   total_ms: number;
@@ -96,10 +96,12 @@ Rules:
 - Never enter passwords, PINs, one-time codes or payment data. Stop and ask the user to do it.
 - You run in a window named "stoop" or in a terminal. That window belongs to the user. Do not click or type in it and do not close it. What it shows, for example "Thinking" or "Working on it", is about you: never wait for it.`;
 
-const DECLINED = "The user declined, so nothing in this reply was executed. Do not try to reach the same effect another way. "
+const DECLINED = "Not executed because the user declined. The same goes for everything after it in this reply. Do not try to reach the same effect another way. "
   + "Go on only with parts of the task that do not need it, otherwise stop and explain.";
-const CHANGED = "The user agreed, but the target looks different now, so nothing in this reply was executed. Answering the question probably closed a menu. "
+const CHANGED = "The user agreed, but the target looks different now, so this was not executed. Answering the question probably closed a menu. "
   + "Look at the new screenshot. If a menu has to be open, send the actions that open it and this one together in one reply.";
+const DONE = "Done.";
+const FAILED = "Not executed because an earlier action in this reply failed.";
 const PAUSED = "Not executed because the user paused you here. Now you may go on, but the user may have changed something. Look at the new screenshot first.";
 
 export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase = () => {}, max_steps = 50 }: Options): Promise<Outcome> {
@@ -111,20 +113,20 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   const turns: Turn[] = [{ role: "user", text: `${before}Task: ${task}` }];
   const tried = new Map<string, number>();
   const declined: [number, number][] = [];
-  let last = "", failures = 0;
+  let last = "", failures = 0, eager = true;
 
   await daemon.call("session.start");
   try {
     for (let step = 1; step <= max_steps; step++) {
-      const { shot, reply, start } = await think();
-      const { results, ...acted } = await act(reply);
+      const { shot, reply, start, batch } = await think();
+      const { results, ...acted } = await act(reply, batch);
       report({
         step, text: reply.text, ...acted,
         capture_ms: shot.capture_ms, encode_ms: shot.encode_ms, ttft_ms: reply.ttft_ms, model_ms: reply.total_ms,
         total_ms: since(start), tokens: reply.tokens,
       });
       if (!reply.calls.length) return reply.text ? { done: true, text: reply.text } : { done: false, text: "The model gave no answer." };
-      const failure = acted.actions.find(({ result }) => result !== "Done." && result !== PAUSED);
+      const failure = acted.actions.find(({ result }) => result !== DONE && result !== PAUSED);
       failures = failure ? failures + 1 : 0;
       if (failure && failures === FAILURES) return { done: false, text: `Gave up after ${FAILURES} failed attempts. The last one: ${failure.label}: ${failure.result}` };
       // Ohne Thinking dreht sich das Modell gern im Kreis, denn die alten Bilder sieht es nicht mehr.
@@ -152,18 +154,85 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       const shot = await look();
       show(shot);
       phase("thinking");
+      const batch = begin(shot);
       try {
-        const reply = await provider.next({ system: system(shot, grid), tools, turns }, signal);
-        if (pause.on) {
+        const reply = await provider.next({ system: system(shot, grid), tools, turns }, batch.signal, eager ? batch.listen : undefined);
+        await batch.settled();
+        if (pause.on && !batch.answers.length) {
           waited--;
           continue;
         }
-        return { shot, start, reply: { ...reply, calls: reply.calls.flatMap(unpack).map((call) => pixels(call, grid, shot)) } };
+        return { shot, start, reply, batch };
       } catch (error) {
-        if (!(error instanceof Busy) || waited === WAITS) throw error;
-        phase("waiting");
-        await sleep(error.seconds * 1000, undefined, { signal });
+        await batch.settled();
+        if (error instanceof Busy && waited !== WAITS) {
+          phase("waiting");
+          await sleep(error.seconds * 1000, undefined, { signal });
+        } else if (batch.heard && !signal.aborted) {
+          // Noch einmal dieselbe Frage hieße, dieselben Aktionen noch einmal auszuführen.
+          eager = false;
+          const ran = batch.answers.map((answer, i) => `${batch.steps[i].label}: ${answer}`);
+          const turn = turns.at(-1)!;
+          if (ran.length && turn.role !== "assistant") turn.text += `\nYour reply to this broke off, but these actions of it were already carried out:\n${ran.join("\n")}\nLook at the new screenshot and go on from there.`;
+        } else throw error;
       }
+    }
+  }
+
+  /**
+   * Die Aktionen einer Antwort. Was nicht kritisch ist, läuft schon, während der Rest noch ankommt. Ab der ersten
+   * kritischen oder unbrauchbaren Aktion wartet alles auf die ganze Antwort, denn der Nutzer soll sie vollständig sehen.
+   */
+  function begin(shot: Shot) {
+    const calls: Call[] = [], steps: Step[] = [], answers: string[] = [];
+    const unpacked = unpacker(), broken = new AbortController();
+    let running = Promise.resolve(), waiting = false, thrown: { error: unknown } | undefined;
+    const batch = {
+      steps, answers, heard: false, input_ms: 0,
+      signal: AbortSignal.any([signal, broken.signal]),
+      listen: ((...piece) => {
+        batch.heard = true;
+        for (const call of unpacked(...piece)) if (!waiting) add(call);
+      }) as Listen,
+      /** Wartet, bis die laufende Aktion fertig ist. Danach kommt nichts mehr von selbst dazu. */
+      settled: async () => {
+        waiting = true;
+        await running;
+        if (thrown) throw thrown.error;
+      },
+      /** Ergänzt, was die fertige Antwort noch enthält. Ist sie kaputt, passt schon der Anfang nicht, und genau das steht dann da. */
+      complete: (all: Call[]) => {
+        const same = calls.findIndex((call, i) => JSON.stringify(call) !== JSON.stringify(all[i]));
+        all.slice(same < 0 ? calls.length : same).forEach(take);
+      },
+      ids: () => calls.map(({ id }) => id),
+    };
+    return batch;
+
+    function take(call: Call): Step {
+      const step = plan(pixels(call, grid, shot));
+      // Nach einem Nein klickt ein Modell gern dieselbe Stelle noch einmal an und nennt sie anders, etwa „Abbrechen“.
+      if (step.at && declined.some(([x, y]) => Math.hypot(x - step.at![0], y - step.at![1]) < NEAR)) step.ask ??= "You declined something at this spot before.";
+      calls.push(call);
+      steps.push(step);
+      return step;
+    }
+
+    function add(call: Call) {
+      const step = take(call);
+      if (step.error || step.ask) return void (waiting = true);
+      running = running.then(async () => {
+        if (thrown || pause.on || answers.length && answers.at(-1) !== DONE) return;
+        phase("acting");
+        const start = performance.now();
+        try {
+          answers.push(await execute(step) || DONE);
+        } catch (error) {
+          thrown = { error };
+          broken.abort(error);
+        }
+        batch.input_ms += since(start);
+      });
     }
   }
 
@@ -198,34 +267,32 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     for (const old of shown.slice(0, -PICTURES)) delete (old as { image?: Image }).image;
   }
 
-  /** Führt die Aufrufe der Reihe nach aus. Klappt einer nicht, bleiben die folgenden liegen. */
-  async function act(reply: Reply) {
-    const steps = reply.calls.map(plan);
-    let start = performance.now();
-    let skip = steps.some((step) => step.error) ? "Not executed because another action in this reply is invalid." : await ask(steps, reply.text);
+  /** Führt der Reihe nach aus, was noch offen ist. Klappt etwas nicht, bleibt alles danach liegen. */
+  async function act(reply: Reply, batch: ReturnType<typeof begin>) {
+    batch.complete(reply.calls.flatMap(unpack));
+    const { steps, answers } = batch, open = steps.slice(answers.length), ids = batch.ids();
+    let start = performance.now(), skip = "";
+    if (answers.some((answer) => answer !== DONE)) skip = FAILED;
+    else if (open.some((step) => step.error)) skip = "Not executed because another action in this reply is invalid.";
+    else skip = await ask(open, reply.text);
     const confirm_ms = since(start);
-    if (steps.length) phase("acting");
+    if (open.length) phase("acting");
     start = performance.now();
-    const answers: string[] = [];
-    for (const step of steps) {
+    for (const step of open) {
       if (pause.on) skip ||= PAUSED;
       const problem = step.error ?? (skip || await execute(step));
-      if (problem) skip ||= "Not executed because an earlier action in this reply failed.";
-      answers.push(problem || "Done.");
+      if (problem) skip ||= FAILED;
+      answers.push(problem || DONE);
     }
     return {
-      results: [...new Set(reply.calls.map(({ id }) => id))].map((id) => ({ role: "tool" as const, id, text: summary(answers.filter((_, i) => reply.calls[i].id === id)) })),
+      results: [...new Set(ids)].map((id) => ({ role: "tool" as const, id, text: summary(answers.filter((_, i) => ids[i] === id)) })),
       actions: steps.map(({ label }, i) => ({ label, result: answers[i] })),
-      input_ms: since(start), confirm_ms,
+      input_ms: batch.input_ms + since(start), confirm_ms,
     };
   }
 
   /** Fragt den Menschen, falls ein Schritt kritisch ist. Liefert den Grund, warum nichts ausgeführt werden darf. */
   async function ask(steps: Step[], said: string): Promise<string> {
-    // Nach einem Nein klickt ein Modell gern dieselbe Stelle noch einmal an und nennt sie anders, etwa „Abbrechen“.
-    for (const step of steps) {
-      if (step.at && declined.some(([x, y]) => Math.hypot(x - step.at![0], y - step.at![1]) < NEAR)) step.ask ??= "You declined something at this spot before.";
-    }
     const critical = steps.filter((step) => step.ask), others = steps.filter((step) => !step.ask);
     if (!critical.length) return "";
     const lines = critical.map((step) => `${step.label}. ${step.ask}`);
@@ -266,7 +333,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
 /** Ein Aufruf bekommt genau eine Antwort, auch wenn er mehrere Aktionen enthielt. */
 function summary(answers: string[]): string {
   if (answers.length === 1) return answers[0];
-  if (answers.every((text) => text === "Done.")) return `All ${answers.length} actions done.`;
+  if (answers.every((text) => text === DONE)) return `All ${answers.length} actions done.`;
   return answers.map((text, i) => `${i + 1}. ${text}`).join("\n");
 }
 
