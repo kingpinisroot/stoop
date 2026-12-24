@@ -9,7 +9,7 @@ description = "Control center for stoop, the computer-use agent for GNOME Waylan
 keywords = ["computer-use", "gnome", "wayland", "voice", "agent"]
 categories = ["gui", "accessibility"]
 readme = "../README.md"
-include = ["assets/**", "src/**", "LICENSE"]
+include = ["assets/stoop.svg", "src/**", "LICENSE"]
 
 [features]
 default = ["local-stt"]
