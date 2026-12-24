@@ -36,6 +36,11 @@ pub struct Settings {
     pub speak_results: bool,
     /// As long as nothing is set here, `STOOP_PROFILE` applies.
     pub turbo: Option<bool>,
+    pub orb_hidden: bool,
+    /// Where you put the floating orb
+    pub orb_at: Option<(i32, i32)>,
+    /// You did not want the shortcut, so GNOME does not ask at every start.
+    pub no_shortcut: bool,
 }
 
 /// The agent profile with the fastest model.

@@ -21,9 +21,11 @@ use tokio::task::spawn_blocking;
 
 use crate::{
     agent::{self, Access, Job, Outcome, Phase},
+    floating::{self, Look},
     models::{Model, VAD},
     orb::{Mood, Orb},
     settings::{self, Language},
+    shortcut,
     stoopd::{Status, Stoopd},
     theme,
     view::view,
@@ -77,6 +79,10 @@ pub enum Message {
     Progress(u64),
     Downloaded(Result<(), String>),
     Tick(Instant),
+    /// Show or hide the floating orb.
+    Float(bool),
+    Floating(u64, floating::Event),
+    Shortcut(shortcut::Event),
     Drag,
     Minimize,
     Close,
@@ -140,6 +146,13 @@ pub struct App {
     pub lines: Vec<Line>,
     pub offer: Option<Offer>,
     pub orb: Orb,
+    floating: Option<floating::Handle>,
+    /// Counts the floating orbs. What an old one still reports does not matter.
+    floats: u64,
+    /// The keys that show and hide the orb, as soon as GNOME has confirmed them
+    keys: Option<String>,
+    /// GNOME is asking about the keys or watching them.
+    is_shortcut_open: bool,
     /// Note below the state, until the next action
     note: Option<String>,
     stoopd: Option<Arc<Stoopd>>,
@@ -220,7 +233,9 @@ impl App {
     fn boot() -> (Self, Task<Message>) {
         let (mut app, voice) = Self::new(settings::Settings::load(), Backend::all());
         app.orb.calm = is_calm();
-        (app, Task::batch([voice, connect(Duration::ZERO)]))
+        let floating = if app.settings.orb_hidden { Task::none() } else { app.float() };
+        let shortcut = if app.settings.no_shortcut { Task::none() } else { app.listen() };
+        (app, Task::batch([voice, connect(Duration::ZERO), floating, shortcut]))
     }
 
     fn new(settings: settings::Settings, backends: Vec<Backend>) -> (Self, Task<Message>) {
@@ -240,6 +255,10 @@ impl App {
             lines: Vec::new(),
             offer: None,
             orb: Orb::default(),
+            floating: None,
+            floats: 0,
+            keys: None,
+            is_shortcut_open: false,
             note: None,
             stoopd: None,
             status: Status { state: "idle".into(), killed_by: None },
@@ -287,7 +306,11 @@ impl App {
             run.resting = rest;
             run.handle.rest(rest);
         }
-        self.orb.show(self.mood());
+        let (mood, still) = self.face();
+        self.orb.show(mood, still);
+        if let Some(floating) = &self.floating {
+            floating.show(self.look());
+        }
         if !self.orb.is_moving() {
             self.last_tick = None;
         }
@@ -423,6 +446,43 @@ impl App {
                 }
                 self.note = result.err();
             }
+            Message::Float(on) => {
+                self.settings.orb_hidden = !on;
+                self.settings.save();
+                if !on {
+                    // The process ends with its handle.
+                    self.floating = None;
+                    self.release();
+                    self.note = Some(match &self.keys {
+                        Some(keys) => format!("The orb is hidden. {keys} brings it back."),
+                        None => "The orb is hidden. The switch below brings it back.".into(),
+                    });
+                    return Task::none();
+                }
+                self.note = None;
+                let floating = if self.floating.is_none() { self.float() } else { Task::none() };
+                // Whoever declined the keys gets asked again, and only then.
+                let shortcut = if self.is_shortcut_open { Task::none() } else { self.listen() };
+                return Task::batch([floating, shortcut]);
+            }
+            Message::Floating(id, event) if self.floating.is_some() && self.floats == id => return self.touched(event),
+            Message::Floating(..) => {}
+            Message::Shortcut(shortcut::Event::Pressed) => return self.react(Message::Float(self.floating.is_none())),
+            Message::Shortcut(shortcut::Event::Ready(keys)) => {
+                self.keys = Some(keys).filter(|keys| !keys.is_empty());
+                if std::mem::take(&mut self.settings.no_shortcut) {
+                    self.settings.save();
+                }
+            }
+            Message::Shortcut(shortcut::Event::Declined) => {
+                self.is_shortcut_open = false;
+                self.settings.no_shortcut = true;
+                self.settings.save();
+            }
+            Message::Shortcut(shortcut::Event::Failed(why)) => {
+                self.is_shortcut_open = false;
+                eprintln!("No shortcut for the orb. It needs `stoop-ui install` and GNOME 48 or newer: {why}");
+            }
             Message::Drag => return window::latest().and_then(window::drag),
             Message::Minimize => return window::latest().and_then(|id| window::minimize(id, true)),
             Message::Close => {
@@ -527,6 +587,11 @@ impl App {
     fn forget(&mut self) {
         self.voice.forget();
         (self.hearing, self.late, self.decoding, self.paused) = (false, false, false, false);
+    }
+
+    /// Whether there is anything to stop.
+    fn is_busy(&self) -> bool {
+        self.run.is_some() || self.foreign || self.pending.is_some() || self.speaking.is_some()
     }
 
     /// Whether you are talking to stoop right now or it is still understanding what was said.
@@ -772,7 +837,7 @@ impl App {
             Event::Interrupt(_) | Event::Heard(_) if self.is_down() => {}
             Event::Interrupt(text) => {
                 (self.decoding, self.hearing) = (false, false);
-                let runs = self.run.is_some() || self.foreign || self.pending.is_some() || self.speaking.is_some();
+                let runs = self.is_busy();
                 let task = self.cancel();
                 self.note = Some(match words::is_stop(&text) {
                     _ if runs => format!("Stopped, because you said “{}”.", short(&text)),
@@ -831,7 +896,82 @@ impl App {
         }))
     }
 
+    // Floating orb
+
+    pub fn is_floating(&self) -> bool {
+        self.floating.is_some()
+    }
+
+    fn float(&mut self) -> Task<Message> {
+        self.floats += 1;
+        let id = self.floats;
+        let (handle, events) = floating::start(self.settings.orb_at, self.look());
+        self.floating = Some(handle);
+        Task::run(events, move |event| Message::Floating(id, event))
+    }
+
+    fn listen(&mut self) -> Task<Message> {
+        self.is_shortcut_open = true;
+        Task::run(shortcut::listen(), Message::Shortcut)
+    }
+
+    /// Holding the floating orb means speaking, as in the window. A tap stops what is running, because the stop button
+    /// may be out of sight. If the agent hits the orb by accident, it only stops itself.
+    fn touched(&mut self, event: floating::Event) -> Task<Message> {
+        use floating::Event;
+        match event {
+            Event::Tap if self.is_down() => self.note = Some("The kill switch is active. Unlock it in the stoop window.".into()),
+            Event::Tap if self.is_busy() => {
+                self.forget();
+                let task = self.cancel();
+                self.note = Some("Stopped by a tap on the orb.".into());
+                return task;
+            }
+            Event::Tap => self.note = Some("Hold the orb while you speak.".into()),
+            Event::Hold => return self.press(),
+            Event::Release => self.release(),
+            Event::Drag => {
+                self.release();
+                self.voice.forget();
+                (self.recording, self.decoding) = (false, false);
+            }
+            Event::Moved(x, y) => {
+                self.settings.orb_at = Some((x, y));
+                self.settings.save();
+            }
+            Event::Gone(why) => {
+                self.floating = None;
+                self.release();
+                self.note = Some(why);
+            }
+        }
+        Task::none()
+    }
+
+    /// What the floating orb shows. During a run it covers as little as possible, the agent wants to see the screen.
+    fn look(&self) -> Look {
+        let (mood, still) = self.face();
+        let text = match &self.note {
+            _ if mood == Mood::Listening => "Listening".into(),
+            Some(note) => note.clone(),
+            None if self.offer.is_some() => "Speech recognition is not set up yet. Open the stoop window.".into(),
+            None => String::new(),
+        };
+        Look { mood, still: still || self.orb.calm, level: self.orb.loudness(), text }
+    }
+
     // Display
+
+    /// Mood for the orbs and whether they stand still. While an agent works, they do: stoopd waits with every
+    /// screenshot until nothing moves on the screen, and a new picture would look like the reaction to a click.
+    fn face(&self) -> (Mood, bool) {
+        let works = self.run.is_some() || self.foreign;
+        match self.mood() {
+            Mood::Listening => (Mood::Listening, false),
+            Mood::Thinking if works => (Mood::Acting, true),
+            mood => (mood, works),
+        }
+    }
 
     pub fn mood(&self) -> Mood {
         if self.is_down() {
@@ -1185,6 +1325,78 @@ mod tests {
         assert!(app.paused);
         let _ = app.update(Message::HandsFree(false));
         assert!(!app.paused && app.busy == Busy::No);
+    }
+
+    /// The process of the orb does not start here, because nobody runs the `Task`s.
+    fn touch(app: &mut App, event: floating::Event) {
+        let _ = app.update(Message::Floating(app.floats, event));
+    }
+
+    #[test]
+    fn a_tap_on_the_orb_stops_the_run_and_holding_it_does_not() {
+        use floating::Event;
+        let (mut app, mut daemon) = app();
+        let _ = app.float();
+        touch(&mut app, Event::Tap);
+        assert!(app.note.as_ref().unwrap().contains("Hold") && daemon.is_silent());
+        start(&mut app, "Open the calculator");
+        // Without a speech model, holding it has no effect, but it must not stop anything either.
+        touch(&mut app, Event::Hold);
+        touch(&mut app, Event::Release);
+        touch(&mut app, Event::Moved(5, 6));
+        assert!(app.run.is_some() && app.settings.orb_at == Some((5, 6)));
+        touch(&mut app, Event::Tap);
+        assert_eq!(daemon.method(), "safety.cancel");
+        assert!(app.run.is_none());
+    }
+
+    #[test]
+    fn a_tap_on_the_orb_does_not_unlock() {
+        let (mut app, mut daemon) = app();
+        let _ = app.float();
+        state(&mut app, &mut daemon, "killed");
+        app.unlockable = Instant::now();
+        touch(&mut app, floating::Event::Tap);
+        assert!(app.is_down() && app.look().mood == Mood::Locked && daemon.is_silent());
+    }
+
+    #[test]
+    fn the_shortcut_hides_the_orb_and_brings_it_back() {
+        let (mut app, _daemon) = app();
+        let _ = app.float();
+        let _ = app.update(Message::Shortcut(shortcut::Event::Ready("Alt+Super+O".into())));
+        let _ = app.update(Message::Shortcut(shortcut::Event::Pressed));
+        assert!(!app.is_floating() && app.settings.orb_hidden && app.note.as_ref().unwrap().contains("Alt+Super+O"));
+        // What the hidden orb still reports does not count.
+        touch(&mut app, floating::Event::Gone("gone".into()));
+        assert!(!app.note.as_ref().unwrap().contains("gone"));
+        let _ = app.update(Message::Shortcut(shortcut::Event::Pressed));
+        assert!(app.is_floating() && !app.settings.orb_hidden && app.note.is_none());
+        let old = app.floats - 1;
+        let _ = app.update(Message::Floating(old, floating::Event::Gone("gone".into())));
+        assert!(app.is_floating());
+    }
+
+    #[test]
+    fn the_orbs_stand_still_while_an_agent_works() {
+        let (mut app, mut daemon) = app();
+        let _ = app.float();
+        start(&mut app, "Open the calculator");
+        let first = app.look();
+        for phase in [Phase::Looking, Phase::Thinking, Phase::Acting, Phase::Looking] {
+            let _ = app.update(Message::Agent(1, agent::Event::Phase { phase }));
+            // The same picture all the time, otherwise it would look like the reaction to a click.
+            assert!(app.look() == first && first.still && !app.orb.is_moving(), "{phase:?}");
+        }
+        voice(&mut app, voice::Event::Hearing(true));
+        assert!(!app.look().still && app.look().text == "Listening");
+        voice(&mut app, voice::Event::Hearing(false));
+        assert_eq!(app.look(), first);
+        let _ = app.update(Message::Agent(1, agent::Event::End { result: Outcome::Done, text: "ok".into() }));
+        assert!(!app.look().still);
+        state(&mut app, &mut daemon, "idle");
+        state(&mut app, &mut daemon, "active");
+        assert!(app.look().still && !app.orb.is_moving());
     }
 
     #[test]

@@ -10,6 +10,11 @@ Usage: stoop-ui              open the control center
 fn main() -> ExitCode {
     let result = match std::env::args().nth(1).as_deref() {
         None => stoop_ui::app::run().map_err(|e| e.to_string()),
+        // Only the control center itself starts this.
+        Some("orb") => {
+            let at: Vec<i32> = std::env::args().skip(2).filter_map(|number| number.parse().ok()).collect();
+            stoop_ui::floating::run(at.try_into().ok().map(|[x, y]: [i32; 2]| (x, y))).map_err(|e| e.to_string())
+        }
         Some("install") => stoop_ui::launcher::install().map_err(|e| e.to_string()),
         Some("uninstall") => stoop_ui::launcher::uninstall().map_err(|e| e.to_string()),
         Some("--version" | "-V") => {

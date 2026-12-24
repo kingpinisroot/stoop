@@ -19,7 +19,9 @@ local-stt = ["dep:transcribe-cpp"]
 vulkan = ["local-stt", "transcribe-cpp/vulkan"]
 
 [dependencies]
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "canvas", "tokio", "crisp", "web-colors"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "global_shortcuts"] }
+# X11 is only for the floating orb.
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "x11", "canvas", "tokio", "crisp", "web-colors"] }
 pipewire = "0.10.1"
 rustix = { version = "1", features = ["net", "process"] }
 serde = { version = "1", features = ["derive"] }
@@ -28,3 +30,4 @@ sha2 = "0.10"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time"] }
 transcribe-cpp = { version = "0.6", default-features = false, optional = true }
 ureq = "3"
+x11rb = { version = "0.13", features = ["cursor", "randr", "shape"] }

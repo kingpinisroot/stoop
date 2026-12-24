@@ -37,7 +37,7 @@ It runs without root and without a GNOME Shell extension. Everything goes throug
 
 ## Control center
 
-A small window next to your work. It never stays on top and draws nothing while nothing happens.
+A small window next to your work and an optional floating orb. Both stop redrawing when idle.
 
 - **Talk:** hold the orb or `Space`, speak once it says "Listening", let go. The microphone needs a moment to wake up, and nobody hears what you say before that.
 - **Hands-free** is off by default. Switch it on and start every command with the name: **"Stoop, open the calculator."** You can also say just "Stoop", wait for "Listening" and then speak. Everything that does not start with the name is ignored, so you can talk to others, dictate into another app or think aloud. Small pauses are fine, and after an "and" or a comma stoop waits a little longer.
@@ -56,6 +56,23 @@ A small window next to your work. It never stays on top and draws nothing while 
 | `Ctrl+K` | kill switch |
 
 The keys work while the window has the focus.
+
+### Floating orb
+
+This feature is available in the source tree. The v0.3.0 release in Quickstart predates it. From this checkout, run `cargo build --release --locked` and then `./target/release/stoop-ui install`. Launch stoop from the app grid.
+
+The orb starts visible and stays above application windows across workspaces, even while the control center is minimized. It leaves keyboard focus in your app.
+
+| | Does |
+| --- | --- |
+| hold it | start speaking when "Listening" appears beside the orb, then release to finish |
+| tap it | stops the run or the speech output |
+| drag it | moves it, stoop remembers the place |
+| `Super+Alt+O` | hides it and brings it back, from any window |
+
+On GNOME 48 or newer, the Global Shortcuts portal asks whether stoop may use this shortcut. You can change the keys there or later in *Settings → Apps → stoop*. It needs the launcher from `stoop-ui install` and works while stoop is running. The *Orb* switch in the window works even if you decline the shortcut. stoop remembers whether the orb was visible when you closed it. Hiding the orb leaves hands-free mode and any running task unchanged.
+
+**It stands still while an agent works.** Before every screenshot `stoopd` waits until nothing moves on the screen, so an animation would slow the agent down. It moves while it listens or speaks.
 
 ### Speech recognition
 
@@ -84,9 +101,9 @@ Desktop agents can make Electron apps flicker or slow down, for example by switc
 
 - **Accessibility stays off.** stoop never touches AT-SPI. Apps started with `ACCESSIBILITY_ENABLED=0` stay that way. For version 0.3 we tried it as a source of exact button positions and dropped it: on Wayland, GTK 4 apps cannot say where their window is, positions inside the window were up to 12 pixels off, reading one window took between 90 ms (terminal) and 300 ms (Brave), and Brave only answers if you start it with a special option.
 - **The PipeWire stream lives only as long as a run**, at no more than 30 frames per second.
-- **Idle means idle:** 0 streams, 0 accessibility listeners, 0 overlays, no measurable CPU use. The control center draws no frames then.
+- **Idle means idle:** 0 streams, 0 accessibility listeners, no measurable CPU use. The control center and the floating orb draw no frames then, the orb is only a still picture. Hide it, and its process ends: 0 overlays.
 
-This was tested next to an Electron app while it was streaming text: no flicker, neither in the recorded frames nor to the eye.
+The original Electron streaming test showed no flicker with the overlay off. The floating orb still needs testing with your Electron app and graphics driver.
 
 ## Security
 
@@ -269,7 +286,8 @@ A session closes by itself 5 seconds after the last client leaves, or after 2 mi
 - If a page freezes for more than about half a second during a paste, the next paste can overtake it. The agent sees the result in its next screenshot. `delivered` only means that a program picked up the text, not that it is in the right place.
 - Hands-free cannot tell voices apart. A TV or another person can give commands too, so think twice before you combine it with Full Access. While stoop reads a result aloud, it only reacts to "stop", because it hears itself.
 - The control center has no screen reader support yet, its toolkit does not offer any.
-- The agent sees the control center in its screenshots. It is told to leave the window alone.
+- The agent sees the control center and the floating orb in its screenshots. It is told to leave both alone. If it clicks the orb anyway, it only stops itself. What lies under the orb is hidden from it, so drag the orb out of the way if it covers something important.
+- The floating orb needs XWayland, which GNOME starts by itself. GNOME’s native Wayland interface does not let the app pin itself above other windows. The orb can also cover fullscreen videos and games.
 - If the pointer rests on a GNOME notification, keys go to the notification instead of the window.
 
 ## Uninstall

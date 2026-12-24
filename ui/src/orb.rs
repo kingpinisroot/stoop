@@ -13,13 +13,15 @@ use iced::{
     },
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::theme::{ACCENT, AMBER, DANGER, DEEP, HOVER, MUTED, TEXT};
 
 const RADIUS: f32 = 46.0;
 /// Half-life of the transitions in seconds
 const SETTLE: f32 = 0.07;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mood {
     /// Nothing works without the daemon.
     #[default]
@@ -87,19 +89,21 @@ pub struct Orb {
     time: f32,
     /// If you turn off animations in GNOME, you get none here either.
     pub calm: bool,
+    /// An agent is looking at the screen. Anything that moves would hold up its screenshots.
+    still: bool,
     cache: Cache,
 }
 
 impl Orb {
-    pub fn show(&mut self, mood: Mood) {
-        if self.mood == mood {
+    pub fn show(&mut self, mood: Mood, still: bool) {
+        if (self.mood, self.still) == (mood, still) {
             return;
         }
-        self.mood = mood;
+        (self.mood, self.still) = (mood, still);
         if mood != Mood::Listening {
             self.loudness = 0.0;
         }
-        if self.calm {
+        if self.calm || still {
             self.settle();
         }
         self.cache.clear();
@@ -110,21 +114,29 @@ impl Orb {
     }
 
     pub fn hear(&mut self, level: f32) {
+        if self.loudness == level {
+            return;
+        }
         self.loudness = level;
-        if self.calm {
+        if self.calm || self.still {
             self.level = level;
             self.cache.clear();
         }
     }
 
+    pub fn loudness(&self) -> f32 {
+        self.loudness
+    }
+
     fn settle(&mut self) {
+        self.time = 0.0;
         (self.light, self.dark) = self.mood.color();
         (self.glow, self.level) = (self.mood.glow(), self.loudness);
     }
 
     /// Whether the clock needs to run.
     pub fn is_moving(&self) -> bool {
-        !self.calm && (self.mood.moves() || !self.is_settled())
+        !self.calm && !self.still && (self.mood.moves() || !self.is_settled())
     }
 
     fn is_settled(&self) -> bool {
@@ -147,12 +159,15 @@ impl Orb {
         self.cache.clear();
     }
 
-    pub fn view<'a, Message: Clone + 'a>(&'a self, on_press: Option<Message>, height: f32) -> Element<'a, Message> {
-        Canvas::new(View { orb: self, on_press }).width(Length::Fill).height(height).into()
+    pub fn view<'a, Message: Clone + 'a>(&'a self, on_press: Option<Message>, height: f32, scale: f32) -> Element<'a, Message> {
+        Canvas::new(View { orb: self, on_press, scale }).width(Length::Fill).height(height).into()
     }
 
-    fn draw(&self, frame: &mut Frame) {
+    fn draw(&self, frame: &mut Frame, scale: f32) {
         let center = frame.center();
+        frame.translate(Vector::new(center.x, center.y));
+        frame.scale(scale);
+        frame.translate(Vector::new(-center.x, -center.y));
         // Many almost transparent circles make a soft glow, even without a graphics card.
         let breath = if self.mood.moves() { 1.0 + 0.05 * (self.time * 2.2).sin() } else { 1.0 };
         let reach = RADIUS * (0.72 + 0.25 * self.level) * breath;
@@ -227,12 +242,15 @@ impl Orb {
 struct View<'a, Message> {
     orb: &'a Orb,
     on_press: Option<Message>,
+    scale: f32,
 }
 
 impl<Message> View<'_, Message> {
     fn is_over(&self, bounds: Rectangle, cursor: Cursor) -> bool {
         self.on_press.is_some()
-            && cursor.position_in(bounds).is_some_and(|at| at.distance(Point::new(bounds.width / 2.0, bounds.height / 2.0)) <= RADIUS + 8.0)
+            && cursor
+                .position_in(bounds)
+                .is_some_and(|at| at.distance(Point::new(bounds.width / 2.0, bounds.height / 2.0)) <= (RADIUS + 8.0) * self.scale)
     }
 }
 
@@ -245,7 +263,7 @@ impl<Message: Clone> canvas::Program<Message> for View<'_, Message> {
     }
 
     fn draw(&self, (): &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
-        vec![self.orb.cache.draw(renderer, bounds.size(), |frame| self.orb.draw(frame))]
+        vec![self.orb.cache.draw(renderer, bounds.size(), |frame| self.orb.draw(frame, self.scale))]
     }
 
     fn mouse_interaction(&self, (): &(), bounds: Rectangle, cursor: Cursor) -> Interaction {
@@ -399,16 +417,18 @@ mod tests {
     fn stands_still_when_nothing_happens() {
         for mood in [Mood::Idle, Mood::Offline, Mood::Paused, Mood::Locked] {
             let mut orb = Orb::default();
-            orb.show(mood);
+            orb.show(mood, false);
             let ticks = (0..200).take_while(|_| orb.is_moving().then(|| orb.tick(0.033)).is_some()).count();
             assert!((1..60).contains(&ticks), "{mood:?}: {ticks} Bilder");
         }
         let mut orb = Orb::default();
-        orb.show(Mood::Thinking);
+        orb.show(Mood::Thinking, false);
         (0..100).for_each(|_| orb.tick(0.033));
         assert!(orb.is_moving());
+        orb.show(Mood::Thinking, true);
+        assert!(!orb.is_moving() && orb.is_settled());
         let mut calm = Orb { calm: true, ..Orb::default() };
-        calm.show(Mood::Thinking);
+        calm.show(Mood::Thinking, false);
         assert!(!calm.is_moving() && calm.is_settled());
     }
 }

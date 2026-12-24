@@ -95,6 +95,11 @@ pub fn menu(_: &Theme) -> menu::Style {
     }
 }
 
+/// Text next to the floating orb. It must be readable on any window.
+pub fn bubble(_: &Theme) -> container::Style {
+    container::Style { background: Some(SURFACE.into()), text_color: Some(TEXT), border: rounded(14), ..Default::default() }
+}
+
 pub fn switch(_: &Theme, status: toggler::Status) -> toggler::Style {
     let (on, dim) = match status {
         toggler::Status::Active { is_toggled } | toggler::Status::Hovered { is_toggled } => (is_toggled, 1.0),
