@@ -164,7 +164,7 @@ pub fn run() -> iced::Result {
         decorations: false,
         transparent: true,
         exit_on_close_request: false,
-        platform_specific: window::settings::PlatformSpecific { application_id: "io.github.kingpinisroot.stoop".into(), ..Default::default() },
+        platform_specific: window::settings::PlatformSpecific { application_id: crate::launcher::ID.into(), ..Default::default() },
         ..Default::default()
     };
     iced::application(App::boot, App::update, view)

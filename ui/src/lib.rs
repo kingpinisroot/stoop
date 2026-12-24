@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod app;
+pub mod launcher;
 pub mod models;
 pub mod orb;
 pub mod settings;
