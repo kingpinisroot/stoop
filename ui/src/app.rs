@@ -1,0 +1,893 @@
+//! Zustand und Ablauf des Control Centers.
+
+use std::{
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use iced::{
+    Event, Settings, Subscription, Task,
+    event::Status as Handled,
+    futures::{SinkExt, StreamExt, channel::mpsc::Sender},
+    keyboard::{self, Key, key::Named},
+    mouse, task, time, window,
+};
+use serde_json::json;
+use tokio::task::spawn_blocking;
+
+use crate::{
+    agent::{self, Access, Job, Outcome, Phase},
+    models::{Model, VAD},
+    orb::{Mood, Orb},
+    settings::{self, Language},
+    stoopd::{Status, Stoopd},
+    theme,
+    view::view,
+    voice::{
+        self, Busy, Voice, speak,
+        stt::{Backend, Place},
+        words::{self, Meaning},
+    },
+};
+
+pub const WIDTH: f32 = 400.0;
+pub const HEIGHT: f32 = 700.0;
+/// So lange kann sich ein neuer Auftrag noch auf den vorigen beziehen.
+const CONTEXT: Duration = Duration::from_secs(600);
+/// So viele Zeilen behält der Ticker.
+const LINES: usize = 12;
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Connected(Result<Arc<Stoopd>, String>),
+    Changed(Result<Status, String>),
+    Voice(voice::Event),
+    Agent(u64, agent::Event),
+    /// Der Daemon hat den Abbruch bestätigt.
+    Cancelled,
+    KillDone(Duration),
+    Answered(Result<(), String>),
+    Spoken,
+    Talk(bool),
+    /// Maustaste oder Fokus losgelassen, egal wo
+    Release,
+    Cancel,
+    Kill,
+    Unlock,
+    Access(Access),
+    HandsFree(bool),
+    Speak(bool),
+    Language(Language),
+    Backend(Backend),
+    Draft(String),
+    Submit,
+    Download(bool),
+    Progress(u64),
+    Downloaded(Result<(), String>),
+    Tick(Instant),
+    Drag,
+    Minimize,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Task,
+    Step,
+    Failure,
+    Stopped,
+    Answer,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Line {
+    pub kind: Kind,
+    pub text: String,
+}
+
+pub struct Run {
+    id: u64,
+    task: String,
+    pub phase: Phase,
+    handle: agent::Handle,
+}
+
+/// Fehlende Sprachmodelle: Frage und Fortschritt
+#[derive(Default)]
+pub struct Offer {
+    pub models: Vec<&'static Model>,
+    /// Bytes, sobald der Download läuft
+    pub done: Option<u64>,
+    go_on: Arc<AtomicBool>,
+}
+
+impl Offer {
+    pub fn total(&self) -> u64 {
+        self.models.iter().map(|model| model.bytes).sum()
+    }
+}
+
+pub struct App {
+    pub settings: settings::Settings,
+    pub backends: Vec<Backend>,
+    pub backend: Option<Backend>,
+    pub access: Access,
+    pub hands_free: bool,
+    pub can_speak: bool,
+    pub run: Option<Run>,
+    pub draft: String,
+    pub lines: Vec<Line>,
+    pub offer: Option<Offer>,
+    pub orb: Orb,
+    /// Hinweis unter dem Zustand, bis zur nächsten Handlung
+    note: Option<String>,
+    stoopd: Option<Arc<Stoopd>>,
+    status: Status,
+    /// Not-Aus gedrückt, aber noch nicht bestätigt
+    killing: bool,
+    /// Ein Abbruch ist unterwegs. Bis zu seiner Bestätigung wartet der nächste Auftrag.
+    cancelling: bool,
+    pending: Option<Job>,
+    /// Ein anderes Programm steuert gerade den Desktop.
+    pub foreign: bool,
+    previous: Option<(String, String, Instant)>,
+    voice: Voice,
+    busy: Busy,
+    pressed: bool,
+    recording: bool,
+    hearing: bool,
+    loading: bool,
+    /// Die Aufnahme ist zu Ende, der Text noch nicht da.
+    decoding: bool,
+    speaking: Option<task::Handle>,
+    runs: u64,
+    last_tick: Option<Instant>,
+}
+
+pub fn run() -> iced::Result {
+    // Mit VSync wartet der Treiber auf ein Zeichen des Compositors. Bleibt es aus, steht das ganze Fenster samt
+    // Not-Aus, auf einer NVIDIA-Karte gemessen bis zu fünf Sekunden. Mehr als 30 Bilder je Sekunde entstehen hier nie.
+    let settings = Settings { vsync: false, antialiasing: true, default_font: theme::FONT, ..Default::default() };
+    let window = window::Settings {
+        size: (WIDTH, HEIGHT).into(),
+        resizable: false,
+        decorations: false,
+        transparent: true,
+        exit_on_close_request: false,
+        platform_specific: window::settings::PlatformSpecific { application_id: "io.github.kingpinisroot.stoop".into(), ..Default::default() },
+        ..Default::default()
+    };
+    iced::application(App::boot, App::update, view)
+        .title("stoop")
+        .theme(|_: &App| theme::theme())
+        .style(|_, _| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: theme::TEXT })
+        .subscription(App::subscription)
+        .settings(settings)
+        .window(window)
+        .run()
+}
+
+/// GNOME kennt einen Schalter gegen Animationen.
+fn is_calm() -> bool {
+    let answer = Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "enable-animations"]).output();
+    answer.is_ok_and(|output| output.stdout.starts_with(b"false"))
+}
+
+fn connect(delay: Duration) -> Task<Message> {
+    let open = async move {
+        tokio::time::sleep(delay).await;
+        spawn_blocking(Stoopd::open).await.unwrap_or_else(|e| Err(e.to_string()))
+    };
+    Task::perform(open, Message::Connected)
+}
+
+impl App {
+    fn boot() -> (Self, Task<Message>) {
+        let (mut app, voice) = Self::new(settings::Settings::load(), Backend::all());
+        app.orb.calm = is_calm();
+        (app, Task::batch([voice, connect(Duration::ZERO)]))
+    }
+
+    fn new(settings: settings::Settings, backends: Vec<Backend>) -> (Self, Task<Message>) {
+        let (voice, events) = Voice::new();
+        let backend = backends.iter().find(|backend| backend.id == settings.speech_model).or(backends.first()).cloned();
+        voice.select(backend.clone(), settings.language);
+        let app = Self {
+            settings,
+            backends,
+            backend,
+            access: Access::Safe,
+            hands_free: false,
+            can_speak: speak::is_available(),
+            run: None,
+            draft: String::new(),
+            lines: Vec::new(),
+            offer: None,
+            orb: Orb::default(),
+            note: None,
+            stoopd: None,
+            status: Status { state: "idle".into(), killed_by: None },
+            killing: false,
+            cancelling: false,
+            pending: None,
+            foreign: false,
+            previous: None,
+            voice,
+            busy: Busy::No,
+            pressed: false,
+            recording: false,
+            hearing: false,
+            loading: false,
+            decoding: false,
+            speaking: None,
+            runs: 0,
+            last_tick: None,
+        };
+        (app, Task::stream(events.map(Message::Voice)))
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let clock = if self.orb.is_moving() { time::every(Duration::from_millis(33)).map(Message::Tick) } else { Subscription::none() };
+        Subscription::batch([iced::event::listen_with(input), window::close_requests().map(|_| Message::Close), clock])
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.react(message);
+        self.orb.show(self.mood());
+        if !self.orb.is_moving() {
+            self.last_tick = None;
+        }
+        let busy = match &self.run {
+            Some(run) if run.phase == Phase::Asking => Busy::Asking,
+            Some(_) => Busy::Agent,
+            None if self.foreign => Busy::Agent,
+            None if self.speaking.is_some() => Busy::Speaking,
+            None => Busy::No,
+        };
+        if busy != self.busy {
+            self.busy = busy;
+            self.voice.busy(busy);
+        }
+        task
+    }
+
+    fn react(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Tick(now) => {
+                let seconds = self.last_tick.map_or(0.016, |last| (now - last).as_secs_f32());
+                self.last_tick = Some(now);
+                self.orb.tick(seconds.min(0.1));
+            }
+            Message::Connected(Ok(stoopd)) => {
+                let status = stoopd.call("daemon.status", json!({}));
+                self.stoopd = Some(stoopd);
+                self.note = None;
+                return Task::perform(status, |answer| Message::Changed(answer.map(Status::from)));
+            }
+            Message::Connected(Err(why)) => {
+                self.note = Some(why);
+                return connect(Duration::from_secs(3));
+            }
+            Message::Changed(Ok(status)) => return self.changed(status),
+            Message::Changed(Err(why)) => return self.lost(why),
+            Message::Voice(event) => return self.heard(event),
+            Message::Agent(id, event) if self.run.as_ref().is_some_and(|run| run.id == id) => return self.progressed(event),
+            Message::Agent(..) => {}
+            Message::Cancelled => {
+                self.cancelling = false;
+                if let Some(job) = self.pending.take() {
+                    return self.launch(job);
+                }
+            }
+            Message::KillDone(took) => {
+                self.killing = false;
+                eprintln!("Kill switch confirmed after {:.1} ms", took.as_secs_f64() * 1000.0);
+            }
+            Message::Answered(Ok(())) => {}
+            Message::Answered(Err(why)) => self.note = Some(why),
+            Message::Spoken => self.speaking = None,
+            Message::Talk(true) => return self.press(),
+            Message::Talk(false) | Message::Release => self.release(),
+            Message::Cancel => {
+                self.note = None;
+                return self.cancel();
+            }
+            Message::Kill => return self.kill(),
+            Message::Unlock => {
+                if let Some(stoopd) = &self.stoopd {
+                    return Task::perform(stoopd.call("daemon.reset", json!({})), |answer| Message::Answered(answer.map(drop)));
+                }
+            }
+            // Während jemand den Desktop steuert, ist das alles gesperrt. Sonst könnte ein Agent sich selbst mehr erlauben.
+            Message::Access(access) if !self.is_locked() => self.access = access,
+            Message::HandsFree(on) if !on || !self.is_locked() => self.hands_free(on),
+            Message::Speak(on) if !self.is_locked() => {
+                self.settings.speak_results = on;
+                self.settings.save();
+            }
+            Message::Language(language) if !self.is_locked() => {
+                self.settings.language = language;
+                self.selected();
+            }
+            Message::Backend(backend) if !self.is_locked() => {
+                self.settings.speech_model.clone_from(&backend.id);
+                self.offer = None;
+                if self.hands_free && backend.missing().is_some() {
+                    self.hands_free(false);
+                }
+                self.backend = Some(backend);
+                self.selected();
+            }
+            Message::Draft(draft) if !self.is_locked() => self.draft = draft,
+            Message::Submit if !self.is_locked() => {
+                let task = self.draft.trim().to_owned();
+                if !task.is_empty() {
+                    self.draft.clear();
+                    return self.begin(task);
+                }
+            }
+            Message::Access(_) | Message::HandsFree(_) | Message::Speak(_) | Message::Language(_) | Message::Backend(_) | Message::Draft(_) | Message::Submit => {}
+            Message::Download(yes) => return self.download(yes),
+            Message::Progress(done) => {
+                if let Some(offer) = &mut self.offer {
+                    offer.done = Some(done);
+                }
+            }
+            Message::Downloaded(result) => {
+                self.offer = None;
+                self.note = Some(result.err().unwrap_or_else(|| "Voice is ready. Hold the orb or Space and speak.".into()));
+            }
+            Message::Drag => return window::latest().and_then(window::drag),
+            Message::Minimize => return window::latest().and_then(|id| window::minimize(id, true)),
+            Message::Close => {
+                self.voice.off();
+                self.hush();
+                // Danach endet auch der Agent, denn mit dem Griff schließt sich seine Eingabe.
+                let _ = self.cancel();
+                self.run = None;
+                if let Some(stoopd) = self.stoopd.take() {
+                    stoopd.close();
+                }
+                return iced::exit();
+            }
+        }
+        Task::none()
+    }
+
+    // Daemon
+
+    fn changed(&mut self, status: Status) -> Task<Message> {
+        let was_active = self.status.state == "active";
+        self.status = status;
+        let active = self.status.state == "active";
+        // Nach dem eigenen Lauf bleibt die Sitzung noch einen Moment offen, das ist kein fremder.
+        self.foreign = active && (self.foreign || !was_active && self.run.is_none() && !self.cancelling);
+        if self.is_killed() {
+            self.stop_everything();
+        }
+        self.watch()
+    }
+
+    fn watch(&self) -> Task<Message> {
+        let Some(stoopd) = &self.stoopd else { return Task::none() };
+        Task::perform(stoopd.changed(&self.status.state), Message::Changed)
+    }
+
+    fn lost(&mut self, why: String) -> Task<Message> {
+        let Some(stoopd) = self.stoopd.take() else { return Task::none() };
+        // Kann `close` kurz blockieren, wartet darauf ein anderer Thread.
+        drop(spawn_or_drop(stoopd));
+        let old = why.contains("daemon.wait");
+        self.stop_everything();
+        (self.foreign, self.cancelling, self.killing) = (false, false, false);
+        self.note = Some(if old { "The running stoopd is older than this control center. Update it: cargo install stoopd".into() } else { why });
+        connect(Duration::from_secs(1))
+    }
+
+    fn is_killed(&self) -> bool {
+        self.status.state == "killed"
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.killing || self.is_killed()
+    }
+
+    /// Bedienelemente, über die ein laufender Agent seine Rechte ändern könnte, sind solange gesperrt.
+    pub fn is_locked(&self) -> bool {
+        self.run.is_some() || self.foreign || self.cancelling || self.is_down()
+    }
+
+    /// Not-Aus. Zuerst geht die Nachricht an den Daemon, alles andere ist Aufräumen.
+    fn kill(&mut self) -> Task<Message> {
+        let killed = self.stoopd.as_ref().map(Stoopd::kill);
+        self.stop_everything();
+        let Some(killed) = killed else {
+            self.note = Some("stoopd is not running, so nothing can act on the desktop.".into());
+            return Task::none();
+        };
+        self.killing = true;
+        self.note = None;
+        Task::perform(killed, Message::KillDone)
+    }
+
+    fn stop_everything(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.handle.kill();
+            self.remember(run.task, "Stopped by the kill switch.");
+            self.line(Kind::Stopped, "By the kill switch");
+        }
+        self.pending = None;
+        self.voice.off();
+        self.hush();
+        (self.hands_free, self.pressed, self.recording, self.hearing, self.decoding) = (false, false, false, false, false);
+    }
+
+    // Agent
+
+    fn begin(&mut self, task: String) -> Task<Message> {
+        self.note = None;
+        if self.is_down() {
+            self.note = Some("Unlock first. The kill switch is still active.".into());
+            return Task::none();
+        }
+        if self.stoopd.is_none() {
+            return Task::none();
+        }
+        let cancel = self.cancel();
+        let previous = self.previous.as_ref().filter(|(.., at)| at.elapsed() < CONTEXT).map(|(task, outcome, _)| (task.clone(), outcome.clone()));
+        self.line(Kind::Task, &task);
+        let job = Job { task, access: self.access, previous };
+        if self.cancelling {
+            self.pending = Some(job);
+            return cancel;
+        }
+        self.launch(job)
+    }
+
+    fn launch(&mut self, job: Job) -> Task<Message> {
+        if self.is_down() || self.stoopd.is_none() {
+            return Task::none();
+        }
+        self.runs += 1;
+        let (id, task) = (self.runs, job.task.clone());
+        let (handle, events) = agent::start(job);
+        self.run = Some(Run { id, task, phase: Phase::Thinking, handle });
+        Task::run(events, move |event| Message::Agent(id, event))
+    }
+
+    /// Hält an, was gerade läuft: den eigenen Agenten, einen fremden oder die Sprachausgabe.
+    fn cancel(&mut self) -> Task<Message> {
+        self.hush();
+        self.pending = None;
+        if let Some(run) = self.run.take() {
+            run.handle.cancel();
+            self.remember(run.task, "Interrupted by the user before it was finished.");
+            self.line(Kind::Stopped, "By you");
+        } else if !self.foreign {
+            return Task::none();
+        }
+        let Some(stoopd) = &self.stoopd else { return Task::none() };
+        self.cancelling = true;
+        self.foreign = false;
+        // Der Daemon lässt sofort alle Tasten los und nimmt von diesem Lauf nichts mehr an.
+        Task::perform(stoopd.call("safety.cancel", json!({})), |_| Message::Cancelled)
+    }
+
+    fn progressed(&mut self, event: agent::Event) -> Task<Message> {
+        match event {
+            agent::Event::Phase { phase } => {
+                if let Some(run) = &mut self.run {
+                    run.phase = phase;
+                }
+            }
+            agent::Event::Step { actions, .. } => {
+                for action in actions {
+                    let kind = if action.result == "Done." { Kind::Step } else { Kind::Failure };
+                    self.line(kind, &action.label);
+                }
+            }
+            agent::Event::End { result, text } => {
+                if let Some(run) = self.run.take() {
+                    self.remember(run.task, &text);
+                }
+                if result != Outcome::Killed {
+                    self.line(if result == Outcome::Error { Kind::Failure } else { Kind::Answer }, &text);
+                }
+                if self.settings.speak_results && self.can_speak && matches!(result, Outcome::Done | Outcome::Stopped) {
+                    let (task, handle) = Task::perform(speak::say(text, self.settings.language), |()| Message::Spoken).abortable();
+                    self.speaking = Some(handle);
+                    return task;
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn remember(&mut self, task: String, outcome: &str) {
+        self.previous = Some((task, outcome.into(), Instant::now()));
+    }
+
+    fn line(&mut self, kind: Kind, text: &str) {
+        self.lines.push(Line { kind, text: text.split_whitespace().collect::<Vec<_>>().join(" ") });
+        let excess = self.lines.len().saturating_sub(LINES);
+        self.lines.drain(..excess);
+    }
+
+    // Stimme
+
+    /// Ob Sprache bereitsteht. Sonst erscheint die Frage nach dem Download.
+    fn is_voice_ready(&mut self) -> bool {
+        let Some(backend) = &self.backend else {
+            self.note = Some("No speech recognition is set up. See the README.".into());
+            return false;
+        };
+        let voice = cfg!(feature = "local-stt").then_some(&VAD).filter(|vad| !vad.exists());
+        let missing: Vec<_> = backend.missing().into_iter().chain(voice).collect();
+        if missing.is_empty() {
+            self.offer = None;
+            return true;
+        }
+        self.offer.get_or_insert(Offer { models: missing, ..Default::default() });
+        false
+    }
+
+    fn press(&mut self) -> Task<Message> {
+        if self.pressed || self.is_down() || self.stoopd.is_none() || !self.is_voice_ready() {
+            return Task::none();
+        }
+        self.note = None;
+        (self.pressed, self.recording, self.decoding) = (true, true, false);
+        self.voice.talk(true);
+        // Wer die Sprechtaste drückt, will jetzt das Wort.
+        self.cancel()
+    }
+
+    fn release(&mut self) {
+        if std::mem::take(&mut self.pressed) {
+            self.voice.talk(false);
+        }
+    }
+
+    fn hands_free(&mut self, on: bool) {
+        self.note = None;
+        if on && !cfg!(feature = "local-stt") {
+            self.note = Some("Hands-free needs a build with local speech recognition.".into());
+        } else if !on || self.is_voice_ready() {
+            self.hands_free = on;
+            self.hearing = false;
+            self.voice.hands_free(on);
+        }
+    }
+
+    fn selected(&mut self) {
+        self.voice.select(self.backend.clone(), self.settings.language);
+        self.settings.save();
+    }
+
+    fn hush(&mut self) {
+        if let Some(speaking) = self.speaking.take() {
+            speaking.abort();
+            speak::hush();
+        }
+    }
+
+    fn heard(&mut self, event: voice::Event) -> Task<Message> {
+        use voice::Event;
+        match event {
+            Event::Open => {}
+            Event::Level(level) => self.orb.hear(level),
+            Event::Hearing(on) => self.hearing = on,
+            Event::Loading(on) => self.loading = on,
+            Event::TalkOver => {
+                self.voice.talk_over();
+                self.recording = self.pressed;
+                self.decoding = !self.pressed;
+            }
+            Event::NotUnderstood => {
+                self.decoding = false;
+                self.note = Some("I did not catch that. Hold the orb while you speak.".into());
+            }
+            Event::OnlyClicks => self.note = Some("Only a click counts here. Choose Allow or Deny in the GNOME notification.".into()),
+            Event::Failed(why) => {
+                self.voice.off();
+                (self.hands_free, self.pressed, self.recording, self.hearing, self.decoding) = (false, false, false, false, false);
+                self.note = Some(why);
+            }
+            Event::Interrupt { text, .. } => {
+                let task = self.cancel();
+                self.note = Some(format!("Stopped, because you said “{}”.", short(&text)));
+                return task;
+            }
+            Event::Heard { text, pushed, .. } => {
+                self.decoding = false;
+                // Kill und Unlock gehen nur mit der Hand.
+                if self.is_down() {
+                    return Task::none();
+                }
+                match words::meaning(&text) {
+                    _ if words::is_stop(&text) => self.note = Some("Nothing is running.".into()),
+                    Meaning::Command => return self.begin(text),
+                    _ if pushed => return self.begin(text),
+                    _ => self.note = Some(format!("I heard “{}”. Say a whole sentence to start a task.", short(&text))),
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn download(&mut self, yes: bool) -> Task<Message> {
+        let Some(offer) = &mut self.offer else { return Task::none() };
+        if !yes {
+            offer.go_on.store(false, Ordering::Relaxed);
+            self.offer = None;
+            return Task::none();
+        }
+        if offer.done.is_some() {
+            return Task::none();
+        }
+        (offer.done, offer.go_on) = (Some(0), Arc::new(AtomicBool::new(true)));
+        let (models, go_on) = (offer.models.clone(), offer.go_on.clone());
+        Task::stream(iced::stream::channel(8, async move |mut out: Sender<Message>| {
+            let mut progress = out.clone();
+            let work = move || {
+                let mut before = 0;
+                for model in models {
+                    let mut shown = 0;
+                    model.download(|done| {
+                        // Ein Schritt je Megabyte reicht für den Balken.
+                        if done >= shown + 1_000_000 {
+                            shown = done;
+                            let _ = progress.try_send(Message::Progress(before + done));
+                        }
+                        go_on.load(Ordering::Relaxed)
+                    })?;
+                    before += model.bytes;
+                }
+                Ok(())
+            };
+            let result = spawn_blocking(work).await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = out.send(Message::Downloaded(result)).await;
+        }))
+    }
+
+    // Anzeige
+
+    pub fn mood(&self) -> Mood {
+        if self.is_down() {
+            return Mood::Locked;
+        }
+        if self.recording || self.hearing {
+            return Mood::Listening;
+        }
+        match &self.run {
+            _ if self.stoopd.is_none() => Mood::Offline,
+            Some(run) => match run.phase {
+                Phase::Looking | Phase::Thinking => Mood::Thinking,
+                Phase::Acting => Mood::Acting,
+                Phase::Asking => Mood::Asking,
+            },
+            None if self.decoding || self.loading || self.pending.is_some() => Mood::Thinking,
+            None if self.foreign => Mood::Acting,
+            None if self.speaking.is_some() => Mood::Speaking,
+            None => Mood::Idle,
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.mood() {
+            Mood::Offline => "Offline",
+            Mood::Idle => "Ready",
+            Mood::Listening => "Listening",
+            Mood::Thinking if self.loading => "Loading speech model",
+            Mood::Thinking => "Thinking",
+            Mood::Acting if self.foreign => "Another agent is acting",
+            Mood::Acting => "Acting",
+            Mood::Asking => "Waiting for you",
+            Mood::Speaking => "Speaking",
+            Mood::Locked if self.is_killed() => "Locked",
+            Mood::Locked => "Stopping",
+        }
+    }
+
+    pub fn hint(&self) -> String {
+        if let Some(note) = &self.note {
+            return note.clone();
+        }
+        let cloud = self.backend.as_ref().filter(|backend| backend.place() == Place::Cloud);
+        match self.mood() {
+            Mood::Offline => "Starting stoopd".into(),
+            Mood::Idle if self.hands_free => match (cloud, self.access) {
+                (Some(backend), _) => format!("Always listening. Everything you say goes to {backend}."),
+                (None, Access::Full) => "Always listening. What it hears runs without asking.".into(),
+                (None, Access::Safe) => "Always listening. Just say what to do.".into(),
+            },
+            Mood::Idle => "Hold the orb or Space and speak".into(),
+            Mood::Listening if self.pressed => "Let go when you are done".into(),
+            Mood::Thinking | Mood::Acting if self.hands_free => "Say “stop” or press Esc to cancel".into(),
+            Mood::Thinking if self.run.is_none() => String::new(),
+            Mood::Thinking | Mood::Acting => "Press Esc to cancel, or hold Space to interrupt".into(),
+            Mood::Asking => "Choose Allow or Deny in the GNOME notification".into(),
+            Mood::Speaking => "Press Esc to be quiet".into(),
+            Mood::Listening => String::new(),
+            Mood::Locked if self.status.killed_by.is_some() => "Nothing can act on your desktop until you unlock it".into(),
+            Mood::Locked => String::new(),
+        }
+    }
+
+    pub fn is_talkable(&self) -> bool {
+        !self.is_down() && self.stoopd.is_some()
+    }
+}
+
+/// Der letzte Besitzer wartet beim Aufräumen auf den Daemon, das soll nicht die Oberfläche anhalten.
+fn spawn_or_drop(stoopd: Arc<Stoopd>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().spawn(move || drop(stoopd))
+}
+
+pub fn short(text: &str) -> String {
+    if text.chars().count() <= 40 { text.into() } else { text.chars().take(39).chain(['…']).collect() }
+}
+
+fn input(event: Event, handled: Handled, _: window::Id) -> Option<Message> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat: false, .. }) => match key.as_ref() {
+            Key::Named(Named::Escape) => Some(Message::Cancel),
+            Key::Named(Named::Space) if handled == Handled::Ignored && modifiers.is_empty() => Some(Message::Talk(true)),
+            Key::Character("k") if modifiers == keyboard::Modifiers::CTRL => Some(Message::Kill),
+            _ => None,
+        },
+        Event::Keyboard(keyboard::Event::KeyReleased { key: Key::Named(Named::Space), .. }) => Some(Message::Talk(false)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Window(window::Event::Unfocused) => Some(Message::Release),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Lines},
+        os::unix::net::UnixStream,
+    };
+
+    use serde_json::Value;
+
+    use super::*;
+
+    /// Die andere Seite des Sockets. Aufgaben startet hier niemand, denn niemand führt die `Task`s aus.
+    struct Daemon(Lines<BufReader<UnixStream>>);
+
+    impl Daemon {
+        fn method(&mut self) -> String {
+            serde_json::from_str::<Value>(&self.0.next().unwrap().unwrap()).unwrap()["method"].as_str().unwrap().into()
+        }
+
+        fn is_silent(&mut self) -> bool {
+            self.0.next().is_none_or(|line| line.is_err())
+        }
+    }
+
+    fn app() -> (App, Daemon) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        theirs.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut app = App::new(settings::Settings::default(), Vec::new()).0;
+        let mut daemon = Daemon(BufReader::new(theirs).lines());
+        let _ = app.update(Message::Connected(Stoopd::with(ours, None)));
+        assert_eq!(daemon.method(), "daemon.status");
+        state(&mut app, &mut daemon, "idle");
+        (app, daemon)
+    }
+
+    fn state(app: &mut App, daemon: &mut Daemon, state: &str) {
+        let _ = app.update(Message::Changed(Ok(Status { state: state.into(), killed_by: None })));
+        assert_eq!(daemon.method(), "daemon.wait");
+    }
+
+    fn start(app: &mut App, task: &str) {
+        let _ = app.update(Message::Draft(task.into()));
+        let _ = app.update(Message::Submit);
+    }
+
+    fn say(app: &mut App, text: &str) {
+        let _ = app.update(Message::Voice(voice::Event::Heard { text: text.into(), pushed: false, took: Duration::ZERO }));
+    }
+
+    #[test]
+    fn kill_reaches_the_daemon_before_anything_else() {
+        let (mut app, mut daemon) = app();
+        start(&mut app, "Open the calculator");
+        app.hands_free = true;
+        let _ = app.update(Message::Kill);
+        // Die Nachricht ist schon geschrieben, obwohl noch keine `Task` lief.
+        assert_eq!(daemon.method(), "safety.kill");
+        assert!(app.run.is_none() && !app.hands_free && app.mood() == Mood::Locked);
+        state(&mut app, &mut daemon, "killed");
+        let _ = app.update(Message::KillDone(Duration::ZERO));
+        say(&mut app, "öffne bitte Firefox");
+        start(&mut app, "Open Firefox");
+        assert!(app.run.is_none() && app.mood() == Mood::Locked);
+        let _ = app.update(Message::Unlock);
+        assert_eq!(daemon.method(), "daemon.reset");
+        state(&mut app, &mut daemon, "idle");
+        say(&mut app, "öffne bitte Firefox");
+        assert!(app.run.is_some());
+    }
+
+    #[test]
+    fn a_kill_from_elsewhere_ends_the_run_too() {
+        let (mut app, mut daemon) = app();
+        start(&mut app, "Open the calculator");
+        state(&mut app, &mut daemon, "killed");
+        assert!(app.run.is_none() && app.is_down());
+    }
+
+    #[test]
+    fn a_new_command_replaces_the_run_instead_of_waiting() {
+        let (mut app, mut daemon) = app();
+        start(&mut app, "Open the calculator");
+        let first = app.run.as_ref().unwrap().id;
+        let _ = app.update(Message::Voice(voice::Event::Interrupt { text: "nein öffne".into(), stop: false }));
+        assert_eq!(daemon.method(), "safety.cancel");
+        assert!(app.run.is_none());
+        say(&mut app, "nein öffne den Editor");
+        assert!(app.run.is_none(), "erst muss der Daemon den Abbruch bestätigen");
+        let _ = app.update(Message::Cancelled);
+        let run = app.run.as_ref().unwrap();
+        assert_eq!((run.task.as_str(), run.id), ("nein öffne den Editor", first + 1));
+        // Was der alte Agent noch meldet, gilt nicht mehr.
+        let _ = app.update(Message::Agent(first, agent::Event::End { result: Outcome::Cancelled, text: String::new() }));
+        assert!(app.run.is_some());
+        assert!(daemon.is_silent());
+    }
+
+    #[test]
+    fn stop_alone_starts_nothing() {
+        let (mut app, mut daemon) = app();
+        start(&mut app, "Open the calculator");
+        let _ = app.update(Message::Voice(voice::Event::Interrupt { text: "Stopp".into(), stop: true }));
+        assert_eq!(daemon.method(), "safety.cancel");
+        let _ = app.update(Message::Cancelled);
+        for text in ["Stopp", "Shop", "Ja bitte"] {
+            say(&mut app, text);
+            assert!(app.run.is_none(), "{text}");
+        }
+        assert!(daemon.is_silent());
+    }
+
+    #[test]
+    fn a_running_agent_cannot_change_its_own_rights() {
+        let (mut app, mut daemon) = app();
+        start(&mut app, "Open the calculator");
+        let locked = |app: &mut App| {
+            for message in [Message::Access(Access::Full), Message::HandsFree(true), Message::Draft("x".into()), Message::Speak(true)] {
+                let _ = app.update(message);
+            }
+            assert!(app.access == Access::Safe && !app.hands_free && app.draft.is_empty() && !app.settings.speak_results);
+        };
+        locked(&mut app);
+        let _ = app.update(Message::Agent(1, agent::Event::End { result: Outcome::Done, text: "ok".into() }));
+        // Dasselbe gilt, wenn ein Agent im Terminal läuft. Den kann Esc hier trotzdem anhalten.
+        state(&mut app, &mut daemon, "active");
+        assert!(app.foreign);
+        locked(&mut app);
+        let _ = app.update(Message::Cancel);
+        assert_eq!(daemon.method(), "safety.cancel");
+        let _ = app.update(Message::Cancelled);
+        state(&mut app, &mut daemon, "idle");
+        let _ = app.update(Message::Access(Access::Full));
+        assert!(app.access == Access::Full);
+    }
+
+    #[test]
+    fn the_own_session_does_not_look_foreign_after_the_end() {
+        let (mut app, mut daemon) = app();
+        start(&mut app, "Open the calculator");
+        state(&mut app, &mut daemon, "active");
+        let _ = app.update(Message::Agent(1, agent::Event::End { result: Outcome::Done, text: "ok".into() }));
+        assert!(!app.is_locked());
+        assert_eq!(app.mood(), Mood::Idle);
+    }
+}

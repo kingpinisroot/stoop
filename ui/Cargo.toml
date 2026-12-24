@@ -1,0 +1,30 @@
+[package]
+name = "stoop-ui"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+description = "Control center for stoop, the computer-use agent for GNOME Wayland: voice, text and a kill switch"
+keywords = ["computer-use", "gnome", "wayland", "voice", "agent"]
+categories = ["gui", "accessibility"]
+readme = "../README.md"
+include = ["src/**", "LICENSE"]
+
+[features]
+default = ["local-stt"]
+# Spracherkennung im eigenen Prozess (Parakeet, Whisper) und die Spracherkennung per VAD. Braucht CMake.
+local-stt = ["dep:transcribe-cpp"]
+# Rechnet auf der Grafikkarte. Braucht zusätzlich glslc und die Vulkan-Header.
+vulkan = ["local-stt", "transcribe-cpp/vulkan"]
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "canvas", "tokio", "crisp", "web-colors"] }
+pipewire = "0.10.1"
+rustix = { version = "1", features = ["net", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time"] }
+transcribe-cpp = { version = "0.6", default-features = false, optional = true }
+ureq = "3"
