@@ -101,7 +101,6 @@ pub struct Run {
 }
 
 /// Fehlende Sprachmodelle: Frage und Fortschritt
-#[derive(Default)]
 pub struct Offer {
     pub models: Vec<&'static Model>,
     /// Bytes, sobald der Download läuft
@@ -112,6 +111,13 @@ pub struct Offer {
 impl Offer {
     pub fn total(&self) -> u64 {
         self.models.iter().map(|model| model.bytes).sum()
+    }
+}
+
+/// Ohne Anzeige kein Download. Was schon da ist, bleibt für das nächste Mal liegen.
+impl Drop for Offer {
+    fn drop(&mut self) {
+        self.go_on.store(false, Ordering::Relaxed);
     }
 }
 
@@ -329,6 +335,7 @@ impl App {
                 }
                 self.backend = Some(backend);
                 self.selected();
+                self.is_voice_ready();
             }
             Message::Draft(draft) if !self.is_locked() => self.draft = draft,
             // Ohne Daemon bleibt der Text im Feld stehen.
@@ -354,7 +361,10 @@ impl App {
             }
             Message::Downloaded(result) => {
                 self.offer = None;
-                self.note = Some(result.err().unwrap_or_else(|| "Voice is ready. Hold the orb or Space and speak.".into()));
+                if result.is_ok() {
+                    self.voice.prepare();
+                }
+                self.note = result.err();
             }
             Message::Drag => return window::latest().and_then(window::drag),
             Message::Minimize => return window::latest().and_then(|id| window::minimize(id, true)),
@@ -366,8 +376,7 @@ impl App {
                 if let Some(stoopd) = self.stoopd.take() {
                     stoopd.close();
                 }
-                self.voice.close();
-                return iced::exit();
+                _exit(0);
             }
         }
         Task::none()
@@ -564,7 +573,7 @@ impl App {
             self.offer = None;
             return true;
         }
-        self.offer.get_or_insert(Offer { models: missing, ..Default::default() });
+        self.offer.get_or_insert(Offer { models: missing, done: None, go_on: Arc::default() });
         false
     }
 
@@ -660,15 +669,16 @@ impl App {
     fn download(&mut self, yes: bool) -> Task<Message> {
         let Some(offer) = &mut self.offer else { return Task::none() };
         if !yes {
-            offer.go_on.store(false, Ordering::Relaxed);
             self.offer = None;
             return Task::none();
         }
         if offer.done.is_some() {
             return Task::none();
         }
-        (offer.done, offer.go_on) = (Some(0), Arc::new(AtomicBool::new(true)));
+        offer.done = Some(0);
+        offer.go_on.store(true, Ordering::Relaxed);
         let (models, go_on) = (offer.models.clone(), offer.go_on.clone());
+        let wanted = go_on.clone();
         Task::stream(iced::stream::channel(8, async move |mut out: Sender<Message>| {
             let mut progress = out.clone();
             let work = move || {
@@ -688,7 +698,9 @@ impl App {
                 Ok(())
             };
             let result = spawn_blocking(work).await.unwrap_or_else(|e| Err(e.to_string()));
-            let _ = out.send(Message::Downloaded(result)).await;
+            if wanted.load(Ordering::Relaxed) {
+                let _ = out.send(Message::Downloaded(result)).await;
+            }
         }))
     }
 
@@ -745,6 +757,7 @@ impl App {
             },
             Mood::Idle => "Hold the orb or Space and speak".into(),
             Mood::Listening if self.pressed => "Let go when you are done".into(),
+            Mood::Thinking if self.loading => "This takes up to half a minute the first time".into(),
             Mood::Thinking if self.run.is_none() => String::new(),
             Mood::Thinking | Mood::Acting if self.hands_free => "Say “stop” or press Esc to cancel".into(),
             Mood::Thinking | Mood::Acting => "Press Esc to cancel, or hold Space to interrupt".into(),
@@ -760,6 +773,12 @@ impl App {
     pub fn is_talkable(&self) -> bool {
         !self.is_down() && self.stoopd.is_some()
     }
+}
+
+unsafe extern "C" {
+    /// Endet sofort und ohne Aufräumen. Rechnet beim geordneten Ende noch ein Thread auf der Grafikkarte, räumt der
+    /// Treiber ihm die Daten weg, und das Programm stürzt ab. Darauf zu warten dauert beim ersten Start Sekunden.
+    safe fn _exit(status: std::ffi::c_int) -> !;
 }
 
 /// Der letzte Besitzer wartet beim Aufräumen auf den Daemon, das soll nicht die Oberfläche anhalten.

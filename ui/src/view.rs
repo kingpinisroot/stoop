@@ -1,7 +1,7 @@
 //! Aufbau des Fensters, von oben nach unten.
 
 use iced::{
-    Alignment, Color, Element, Length, Padding,
+    Alignment, Color, Element, Length, Padding, Pixels,
     widget::{Space, button, column, container, mouse_area, pick_list, progress_bar, row, scrollable, text, text_input, toggler},
 };
 
@@ -132,6 +132,8 @@ fn badge<'a>(label: &'a str, color: Color) -> View<'a> {
 }
 
 const TICKER: f32 = 104.0;
+/// Eine Zeile im Ticker. Vier davon sind ganz zu sehen, keine halb.
+const LINE: Pixels = Pixels(21.0);
 
 fn ticker(app: &App) -> View<'_> {
     if app.lines.is_empty() {
@@ -153,21 +155,22 @@ fn ticker(app: &App) -> View<'_> {
             Kind::Answer => "stoop",
         };
         row![
-            text(mark).size(12).font(BOLD).color(color).width(50),
-            text(&line.text).size(SMALL).color(if line.kind == Kind::Step { MUTED } else { TEXT })
+            text(mark).size(12).line_height(LINE).font(BOLD).color(color).width(50),
+            text(&line.text).size(SMALL).line_height(LINE).color(if line.kind == Kind::Step { MUTED } else { TEXT })
         ]
         .spacing(6)
         .into()
     });
-    let list = column(lines).spacing(5).padding([10, 14]).width(Length::Fill);
+    let list = column(lines).padding(Padding::ZERO.right(10)).width(Length::Fill);
     container(
         scrollable(list)
             .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
             .anchor_bottom()
-            .height(TICKER)
             .width(Length::Fill)
             .style(theme::scroll),
     )
+    .padding(Padding::from([(TICKER - 4.0 * LINE.0) / 2.0, 14.0]).right(4))
+    .height(TICKER)
     .style(theme::card)
     .into()
 }

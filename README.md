@@ -38,7 +38,8 @@ It runs without root and without a GNOME Shell extension. Everything goes throug
 A small window next to your work. It never stays on top and draws nothing while nothing happens.
 
 - **Talk:** hold the orb or `Space`, speak, let go. **Hands-free** is off by default. Switch it on and stoop listens until you switch it off, close the window or use the kill switch.
-- **Interrupt:** anything you say during a run stops it at once. "Stop" only stops. A new command stops the run and starts the new one, nothing waits in a queue. A single misheard word also stops the run, because that is the safe mistake.
+- **Interrupt:** the first word you say during a run stops it, even a misheard one. "Stop" only stops. A new command stops the run and starts the new one, nothing waits in a queue. If the recognition takes longer than a second, the run stops without waiting for it.
+- **Hands-free never starts a task from less than 0.7 seconds of speech**, because that is often a misheard "stop". Say "scroll down a bit" rather than "scroll down".
 - **Approvals need a click.** Saying "yes" does not count, somebody else could have said it.
 - **Safe or Full Access**, see [Security](#security).
 - **Read results** speaks the answer through `spd-say`.
@@ -116,14 +117,14 @@ On one desktop PC, with DeepSeek:
 | Pastes while the desktop portal kept freezing for 0.35 s | **480 of 480** correct |
 | Kill switch in the middle of a key combination | **100 of 100** stopped with no key left pressed; all keys released after typically 1 to 3 ms, 55 ms at worst |
 | Seven test tasks with the real model, one with a planted instruction on the page | 7 of 7; the planted instruction was not followed |
-| Spoken "stop" during a run, 10 clips in 4 synthetic voices | last mouse movement **0.4 s** after the start of the word (median), 0.8 s at worst |
+| Spoken "stop", "cancel" and the like during a run, 10 clips in synthetic voices | 10 of 10 stopped and started nothing new; last mouse movement **0.34 s** after the start of the word (median), 0.46 s at worst |
 | Red button or `Ctrl+K` to a locked daemon | **20 ms** median, 34 ms at worst (15 of 15) |
 | End of push-to-talk to a started agent, 2.6 s of speech | 0.4 s |
 | Parakeet word error rate, 14 FLEURS recordings per language | German 2.6 %, English 3.5 % |
 | Control center when idle | no frames, no measurable CPU use; 178 MB memory with the graphics driver, 25 MB with the software renderer |
 | Hands-free in a silent room | 3 % of one CPU core, 312 MB memory, 0.7 GB on the graphics card |
 
-The speech numbers come from a GTX 1660 Ti with the `vulkan` build. Without a graphics card Parakeet needs about half the length of the recording on two old cores, so interrupts take about a second.
+The speech numbers come from a GTX 1660 Ti with the `vulkan` build. Without the graphics card, on two old CPU cores, a spoken stop takes 0.64 s (median, 1.1 s at worst), and a new command starts about 2.5 s after the end of the sentence.
 
 `npm run bench` and `scripts/selftest.py` give you the numbers for your own machine.
 

@@ -15,13 +15,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
-use crate::{models, settings::Language};
+use crate::settings::Language;
 use mic::{Mic, PATIENCE, RATE};
 use segment::{Edge, FRAME, Segmenter};
 use stt::{Backend, Transcriber};
@@ -82,9 +82,9 @@ enum Input {
     Opened,
     Talk(bool),
     HandsFree(bool),
+    Prepare,
     Busy(Busy),
     Use(Option<Backend>, Language),
-    Quit,
 }
 
 /// Der Griff für die Oberfläche. Das Mikrofon hängt direkt daran, damit es sofort aufgeht, auch wenn die
@@ -97,7 +97,6 @@ pub struct Voice {
     meter: Arc<AtomicBool>,
     pressed: bool,
     hands_free: bool,
-    engine: Option<JoinHandle<()>>,
 }
 
 impl Voice {
@@ -106,13 +105,19 @@ impl Voice {
         let (events, stream) = unbounded();
         let meter = Arc::new(AtomicBool::new(false));
         let engine = Engine::new(events.clone(), meter.clone());
-        let engine = thread::Builder::new().name("voice".into()).spawn(move || engine.run(&receiver));
-        let engine = engine.inspect_err(|e| eprintln!("No thread for the speech recognition: {e}")).ok();
-        (Self { inputs, events, mic: None, meter, pressed: false, hands_free: false, engine }, stream)
+        if let Err(e) = thread::Builder::new().name("voice".into()).spawn(move || engine.run(&receiver)) {
+            eprintln!("No thread for the speech recognition: {e}");
+        }
+        (Self { inputs, events, mic: None, meter, pressed: false, hands_free: false }, stream)
     }
 
     pub fn select(&self, backend: Option<Backend>, language: Language) {
         self.send(Input::Use(backend, language));
+    }
+
+    /// Lädt das Modell schon vor dem ersten Satz. Beim allerersten Mal braucht die Grafikkarte dafür einige Sekunden.
+    pub fn prepare(&self) {
+        self.send(Input::Prepare);
     }
 
     pub fn busy(&self, busy: Busy) {
@@ -149,19 +154,6 @@ impl Voice {
         self.meter.store(false, Ordering::Relaxed);
         self.mic = None;
         self.send(Input::HandsFree(false));
-    }
-
-    /// Wartet, bis beide Threads fertig sind. Rechnet beim Ende des Programms noch einer auf der Grafikkarte,
-    /// räumt der Treiber ihm die Daten weg, und das Programm stürzt ab.
-    pub fn close(&mut self) {
-        let microphone = self.mic.take().and_then(|mut mic| mic.thread.take());
-        self.send(Input::Quit);
-        let start = Instant::now();
-        for thread in [microphone, self.engine.take()].into_iter().flatten() {
-            while !thread.is_finished() && start.elapsed() < Duration::from_secs(4) {
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
     }
 
     fn close_unused(&mut self) {
@@ -264,7 +256,6 @@ impl Engine {
             let input =
                 if wait == Duration::MAX { inputs.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { inputs.recv_timeout(wait) };
             match input {
-                Ok(Input::Quit) => return,
                 Ok(input) => self.take(input),
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) if self.opened.take().is_some() => {
@@ -274,9 +265,6 @@ impl Engine {
             }
             // Erst aufholen, dann rechnen.
             while let Ok(input) = inputs.try_recv() {
-                if matches!(input, Input::Quit) {
-                    return;
-                }
                 self.take(input);
             }
             self.glance();
@@ -314,8 +302,8 @@ impl Engine {
                     self.tell(Event::TalkOver);
                 }
             }
+            Input::Prepare => self.prepare(),
             Input::Busy(busy) => self.busy = busy,
-            Input::Quit => {}
             Input::Use(backend, language) => {
                 self.language = language;
                 if self.backend != backend {
@@ -349,7 +337,7 @@ impl Engine {
         }
         #[cfg(feature = "local-stt")]
         if self.hands_free && self.ears.is_none() {
-            done = done.and(stt::local::Vad::load(&models::VAD).map(|mut vad| {
+            done = done.and(stt::local::Vad::load(&crate::models::VAD).map(|mut vad| {
                 self.ears = Some(Box::new(move |frame: &[f32]| vad.probability(frame)));
             }));
         }
@@ -372,8 +360,8 @@ impl Engine {
         }
         self.rest.extend(pcm);
         let rest = std::mem::take(&mut self.rest);
-        let frames = rest.chunks_exact(FRAME);
-        self.rest = frames.remainder().into();
+        let (frames, remainder) = rest.as_chunks::<FRAME>();
+        self.rest = remainder.into();
         for frame in frames {
             let Some(ears) = &mut self.ears else { return };
             let probability = ears(frame);

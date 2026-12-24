@@ -1,9 +1,6 @@
 //! Mikrofon über PipeWire. Der Strom lebt nur, solange jemand spricht oder Hands-free an ist.
 
-use std::{
-    thread::{self, JoinHandle},
-    time::Duration,
-};
+use std::{thread, time::Duration};
 
 use pipewire as pw;
 use pw::spa::{
@@ -18,10 +15,7 @@ use pw::spa::{
 /// Alle Modelle erwarten 16 kHz mono.
 pub const RATE: u32 = 16_000;
 
-pub struct Mic {
-    quit: pw::channel::Sender<()>,
-    pub thread: Option<JoinHandle<()>>,
-}
+pub struct Mic(pw::channel::Sender<()>);
 
 impl Mic {
     /// `heard` bekommt den Ton in kleinen Stücken, `failed` höchstens einmal den Grund für ein Ende.
@@ -32,15 +26,16 @@ impl Mic {
                 failed(format!("The microphone is not available: {e}"));
             }
         };
-        let thread = thread::Builder::new().name("microphone".into()).spawn(run);
-        let thread = thread.inspect_err(|e| eprintln!("No thread for the microphone: {e}")).ok();
-        Self { quit, thread }
+        if let Err(e) = thread::Builder::new().name("microphone".into()).spawn(run) {
+            eprintln!("No thread for the microphone: {e}");
+        }
+        Self(quit)
     }
 }
 
 impl Drop for Mic {
     fn drop(&mut self) {
-        let _ = self.quit.send(());
+        let _ = self.0.send(());
     }
 }
 

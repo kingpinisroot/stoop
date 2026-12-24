@@ -108,11 +108,12 @@ impl Model {
                 if count == 0 {
                     break;
                 }
-                file.write_all(&buffer[..count]).map_err(|e| text(&e))?;
-                done += count as u64;
+                // Erst fragen, dann schreiben: Nach einem Abbruch gehört die Datei vielleicht schon dem nächsten Versuch.
                 if !progress(done) {
                     return Err("The download is paused".into());
                 }
+                file.write_all(&buffer[..count]).map_err(|e| text(&e))?;
+                done += count as u64;
             }
         }
         let mut hash = Sha256::new();
@@ -136,15 +137,11 @@ mod tests {
     fn downloads_resumes_and_checks() {
         assert!(env::var_os("STOOP_MODELS").is_some() && !VAD.exists());
         let part = VAD.path().with_extension("part");
-        assert_eq!(VAD.download(|_| false), Err("The download is paused".into()));
+        assert_eq!(VAD.download(|done| done == 0), Err("The download is paused".into()));
         let paused = fs::metadata(&part).unwrap().len();
-        let mut first = 0;
-        VAD.download(|done| {
-            first = if first == 0 { done } else { first };
-            true
-        })
-        .unwrap();
-        assert!((paused < VAD.bytes && first > paused || paused == VAD.bytes) && VAD.exists() && !part.exists());
+        let mut first = None;
+        VAD.download(|done| *first.get_or_insert(done) == paused).unwrap();
+        assert!(0 < paused && paused < VAD.bytes && VAD.exists() && !part.exists());
         // Eine beschädigte Datei bekommt nie ihren Namen.
         fs::remove_file(VAD.path()).unwrap();
         fs::write(&part, vec![0; VAD.bytes as usize]).unwrap();
