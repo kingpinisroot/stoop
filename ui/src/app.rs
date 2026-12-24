@@ -68,6 +68,7 @@ pub enum Message {
     Access(Access),
     HandsFree(bool),
     Speak(bool),
+    Turbo(bool),
     Language(Language),
     Backend(Backend),
     Draft(String),
@@ -128,6 +129,7 @@ impl Drop for Offer {
 
 pub struct App {
     pub settings: settings::Settings,
+    pub turbo: bool,
     pub backends: Vec<Backend>,
     pub backend: Option<Backend>,
     pub access: Access,
@@ -225,6 +227,7 @@ impl App {
         let backend = backends.iter().find(|backend| backend.id == settings.speech_model).or(backends.first()).cloned();
         voice.select(backend.clone(), settings.language);
         let app = Self {
+            turbo: settings.is_turbo(),
             settings,
             backends,
             backend,
@@ -369,6 +372,10 @@ impl App {
                 self.settings.speak_results = on;
                 self.settings.save();
             }
+            Message::Turbo(on) if !self.is_locked() => {
+                (self.turbo, self.settings.turbo) = (on, Some(on));
+                self.settings.save();
+            }
             Message::Language(language) if !self.is_locked() => {
                 self.settings.language = language;
                 self.selected();
@@ -395,6 +402,7 @@ impl App {
             Message::Access(_)
             | Message::HandsFree(_)
             | Message::Speak(_)
+            | Message::Turbo(_)
             | Message::Language(_)
             | Message::Backend(_)
             | Message::Draft(_)
@@ -536,7 +544,7 @@ impl App {
         let previous =
             self.previous.as_ref().filter(|(.., at)| at.elapsed() < CONTEXT).map(|(task, outcome, _)| (task.clone(), outcome.clone()));
         self.line(Kind::Task, &task);
-        let job = Job { task, access: self.access, previous };
+        let job = Job { task, access: self.access, previous, turbo: self.turbo };
         if self.cancelling {
             self.pending = Some(job);
             return cancel;
@@ -833,12 +841,17 @@ impl App {
         }
     }
 
+    fn is_waiting(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.phase == Phase::Waiting)
+    }
+
     pub fn title(&self) -> &'static str {
         match self.mood() {
             Mood::Offline => "Offline",
             Mood::Idle => "Ready",
             Mood::Listening => "Listening",
             Mood::Thinking if self.loading => "Loading speech model",
+            Mood::Thinking if self.is_waiting() => "Waiting",
             Mood::Thinking => "Thinking",
             Mood::Acting if self.foreign => "Another agent is acting",
             Mood::Acting => "Acting",
@@ -868,6 +881,7 @@ impl App {
             Mood::Paused => "The desktop is yours until you go on".into(),
             Mood::Thinking if self.loading => "This takes up to half a minute the first time".into(),
             Mood::Thinking if self.run.is_none() => String::new(),
+            Mood::Thinking if self.is_waiting() => "The model takes no more requests this minute. It goes on by itself.".into(),
             Mood::Thinking | Mood::Acting if self.hands_free => "Say “stop” or “pause”, or press Esc to cancel".into(),
             Mood::Thinking | Mood::Acting => "Press Esc to cancel, or hold Space to speak".into(),
             Mood::Asking => "Choose Allow or Deny in the GNOME notification".into(),
@@ -1112,10 +1126,16 @@ mod tests {
         let (mut app, mut daemon) = app();
         start(&mut app, "Open the calculator");
         let locked = |app: &mut App| {
-            for message in [Message::Access(Access::Full), Message::HandsFree(true), Message::Draft("x".into()), Message::Speak(true)] {
+            for message in [
+                Message::Access(Access::Full),
+                Message::HandsFree(true),
+                Message::Draft("x".into()),
+                Message::Speak(true),
+                Message::Turbo(true),
+            ] {
                 let _ = app.update(message);
             }
-            assert!(app.access == Access::Safe && !app.hands_free && app.draft.is_empty() && !app.settings.speak_results);
+            assert!(app.access == Access::Safe && !app.hands_free && app.draft.is_empty() && !app.settings.speak_results && !app.turbo);
         };
         locked(&mut app);
         let _ = app.update(Message::Agent(1, agent::Event::End { result: Outcome::Done, text: "ok".into() }));

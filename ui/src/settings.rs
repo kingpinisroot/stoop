@@ -34,9 +34,18 @@ pub struct Settings {
     /// Kennung aus [`crate::voice::stt::Backend`].
     pub speech_model: String,
     pub speak_results: bool,
+    /// Solange hier nichts steht, gilt `STOOP_PROFILE`.
+    pub turbo: Option<bool>,
 }
 
+/// Das Profil des Agenten mit dem schnellsten Modell.
+pub const TURBO: &str = "turbo";
+
 impl Settings {
+    pub fn is_turbo(&self) -> bool {
+        self.turbo.unwrap_or_else(|| secret("STOOP_PROFILE").is_some_and(|profile| profile == TURBO))
+    }
+
     pub fn load() -> Self {
         fs::read(path()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
     }

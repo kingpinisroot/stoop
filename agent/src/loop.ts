@@ -20,7 +20,7 @@ export type StepLog = {
   tokens: Reply["tokens"];
 };
 
-export type Phase = "looking" | "thinking" | "acting" | "asking" | "paused";
+export type Phase = "looking" | "thinking" | "waiting" | "acting" | "asking" | "paused";
 
 /** Lässt einen Lauf zwischen zwei Eingaben ruhen. Solange gehört der Desktop dem Nutzer, auch ohne offene Aufnahme. */
 export class Pause {
@@ -161,6 +161,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
         return { shot, start, reply: { ...reply, calls: reply.calls.map((call) => pixels(call, grid, shot)) } };
       } catch (error) {
         if (!(error instanceof Busy) || waited === WAITS) throw error;
+        phase("waiting");
         await sleep(error.seconds * 1000, undefined, { signal });
       }
     }

@@ -1,33 +1,32 @@
 #!/usr/bin/env node
 // Usage: stoop "Open the settings and turn off Bluetooth"
+//        stoop --turbo "…"   with the fastest model
 //
 // `stoop --json` is for other programs such as the control center. It reads one line of JSON from stdin:
 // {"task": "…", "access": "safe" | "full", "previous": {"task": "…", "outcome": "…"}}
 // It then writes one event per line to stdout. The line "cancel" or the end of stdin stops the run,
 // "pause" and "resume" hold it between two inputs.
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface as readLines } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { CANCELLED, KILLED, RpcError, openDaemon, type Status } from "./daemon.ts";
 import { Pause, run, type Options, type StepLog } from "./loop.ts";
-import { SECRETS, choose } from "./providers.ts";
+import { SECRETS, STATE, choose } from "./providers.ts";
 import type { Access } from "./tools.ts";
-
-const HOME = homedir();
-const LOGS = join(process.env.XDG_STATE_HOME || join(HOME, ".local/state"), "stoop");
 
 type Job = { task: string; access: Access; previous?: Options["previous"] };
 
 async function main(): Promise<number> {
   const stop = new AbortController(), pause = new Pause();
   if (process.argv[2] === "--json") return json(await job(stop, pause), stop, pause);
-  const task = process.argv.slice(2).join(" ").trim();
+  const turbo = process.argv[2] === "--turbo";
+  if (turbo) process.env.STOOP_PROFILE = "turbo";
+  const task = process.argv.slice(turbo ? 3 : 2).join(" ").trim();
   // Auch `--help` landet hier, statt als Aufgabe auf dem Desktop.
-  if (!task || task.startsWith("-")) throw new Error('Usage: stoop "Open the calculator"');
+  if (!task || task.startsWith("-")) throw new Error('Usage: stoop [--turbo] "Open the calculator"');
   const { choice, provider, log, write } = prepare();
-  const { daemon, close } = await openDaemon(join(LOGS, "stoopd.log"));
+  const { daemon, close } = await openDaemon(join(STATE, "stoopd.log"));
   const emergency = (cause: string) => {
     stop.abort(new Error(cause));
     // Kam Ctrl+C auch beim Daemon an, ist er schon fertig und die Verbindung weg.
@@ -73,8 +72,8 @@ function prepare() {
   // Was schon in der Umgebung steht, hat Vorrang.
   if (existsSync(SECRETS)) process.loadEnvFile(SECRETS);
   const { choice, provider } = choose();
-  mkdirSync(LOGS, { recursive: true, mode: 0o700 });
-  const log = join(LOGS, `agent-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
+  mkdirSync(STATE, { recursive: true, mode: 0o700 });
+  const log = join(STATE, `agent-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
   const write = (entry: object) => appendFileSync(log, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
   return { choice, provider, log, write };
 }
@@ -109,7 +108,7 @@ async function json({ task, access, previous }: Job, stop: AbortController, paus
   let close = () => {};
   try {
     const { choice, provider, write } = prepare();
-    const opened = await openDaemon(join(LOGS, "stoopd.log"));
+    const opened = await openDaemon(join(STATE, "stoopd.log"));
     close = opened.close;
     write({ at: new Date().toISOString(), task, access, previous, provider: choice });
     try {

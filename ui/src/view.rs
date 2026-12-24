@@ -80,9 +80,16 @@ fn mode(app: &App) -> View<'_> {
     .style(theme::card);
     let about = match app.access {
         Access::Safe => text("Asks you before anything risky").color(MUTED),
-        Access::Full => text("At your own risk: clicks and forms run without asking").color(AMBER),
+        Access::Full => text("At your own risk: clicks run without asking").color(AMBER),
     };
-    column![switch, about.size(12).center().width(Length::Fill)].spacing(6).into()
+    let turbo = toggle("Turbo", app.turbo, Message::Turbo, !app.is_locked());
+    let below = row![about.size(12).width(Length::Fill), turbo].spacing(8).padding([0, 12]).align_y(Alignment::Center);
+    column![switch, below].spacing(8).into()
+}
+
+fn toggle<'a>(label: &'a str, on: bool, message: fn(bool) -> Message, enabled: bool) -> View<'a> {
+    let switch = toggler(on).label(label).size(20).text_size(SMALL).spacing(8).style(theme::switch);
+    switch.on_toggle_maybe(enabled.then_some(message)).into()
 }
 
 fn voice(app: &App) -> View<'_> {
@@ -114,12 +121,9 @@ fn voice(app: &App) -> View<'_> {
             .on_press_maybe(free.then_some(Message::Language(language)))
             .into()
     });
-    let switch = |label, on, message: fn(bool) -> Message, enabled: bool| {
-        toggler(on).label(label).size(20).text_size(SMALL).spacing(8).style(theme::switch).on_toggle_maybe(enabled.then_some(message))
-    };
     // Hands-free lässt sich auch während eines Laufs abschalten, aber nicht einschalten.
-    let hands_free = switch("Hands-free", app.hands_free, Message::HandsFree, free || app.hands_free);
-    let speak = switch("Read results", app.settings.speak_results && app.can_speak, Message::Speak, free && app.can_speak);
+    let hands_free = toggle("Hands-free", app.hands_free, Message::HandsFree, free || app.hands_free);
+    let speak = toggle("Read results", app.settings.speak_results && app.can_speak, Message::Speak, free && app.can_speak);
     let rows = column![
         row![picker, place, Space::new().width(Length::Fill), row(languages).spacing(2)].spacing(8).align_y(Alignment::Center),
         row![hands_free, Space::new().width(Length::Fill), speak].align_y(Alignment::Center),

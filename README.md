@@ -161,14 +161,9 @@ mkdir -p ~/.config/stoop && touch ~/.config/stoop/.env && chmod 600 ~/.config/st
 nano ~/.config/stoop/.env
 ```
 
-To use Gemini instead, put these two lines there. This also switches the control center:
+**Turbo** uses Gemini 3.5 Flash-Lite, the fastest model stoop knows. Add `GEMINI_API_KEY=...` to the same file and flip the *Turbo* switch in the control center, or run `stoop --turbo "..."` in the terminal. To make it the default everywhere, add `STOOP_PROFILE=turbo`.
 
-```bash
-STOOP_PROVIDER=gemini
-GEMINI_API_KEY=...
-```
-
-The free tier of Gemini 3.5 Flash-Lite allows 15 requests per minute, and every step of a task is one request. After that stoop waits until Google accepts the next one, then takes a new screenshot and goes on.
+The free tier allows 15 requests per minute, and every step of a task is one request. stoop counts them across runs: tasks start at full speed, and after 15 requests it waits until the next one is free, then takes a new screenshot and goes on. With a paid key, set `STOOP_RPM` to your limit, or to `0` for none. If another program uses the same key, Google may still refuse a request. stoop then waits as long as Google says.
 
 GNOME ties its permission to an app ID, and that needs a small hidden desktop file. `stoop-ui install` has already created it. Without the control center:
 

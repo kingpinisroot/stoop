@@ -3,8 +3,10 @@ import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { suite, test, type TestContext } from "node:test";
+import type { Connection } from "../src/chat.ts";
 import { DeepSeek } from "../src/deepseek.ts";
 import { Gemini } from "../src/gemini.ts";
+import type { Pace } from "../src/pace.ts";
 import { Busy, type Request } from "../src/provider.ts";
 
 const REQUEST: Request = {
@@ -22,7 +24,7 @@ const part = (index: number, id: string | undefined, name: string | undefined, a
   chunk({ tool_calls: [{ index, id, function: { name, arguments: args } }] });
 
 /** Startet einen Server, der die Anfragen der Reihe nach mit `answers` bedient. */
-async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], silence_ms?: number, Kind: typeof DeepSeek | typeof Gemini = DeepSeek) {
+async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], more: Connection = {}, Kind: typeof DeepSeek | typeof Gemini = DeepSeek) {
   const seen: { body: any; key?: string }[] = [];
   const server = createServer(async (req, res) => {
     let body = "";
@@ -32,7 +34,7 @@ async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[],
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (server.closeAllConnections(), server.close()));
-  const provider = new Kind("geheim", `http://127.0.0.1:${(server.address() as AddressInfo).port}`, silence_ms);
+  const provider = new Kind("geheim", { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, ...more });
   return { seen, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
 }
 const send = (...chunks: string[]) => (res: ServerResponse) => {
@@ -85,7 +87,7 @@ suite("DeepSeek", { concurrency: true }, () => {
   });
 
   test("wartet nicht ewig auf einen stummen Server", async (t) => {
-    const { seen, next } = await serve(t, [(res) => void res.write(": keep-alive\n\n"), send(chunk({ content: "da" }, "stop"))], 1000);
+    const { seen, next } = await serve(t, [(res) => void res.write(": keep-alive\n\n"), send(chunk({ content: "da" }, "stop"))], { silence_ms: 1000 });
     assert.equal((await next()).text, "da");
     assert.equal(seen.length, 2);
   });
@@ -169,6 +171,14 @@ suite("Gemini", { concurrency: true }, () => {
   test("nennt bei einem Limit pro Minute die Wartezeit, statt selbst zu warten", async (t) => {
     const { seen, next } = await gemini(t, quota("22.5s"));
     await assert.rejects(next(), (error) => error instanceof Busy && error.seconds === 22.5);
+    assert.equal(seen.length, 1);
+  });
+
+  test("fragt gar nicht erst, wenn das Limit schon erreicht ist, auch nicht beim zweiten Versuch", async (t) => {
+    let left = 1;
+    const pace = { take: () => (left-- > 0 ? 0 : 12) } as Pace;
+    const { seen, next } = await serve(t, [status(503)], { pace }, Gemini);
+    await assert.rejects(next(), (error) => error instanceof Busy && error.seconds === 12);
     assert.equal(seen.length, 1);
   });
 

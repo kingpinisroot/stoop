@@ -17,6 +17,8 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+use crate::settings;
+
 /// So lange darf ein abgebrochener Agent noch aufräumen.
 const GRACE: Duration = Duration::from_millis(1500);
 
@@ -33,6 +35,8 @@ pub struct Job {
     pub access: Access,
     /// Vorige Aufgabe und wie sie endete.
     pub previous: Option<(String, String)>,
+    /// Mit dem schnellsten Modell statt mit dem eingestellten.
+    pub turbo: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -40,6 +44,8 @@ pub struct Job {
 pub enum Phase {
     Looking,
     Thinking,
+    /// Der Anbieter nimmt gerade keine Anfrage an.
+    Waiting,
     Acting,
     Asking,
     Paused,
@@ -117,6 +123,8 @@ async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event
     let mut child = Command::new(&program)
         .args(args)
         .arg("--json")
+        // Auch das leere Wort zählt mehr als eine Zeile in `.env`.
+        .env("STOOP_PROFILE", if job.turbo { settings::TURBO } else { "" })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -231,7 +239,7 @@ mod tests {
             std::fs::write(&file, script).unwrap();
             // SAFETY: Kein anderer Test in dieser Datei liest oder schreibt die Umgebung.
             unsafe { env::set_var("STOOP_AGENT", format!("sh {}", file.display())) };
-            let (handle, events) = start(Job { task: "Test".into(), access: Access::Full, previous: None });
+            let (handle, events) = start(Job { task: "Test".into(), access: Access::Full, previous: None, turbo: false });
             let mut events = Box::pin(events);
             let mut seen = Vec::new();
             let start = std::time::Instant::now();

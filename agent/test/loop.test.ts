@@ -273,14 +273,16 @@ test("nimmt nach einer Wartezeit des Anbieters ein neues Bild", async (t) => {
     return { ...model, provider };
   };
   const fake = await daemon(t), model = busy(2);
-  const { log, outcome } = start(fake, model);
+  const phases: Phase[] = [];
+  const { log, outcome } = start(fake, model, { phase: (phase) => phases.push(phase) });
   assert.equal((await outcome).done, true);
+  assert.deepEqual(phases.slice(0, 5), ["looking", "thinking", "waiting", "looking", "thinking"]);
   // Das erste Bild, das das Modell sieht, ist das dritte. Ein Schritt bleibt ein Schritt.
   assert.equal((model.seen[0][0] as { image?: { data: string } }).image?.data, "Bild3");
   assert.deepEqual(log.map(({ step }) => step), [1, 2]);
 
   // Sieht der Bildschirm danach noch genauso aus, sagt das nichts über den letzten Schritt.
-  const same = { mime: "image/jpeg", data: "Bild", width: 1600, height: 900, capture_ms: 1, encode_ms: 1 };
+  const same = { mime: "image/jpeg", data: "Bild", width: 1600, height: 900, image_width: 1600, image_height: 900, capture_ms: 1, encode_ms: 1 };
   const still = busy(1);
   await start(await daemon(t, { "capture.screenshot": () => same }), still).outcome;
   assert.doesNotMatch((still.seen[0][0] as { text: string }).text, /did not change/);

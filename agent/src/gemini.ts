@@ -1,5 +1,5 @@
 // Gemini über Googles OpenAI-kompatible Schnittstelle.
-import { Chat } from "./chat.ts";
+import { Chat, type Connection } from "./chat.ts";
 import type { Reply, Request, Tool } from "./provider.ts";
 
 // Ohne Pflicht zum Aufruf kündigt das Modell oft nur an, was es tun will, und das sähe aus wie das Ergebnis.
@@ -26,9 +26,9 @@ export class Gemini extends Chat {
   override readonly grid = 1000;
   override readonly picture = { max_pixels: 1280 * 720, quality: 78 };
 
-  constructor(key: string, base = "https://generativelanguage.googleapis.com/v1beta/openai", silence_ms?: number) {
+  constructor(key: string, more: Connection = {}) {
     super({
-      name: "Gemini", key, base, silence_ms, pictures_from_user: true,
+      name: "Gemini", key, base: "https://generativelanguage.googleapis.com/v1beta/openai", ...more, pictures_from_user: true,
       options: {
         // Ganz abschalten lässt sich das Nachdenken nicht, `minimal` kommt dem am nächsten.
         model: "gemini-3.5-flash-lite", reasoning_effort: "minimal", tool_choice: "required", stream_options: { include_usage: true },
