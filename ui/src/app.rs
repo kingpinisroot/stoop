@@ -731,11 +731,12 @@ impl App {
             },
             Mood::Idle => "Hold the orb or Space and speak".into(),
             Mood::Listening if self.pressed => "Let go when you are done".into(),
-            Mood::Thinking | Mood::Acting if self.hands_free => "Say “stop” or press Esc to cancel".into(),
             Mood::Thinking if self.run.is_none() => String::new(),
+            Mood::Thinking | Mood::Acting if self.hands_free => "Say “stop” or press Esc to cancel".into(),
             Mood::Thinking | Mood::Acting => "Press Esc to cancel, or hold Space to interrupt".into(),
             Mood::Asking => "Choose Allow or Deny in the GNOME notification".into(),
-            Mood::Speaking => "Press Esc to be quiet".into(),
+            Mood::Speaking if self.hands_free => "Say “stop” or press Esc for silence".into(),
+            Mood::Speaking => "Press Esc for silence".into(),
             Mood::Listening => String::new(),
             Mood::Locked if self.status.killed_by.is_some() => "Nothing can act on your desktop until you unlock it".into(),
             Mood::Locked => String::new(),
@@ -752,7 +753,9 @@ fn spawn_or_drop(stoopd: Arc<Stoopd>) -> std::io::Result<std::thread::JoinHandle
     std::thread::Builder::new().spawn(move || drop(stoopd))
 }
 
+/// Gehörtes für einen Hinweis, ohne Satzzeichen am Ende
 pub fn short(text: &str) -> String {
+    let text = text.trim_end_matches(['.', '!', '?']);
     if text.chars().count() <= 40 { text.into() } else { text.chars().take(39).chain(['…']).collect() }
 }
 

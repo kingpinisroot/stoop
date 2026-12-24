@@ -125,3 +125,30 @@ impl Model {
         fs::rename(&part, self.path()).map_err(|e| text(&e))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// STOOP_MODELS=$(mktemp -d) cargo test -p stoop-ui -- --ignored
+    #[test]
+    #[ignore = "downloads 1 MB and needs STOOP_MODELS"]
+    fn downloads_resumes_and_checks() {
+        assert!(env::var_os("STOOP_MODELS").is_some() && !VAD.exists());
+        let part = VAD.path().with_extension("part");
+        assert_eq!(VAD.download(|_| false), Err("The download is paused".into()));
+        let paused = fs::metadata(&part).unwrap().len();
+        let mut first = 0;
+        VAD.download(|done| {
+            first = if first == 0 { done } else { first };
+            true
+        })
+        .unwrap();
+        assert!((paused < VAD.bytes && first > paused || paused == VAD.bytes) && VAD.exists() && !part.exists());
+        // Eine beschädigte Datei bekommt nie ihren Namen.
+        fs::remove_file(VAD.path()).unwrap();
+        fs::write(&part, vec![0; VAD.bytes as usize]).unwrap();
+        assert!(VAD.download(|_| true).unwrap_err().contains("damaged"));
+        assert!(!VAD.exists() && !part.exists());
+    }
+}
