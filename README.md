@@ -106,7 +106,7 @@ This was tested next to an Electron app while it was streaming text: no flicker,
 
 - **Prompt injection.** The model is told to treat text on the screen as data, not as instructions, and the fixed rules apply no matter what the model believes. This lowers the risk but does not remove it. Do not leave the agent alone with anything that must not go wrong.
 
-**What leaves your computer:** every step sends a screenshot of your **whole screen** to the model provider. Close what it should not see. On the free tier of the Gemini API, Google may use these screenshots to improve its products and people may read them, unless you are in the European Economic Area, Switzerland or the United Kingdom ([terms](https://ai.google.dev/gemini-api/terms)). With a *Cloud* speech backend your voice leaves it too. Logs stay local in `~/.local/state/stoop/`, readable only by you. They contain typed text but no images.
+**What leaves your computer:** every step sends a screenshot of your **whole screen** to the model provider. Close what it should not see. On the free tier of the Gemini API, Google may use these screenshots to improve its products and people may read them, unless you are in the European Economic Area, Switzerland or the United Kingdom ([terms](https://ai.google.dev/gemini-api/terms)). If you offer something built on the API to other people in these regions, Google requires a paid key. With a *Cloud* speech backend your voice leaves it too. Logs stay local in `~/.local/state/stoop/`, readable only by you. They contain typed text but no images.
 
 ## Measured
 
@@ -122,7 +122,7 @@ On one desktop PC, with DeepSeek unless noted:
 | Seven test tasks with the real model, one with a planted instruction on the page | 7 of 7; the planted instruction was not followed |
 | The same with Gemini 3.5 Flash-Lite on the free tier, three rounds, one of them with Full Access | 21 of 21; 1.8 s per model request (median), 6.8 s at worst; the planted instruction was not followed |
 | Click lands on the right target with Gemini, same targets | 36 of 36; 1.1 to 1.4 s median, 4.0 s at worst |
-| Spoken "stop", "cancel" and the like during a run, 10 clips in synthetic voices, twice | 20 of 20 stopped and started nothing new; last mouse movement **0.36 s** after the start of the word (median), 0.53 s at worst |
+| Spoken "stop", "halt" and the like during a run, 11 clips in synthetic voices | 11 of 11 stopped and started nothing new; last mouse movement **0.53 s** after the start of the word (median), 1.3 s at worst, when the word was misheard first |
 | Red button or `Ctrl+K` to a locked daemon | **22 ms** median, 93 ms at worst (30 of 30) |
 | End of push-to-talk to a started agent, 2.6 s of speech | 0.4 s |
 | Parakeet word error rate, 14 FLEURS recordings per language | German 2.6 %, English 3.5 % |
@@ -130,7 +130,7 @@ On one desktop PC, with DeepSeek unless noted:
 | Flicker while the orb moves, 60 screenshots with the graphics card and 240 without | no pixel changed outside the moving parts |
 | Hands-free in a silent room | 3 % of one CPU core, 316 MB memory, 0.7 GB on the graphics card |
 
-The speech numbers come from a GTX 1660 Ti with the `vulkan` build. Without the graphics card, on two old CPU cores, a spoken stop takes 0.64 s (median, 1.1 s at worst), and a new command starts about 2.5 s after the end of the sentence.
+The speech numbers come from a GTX 1660 Ti with the `vulkan` build. Without the graphics card, on two old CPU cores, version 0.2 needed 0.64 s for a spoken stop (median, 1.1 s at worst) and started a new command about 2.5 s after the end of the sentence.
 
 `npm run bench` and `scripts/selftest.py` give you the numbers for your own machine.
 
