@@ -165,6 +165,8 @@ export function planner(access: Access = "safe") {
   const full = access === "full";
   /** Texte, die in einem Terminal stehen können, ohne dass ein Enter sie ausgeführt hat. */
   let typed: { text: string }[] = [];
+  /** Ob die letzte Stelle, an der wirklich geklickt oder getippt wurde, das Terminal war. */
+  let inside = false;
   /** Dort liegt nach allem bisher Geplanten der Fokus, und dort lag er nach dem letzten Schritt, der wirklich lief. */
   let focus: Step["at"], clicked: Step["at"];
   let planned = 0, ran = 0;
@@ -172,7 +174,7 @@ export function planner(access: Access = "safe") {
   return {
     /** Eine neue Antwort des Modells beginnt. Lief die letzte nicht ganz durch, weiß niemand, wo der Fokus liegt. */
     begin() {
-      focus = planned === ran ? clicked : undefined;
+      clicked = focus = planned === ran ? clicked : undefined;
       planned = ran = 0;
     },
     plan({ name, args }: Call): Step {
@@ -180,7 +182,15 @@ export function planner(access: Access = "safe") {
       // Wo erst jemand zustimmen musste, wird nicht noch einmal geklickt, nur weil das Modell die Stelle weglässt.
       const at = focus = step.ask ? undefined : step.at;
       planned++;
-      return { ...step, done: () => (done?.(), ran++, clicked = at) };
+      return {
+        ...step,
+        done: () => {
+          done?.();
+          ran++;
+          clicked = at;
+          if (step.at) inside = name === "type" && Boolean((args as { terminal?: unknown }).terminal);
+        },
+      };
     },
   };
 
@@ -219,9 +229,10 @@ export function planner(access: Access = "safe") {
         return { label: `Scroll ${direction} ${amount}x`, run: [["input.pointer", { action: "scroll", x, y, dx: dx * amount, dy: dy * amount }]] };
       }
       case "key": {
-        const keys = String(a.keys).toLowerCase().split("+").map((key) => key.trim());
+        // Der Daemon kennt auch Namen wie `Control_L`.
+        const keys = String(a.keys).toLowerCase().split("+").map((key) => key.trim().replace(/_[lr]$/, ""));
         const has = (...names: string[]) => names.some((key) => keys.includes(key));
-        const enter = has("enter", "return", "kp_enter"), ctrl = has("ctrl", "control", "strg"), alt = has("alt", "option");
+        const enter = has("enter", "return", "kp_enter", "iso_enter", "linefeed"), ctrl = has("ctrl", "control", "strg"), alt = has("alt", "option");
         // Auch diese drei schicken in einer Shell die Zeile ab.
         const runs = enter || ctrl && has("j", "m", "o");
         const lines = [...typed], command = lines.map(({ text }) => text).join(" ");
@@ -235,8 +246,9 @@ export function planner(access: Access = "safe") {
         else if (alt && has("f4") || ctrl && has("q")) rule = "This closes a program.";
         else if (alt && has("f2")) rule = "This opens a prompt that runs commands.";
         // Erst nach dem Ausführen vergessen, sonst käme ein abgelehntes Enter beim zweiten Versuch durch. Und nur, was
-        // davor getippt war: Der Text dahinter ist schon geplant, steht dann aber noch im Terminal.
-        const done = enter ? () => { typed = typed.filter((line) => !lines.includes(line)); } : undefined;
+        // davor getippt war: Der Text dahinter ist schon geplant, steht dann aber noch im Terminal. Ein Enter in einem
+        // anderen Fenster hat ihn auch nicht ausgeführt.
+        const done = enter ? () => { if (inside) typed = typed.filter((line) => !lines.includes(line)); } : undefined;
         return { label: `Press ${a.keys}`, ask: rule ?? (full ? undefined : flagged), run: [["input.key", { keys: a.keys }]], done };
       }
       case "type": {
@@ -244,7 +256,7 @@ export function planner(access: Access = "safe") {
         if (a.terminal) typed.push({ text });
         let rule: string | undefined;
         if (COMMANDS.test(text)) rule = "The text contains a command that can change a lot.";
-        else if (!full && a.terminal && text.includes("\n")) rule = "A line break can run the command in the terminal right away.";
+        else if (!full && a.terminal && /[\r\n]/.test(text)) rule = "A line break can run the command in the terminal right away.";
         const run: Step["run"] = [["input.pointer", { action: "click", x, y }]];
         if (a.replace && !a.terminal) run.push(["input.key", { keys: "ctrl+a" }]);
         run.push(["input.text", { text: a.text, paste_keys: a.terminal ? "ctrl+shift+v" : "ctrl+v" }]);

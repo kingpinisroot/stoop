@@ -67,7 +67,7 @@ test("Enter nach Text im Terminal fragt so lange, bis es wirklich lief", () => {
   const { plan } = planner();
   const enter = () => plan({ id: "2", name: "key", args: { keys: "Enter", critical: false } });
   assert.equal(enter().ask, undefined);
-  plan({ id: "1", name: "type", args: { target: "T", x: 1, y: 1, text: "make clean", terminal: true, critical: false } });
+  plan({ id: "1", name: "type", args: { target: "T", x: 1, y: 1, text: "make clean", terminal: true, critical: false } }).done!();
   assert.match(enter().ask!, /make clean/);
   const again = enter(); // abgelehnt, also noch nicht ausgeführt
   assert.match(again.ask!, /make clean/);
@@ -184,12 +184,23 @@ suite("was nur geplant war, gilt nicht als geschehen", () => {
   });
 
   test("Strg+J, Strg+M und Strg+O schicken eine Zeile auch ab", () => {
-    for (const keys of ["ctrl+j", "Ctrl+M", "control+o"]) {
+    for (const keys of ["ctrl+j", "Ctrl+M", "control+o", "Control_L+j", "Control_R+m", "Linefeed", "KP_Enter"]) {
       const { plan } = planner();
       assert.equal(plan(press(keys)).ask, undefined, keys);
       plan(shell("ls"));
       assert.match(plan(press(keys)).ask!, /Runs in the terminal/, keys);
     }
+  });
+
+  test("ein Enter in einem anderen Fenster führt den Text im Terminal nicht aus", () => {
+    const { begin, plan } = planner();
+    [shell("make deploy"), call("click", { target: "Adressleiste", x: 5, y: 5 }), press("Enter")].map(plan).forEach(run);
+    begin();
+    assert.match(plan(press("Enter")).ask!, /“make deploy”/);
+  });
+
+  test("auch ein Wagenrücklauf schickt eine Zeile ab", () => {
+    for (const text of ["ls\n", "ls\r"]) assert.match(planner().plan(shell(text)).ask!, /line break/, JSON.stringify(text));
   });
 
   test("ohne Stelle tippt es nur dort, wo wirklich ungefragt geklickt wurde", () => {
@@ -207,5 +218,13 @@ suite("was nur geplant war, gilt nicht als geschehen", () => {
     for (const [calls, done] of [[[field], 0], [[field, send], 1], [[send], 0], [[send], 1], [[field, press("Tab")], 2]] as [Call[], number][]) {
       assert.match(next(calls, done).error!, /inside the screenshot/, `${calls.length} geplant, ${done} gelaufen`);
     }
+    // Auch eine Antwort ohne Aktionen dazwischen macht den alten Fokus nicht wieder gültig.
+    const { begin, plan } = planner();
+    [field].map(plan).forEach(run);
+    begin();
+    [send].map(plan);
+    begin();
+    begin();
+    assert.match(plan(type).error!, /inside the screenshot/);
   });
 });

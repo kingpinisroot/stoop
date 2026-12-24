@@ -510,6 +510,15 @@ suite("Aktionen, während die Antwort noch ankommt", () => {
     assert.deepEqual(log[0].actions.map(({ result }) => result === "Done."), [true, false, false, false]);
   });
 
+  test("eine Pause zwischen dem Klick ins Feld und dem Text hält den Text zurück", async (t) => {
+    const pause = new Pause(), fake = await daemon(t, { "input.pointer": () => (pause.begin(), {}) });
+    const write: [string, object] = ["type", { target: "Feld", x: 1, y: 2, text: "Hallo", replace: false, terminal: false, critical: false }];
+    const model = script(reply("schreibt", write), reply("fertig"));
+    await start(fake, model, { pause, phase: (phase) => { if (phase === "paused") setTimeout(() => pause.end(), 20); } }).outcome;
+    assert.deepEqual(fake.inputs(), ["input.pointer"]);
+    assert.match(results(model.seen[1])[0], /paused/);
+  });
+
   test("während einer Pause geht keine Rückfrage auf", async (t) => {
     const pause = new Pause(), fake = await daemon(t);
     const model = streaming([press("a"), press("Delete")], async (i) => { await sleep(30); if (i === 1) pause.begin(); });

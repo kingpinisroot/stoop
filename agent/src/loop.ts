@@ -242,7 +242,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
         phase("acting");
         const start = performance.now();
         try {
-          answers.push(await execute(step) || DONE);
+          answers.push(await execute(step, batch.paused) || DONE);
         } catch (error) {
           thrown = { error };
           broken.abort(error);
@@ -297,7 +297,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     start = performance.now();
     for (const step of open) {
       if (batch.paused()) skip ||= PAUSED;
-      const problem = step.error ?? (skip || await execute(step));
+      const problem = step.error ?? (skip || await execute(step, batch.paused));
       if (problem) skip ||= FAILED;
       answers.push(problem || DONE);
     }
@@ -324,9 +324,11 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   }
 
   /** Liefert den Grund, falls es nicht geklappt hat. */
-  async function execute({ seconds, run = [], done }: Step): Promise<string> {
+  async function execute({ seconds, run = [], done }: Step, paused: () => boolean): Promise<string> {
     if (seconds) await sleep(seconds * 1000, undefined, { signal });
     for (const [method, params] of run) {
+      // Auch zwischen dem Klick ins Feld und dem Text kann jemand „Pause“ sagen.
+      if (paused()) return PAUSED;
       const result = await attempt<{ delivered?: boolean }>(method, params);
       if (typeof result === "string") return `Failed: ${result}`;
       if (result.delivered === false) return "Failed: there is no text field at this point that took the text.";

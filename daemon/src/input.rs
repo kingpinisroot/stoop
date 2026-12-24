@@ -461,6 +461,10 @@ fn symbol(name: &str) -> Option<xkb::Keysym> {
         return Some(xkb::utf32_to_keysym(only.into()));
     }
     let name = name.to_lowercase();
+    // xkb liest auch `0xff0d` und `U000D`. Dahinter erkennt aber niemand mehr das Enter.
+    if name.strip_prefix("0x").or(name.strip_prefix('u')).is_some_and(|code| code.len() > 1 && code.chars().all(|c| c.is_ascii_hexdigit())) {
+        return None;
+    }
     let name = match name.as_str() {
         "ctrl" | "control" | "strg" => "Control_L",
         "alt" | "option" => "Alt_L",
