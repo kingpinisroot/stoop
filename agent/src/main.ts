@@ -15,9 +15,9 @@ import { createInterface } from "node:readline/promises";
 import { KILLED, RpcError, openDaemon, type Status } from "./daemon.ts";
 import { serve } from "./jobs.ts";
 import { run, type StepLog } from "./loop.ts";
-import { Providers, STATE } from "./providers.ts";
+import { Providers, SECRETS, STATE } from "./providers.ts";
 
-const providers = new Providers();
+const providers = new Providers(SECRETS, process.argv[2] === "--worker");
 const open = () => openDaemon(join(STATE, "stoopd.log"));
 
 async function main(): Promise<number> {

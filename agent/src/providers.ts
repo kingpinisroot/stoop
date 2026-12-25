@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
+import { Custom } from "./custom.ts";
 import { DeepSeek } from "./deepseek.ts";
 import { Gemini } from "./gemini.ts";
 import { Pace } from "./pace.ts";
@@ -19,7 +20,12 @@ const FREE_RPM = 15;
 const PROVIDERS: Record<string, () => Provider> = {
   deepseek: () => new DeepSeek(secret("DEEPSEEK_API_KEY")),
   gemini: () => new Gemini(secret("GEMINI_API_KEY"), { pace: new Pace(join(STATE, "gemini-requests.json"), rpm()) }),
+  custom: () => new Custom(process.env.STOOP_CUSTOM_URL, process.env.STOOP_CUSTOM_MODEL, process.env.STOOP_CUSTOM_KEY),
 };
+
+/** What the control center writes into the file. For a worker it counts more than the environment, otherwise a key
+ * from there would silently win over the one you just saved. */
+const MANAGED = ["DEEPSEEK_API_KEY", "GEMINI_API_KEY", "STOOP_PROVIDER", "STOOP_CUSTOM_URL", "STOOP_CUSTOM_MODEL", "STOOP_CUSTOM_KEY"];
 
 /** A profile names what it is about, not which model happens to do that best right now. */
 const PROFILES: Record<string, string> = { turbo: "gemini" };
@@ -37,12 +43,15 @@ export function choose(profile = process.env.STOOP_PROFILE): Choice {
 export class Providers {
   #file: string;
   #text = "";
-  /** What came from the file and was not in the environment before. */
-  #loaded: NodeJS.Dict<string> = {};
+  /** What the environment had under the names that now come from the file. */
+  #before: NodeJS.Dict<string> = {};
+  #is_managed: boolean;
   #open = new Map<string | undefined, Choice>();
 
-  constructor(file = SECRETS) {
+  /** With `is_managed`, the names in `MANAGED` come from the file first and only then from the environment. */
+  constructor(file = SECRETS, is_managed = false) {
     this.#file = file;
+    this.#is_managed = is_managed;
   }
 
   /** Whoever changes a key or the provider in the file gets a new one with the next task. */
@@ -62,10 +71,14 @@ export class Providers {
     const text = existsSync(this.#file) ? readFileSync(this.#file, "utf8") : "";
     if (text === this.#text) return;
     this.close();
-    for (const name of Object.keys(this.#loaded)) delete process.env[name];
-    // What is already in the environment takes precedence.
-    this.#loaded = Object.fromEntries(Object.entries(parseEnv(text)).filter(([name]) => !(name in process.env)));
-    Object.assign(process.env, this.#loaded);
+    for (const [name, value] of Object.entries(this.#before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    // Otherwise what is already in the environment takes precedence.
+    const loaded = Object.entries(parseEnv(text)).filter(([name, value]) => !(name in process.env) || this.#is_managed && value && MANAGED.includes(name));
+    this.#before = Object.fromEntries(loaded.map(([name]) => [name, process.env[name]]));
+    Object.assign(process.env, Object.fromEntries(loaded));
     this.#text = text;
   }
 }

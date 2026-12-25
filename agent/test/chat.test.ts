@@ -11,10 +11,11 @@ import { suite, test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TLSSocket } from "node:tls";
 import type { Connection } from "../src/chat.ts";
+import { Custom } from "../src/custom.ts";
 import { DeepSeek } from "../src/deepseek.ts";
 import { Gemini } from "../src/gemini.ts";
 import type { Pace } from "../src/pace.ts";
-import { Busy, type Request } from "../src/provider.ts";
+import { Busy, type Provider, type Request } from "../src/provider.ts";
 
 const REQUEST: Request = {
   system: "S", tools: [{ name: "click", description: "d", parameters: { type: "object", properties: { x: { type: "integer" } }, required: ["x"] } }],
@@ -31,7 +32,7 @@ const part = (index: number, id: string | undefined, name: string | undefined, a
   chunk({ tool_calls: [{ index, id, function: { name, arguments: args } }] });
 
 /** Starts a server that answers the requests one after another with `answers`. */
-async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], more: Connection = {}, Kind: typeof DeepSeek | typeof Gemini = DeepSeek) {
+async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], more: Connection = {}, Kind: new (key: string, more: Connection) => Provider = DeepSeek, key = "geheim") {
   const seen: { body: any; key?: string }[] = [], sockets: Socket[] = [];
   const server = createServer(async (req, res) => {
     let body = "";
@@ -41,8 +42,8 @@ async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[],
   }).on("connection", (socket: Socket) => sockets.push(socket)).listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (server.closeAllConnections(), server.close()));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`, provider = new Kind("geheim", { base, ...more });
-  return { base, seen, sockets, provider, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`, provider = new Kind(key, { base, ...more });
+  return { base, seen, sockets, provider: provider as Provider & Required<Pick<Provider, "preconnect" | "close">>, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
 }
 const send = (...chunks: string[]) => (res: ServerResponse) => {
   // Split at awkward places on purpose, that is also how it comes from the network.
@@ -204,6 +205,67 @@ suite("Gemini", { concurrency: true }, () => {
     const { seen, next } = await gemini(t, quota("71002s"));
     await assert.rejects(next(), /The Gemini quota of this API key is used up\. It opens again in 20 hours\./);
     assert.equal(seen.length, 1);
+  });
+});
+
+suite("Eigener Anbieter", { concurrency: true }, () => {
+  class Local extends Custom {
+    constructor(key: string, { base, ...more }: Connection) {
+      super(`${base}/v1/`, " llama ", key, more);
+    }
+  }
+  const custom = (t: TestContext, key: string, ...answers: Parameters<typeof serve>[1]) => serve(t, answers, undefined, Local, key);
+  const bare = (delta: object, finish_reason: string | null = null) => `data: ${JSON.stringify({ choices: [{ delta, finish_reason }] })}\n\n`;
+
+  test("schickt nur, was jeder kennt, mit Schlüssel und ohne", async (t) => {
+    for (const [key, header] of [["geheim", "Bearer geheim"], ["", undefined], ["  ", undefined]] as const) {
+      const { seen, next, provider } = await custom(t, key, send(chunk({ content: "ok" }, "stop")));
+      const { text, tokens } = await next();
+      assert.deepEqual([text, tokens, seen[0].key], ["ok", { input: 1300, cached: 1024, output: 30 }, header]);
+      const { messages, tools, ...options } = seen[0].body;
+      assert.deepEqual(options, { model: "llama", temperature: 0, max_tokens: 8192, stream: true });
+      assert.deepEqual([tools.length, provider.picture], [1, { max_pixels: 1600 * 900, quality: 80 }]);
+      // Pictures come from the user, as the original API demands.
+      assert.deepEqual(messages.slice(3).map((message: any) => [message.role, typeof message.content]), [["tool", "string"], ["user", "object"]]);
+    }
+  });
+
+  test("braucht keine Zahlen zum Verbrauch, die anderen schon", async (t) => {
+    const call = { index: 0, id: "a", function: { name: "click", arguments: '{"x":1}' } };
+    const { next } = await custom(t, "", send(bare({ content: "ok" }, "stop")), send(bare({ tool_calls: [call] }), bare({}, "tool_calls")));
+    const [text, calls] = [await next(), await next()];
+    assert.deepEqual([text.text, text.tokens], ["ok", { input: 0, cached: 0, output: 0 }]);
+    assert.deepEqual(calls.calls, [{ id: "a", name: "click", args: { x: 1 } }]);
+    await Promise.all([DeepSeek, Gemini].map(async (Kind) => {
+      const { next } = await serve(t, Array(3).fill(send(bare({ content: "ok" }, "stop"))), {}, Kind);
+      await assert.rejects(next(), /cut off the answer \(stop\)/);
+    }));
+  });
+
+  test("ohne Ende gilt die Antwort auch hier als abgerissen", async (t) => {
+    const { seen, provider } = await custom(t, "", send(bare({ tool_calls: [{ index: 0, id: "a", function: { name: "act", arguments: '{"act' } }] })));
+    await assert.rejects(provider.next(REQUEST, new AbortController().signal, () => {}), /cut off the answer \(connection lost\)/);
+    assert.equal(seen.length, 1);
+  });
+
+  test("nennt den Server und nie den Schlüssel", async (t) => {
+    const { base, next } = await custom(t, "geheim", status(404));
+    await assert.rejects(next(), (error: Error) => error.message.startsWith(`${new URL(base).host} returned HTTP 404`) && !error.message.includes("geheim"));
+  });
+
+  test("versteht jede übliche Schreibweise der Adresse und erklärt, was fehlt", async (t) => {
+    const { base, seen } = await custom(t, "", ...Array(4).fill(send(chunk({ content: "ok" }, "stop"))));
+    for (const end of ["/v1", "/v1//", "/v1/chat/completions", "/v1/chat/completions/"]) {
+      const provider = new Custom(` ${base}${end} `, "llama");
+      assert.equal((await provider.next(REQUEST, new AbortController().signal)).text, "ok", end);
+      provider.close();
+    }
+    assert.equal(seen.length, 4);
+    for (const url of [undefined, "", " / "]) assert.throws(() => new Custom(url, "llama"), /STOOP_CUSTOM_URL is missing.*http:\/\/localhost:11434\/v1/);
+    for (const url of ["localhost:11434/v1", "ftp://x/v1", "http://", "http:///v1", "https://a b/v1", "https://x/v1?key=geheim", "http://x:port/v1"]) {
+      assert.throws(() => new Custom(url, "llama"), (error: Error) => /STOOP_CUSTOM_URL is not a base URL/.test(error.message) && !error.message.includes("geheim"), url);
+    }
+    for (const model of [undefined, "", "  "]) assert.throws(() => new Custom(base, model), /STOOP_CUSTOM_MODEL is missing/);
   });
 });
 

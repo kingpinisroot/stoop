@@ -27,6 +27,8 @@ export type Api = Connection & {
   options: object;
   /** The provider accepts pictures only from the user, not as the result of a tool. */
   pictures_from_user?: boolean;
+  /** The provider may leave out how many tokens it used. Elsewhere a missing number means that the answer broke off. */
+  usage_optional?: boolean;
 };
 
 type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
@@ -78,7 +80,7 @@ export class Chat implements Provider {
   }
 
   async #ask(body: string, start: number, signal: AbortSignal, listen: Listen): Promise<Reply> {
-    const { name, key, pace, silence_ms = 30_000 } = this.#api;
+    const { name, key, pace, silence_ms = 30_000, usage_optional } = this.#api;
     const early = pace?.take();
     if (early) throw new Busy(full(name), early);
     const ms = () => Math.round(performance.now() - start);
@@ -109,7 +111,7 @@ export class Chat implements Provider {
     };
 
     try {
-      const response = await this.#wire.post(body, { "content-type": "application/json", authorization: `Bearer ${key}` }, over);
+      const response = await this.#wire.post(body, { "content-type": "application/json", ...(key && { authorization: `Bearer ${key}` }) }, over);
       const status = response.statusCode!;
       if (status < 200 || status > 299) {
         const answer = await whole(response);
@@ -133,7 +135,7 @@ export class Chat implements Provider {
       clearTimeout(watchdog);
     }
     // `length` and `content_filter` are also an end, but with an answer worth talking about.
-    if (!usage || !["stop", "tool_calls", "length", "content_filter"].includes(finish)) {
+    if (!usage && !usage_optional || !["stop", "tool_calls", "length", "content_filter"].includes(finish)) {
       throw new Error(`${name} cut off the answer (${finish})`);
     }
 
@@ -149,7 +151,10 @@ export class Chat implements Provider {
     return {
       text, calls: parsed, raw: { role: "assistant", content: text, tool_calls: calls.length ? calls : undefined },
       ttft_ms, total_ms: ms(),
-      tokens: { input: usage.prompt_tokens, cached: usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0, output: usage.completion_tokens },
+      tokens: {
+        input: usage?.prompt_tokens ?? 0, output: usage?.completion_tokens ?? 0,
+        cached: usage?.prompt_cache_hit_tokens ?? usage?.prompt_tokens_details?.cached_tokens ?? 0,
+      },
     };
   }
 }
