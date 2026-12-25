@@ -15,7 +15,9 @@ results/
 *.jsonl
 *.png
 !ui/assets/*.png
+!docs/assets/*.png
 *.jpg
 !ui/assets/*.jpg
+!docs/assets/*.jpg
 *.wav
 bench/targets.json

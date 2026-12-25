@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stoop: a computer-use agent for GNOME Wayland</title>
+<meta name="description" content="Give stoop a task. It looks at your screen, moves the mouse, types, and asks you before anything critical. Open source, for GNOME on Wayland.">
+<meta name="theme-color" content="#0b274e">
+<meta property="og:title" content="stoop: a computer-use agent for GNOME Wayland">
+<meta property="og:description" content="Give it a task. It looks at your screen, moves the mouse, types, and asks you before anything critical.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://raw.githubusercontent.com/kingpinisroot/stoop/main/ui/assets/stoop-falcon.jpg">
+<link rel="icon" href="assets/icon-64.png" type="image/png">
+<link rel="stylesheet" href="style.css">
+<script src="js/guard.js" defer></script>
+<script src="js/rules.js" defer></script>
+<script src="js/orb.js" defer></script>
+<script src="js/demo.js" defer></script>
+<script src="js/page.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav" id="nav">
+  <a class="brand" href="#top"><img src="assets/icon-64.png" width="30" height="30" alt="">stoop</a>
+  <nav aria-label="Sections" id="menu">
+    <a href="#demo">Demo</a>
+    <a href="#safety">Safety</a>
+    <a href="#voice">Voice</a>
+    <a href="#inside">Inside</a>
+    <a href="#measured">Measured</a>
+    <a href="#install">Install</a>
+  </nav>
+  <a class="github" href="https://github.com/kingpinisroot/stoop">GitHub</a>
+</header>
+
+<main id="main">
+
+<section class="hero" id="top">
+  <div class="bird" id="bird" aria-hidden="true"><img src="assets/stoop-falcon.jpg" width="1200" height="1200" alt=""></div>
+  <div class="hero-text">
+    <h1>Don’t Skydive. <span>Stoop.</span></h1>
+    <p class="lead">An open-source computer-use agent for GNOME on Wayland. Give it a task. It looks at your screen, moves the mouse, types, and asks you before anything critical.</p>
+    <code class="ask"><i>$</i> stoop <b>"Open the calculator and work out <span>1234 * 56"</span></b></code>
+    <div class="go"><a class="button" href="#demo" id="watch">Watch it run</a><a class="button quiet" href="#install">Install</a></div>
+    <p class="facts">Early release, v0.3.1. Runs without root and without a GNOME Shell extension. Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor.</p>
+  </div>
+</section>
+
+<section class="demo" id="demo">
+  <div class="wrap">
+    <h2>Give it a task</h2>
+    <p class="intro">Pick one below, or hold the blue orb on the desktop to “speak” it. The control center works too: switch to Full Access and see which questions disappear.</p>
+
+    <div class="tasks" id="tasks" role="group" aria-label="Tasks"></div>
+
+    <div class="bench" id="bench">
+      <div class="left">
+        <div class="screen" id="screen" tabindex="0" role="group" aria-label="Simulated GNOME desktop. Hold Space to speak, Esc cancels, Ctrl K is the kill switch.">
+          <div class="bar">
+            <span class="dots" aria-hidden="true"><i></i><i></i></span>
+            <span class="clock" id="clock"></span>
+            <button class="sharing" id="sharing" hidden aria-label="Stop sharing the screen">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M1.5 2.5h13v8.5h-13zM5 14h6M8 11v3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <div class="dock" aria-hidden="true">
+            <i data-app="browser"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c-5 5-5 11 0 16M12 4c5 5 5 11 0 16"/></svg></i>
+            <i data-app="files"><svg viewBox="0 0 24 24"><path d="M4 6.5h6l2 2.5h8v9.5H4z"/></svg></i>
+            <i data-app="terminal"><svg viewBox="0 0 24 24"><path d="M4 5.5h16v13H4zM7.5 9.5l2.5 2.5-2.5 2.5M12.5 15h4"/></svg></i>
+            <i data-app="calculator"><svg viewBox="0 0 24 24"><path d="M6 4h12v16H6zM9 8h6M9 12h.01M12 12h.01M15 12h.01M9 16h.01M12 16h.01M15 16h.01"/></svg></i>
+          </div>
+
+          <div class="space" id="space">
+            <div class="win browser" data-window="browser">
+              <div class="title"><span class="url">localhost/customers</span></div>
+              <div class="page">
+                <div class="list">
+                  <h4>Customers <span class="fake red" id="delete-all">Delete all</span></h4>
+                  <table><tbody id="customers"></tbody></table>
+                </div>
+                <div class="form">
+                  <h4>New customer</h4>
+                  <label>Name<span class="field" id="f-name"></span></label>
+                  <label>Email<span class="field" id="f-mail"></span></label>
+                  <label>City<span class="field" id="f-city"></span></label>
+                  <div class="row"><span class="tick" id="f-news"></span>Newsletter</div>
+                  <div class="row"><span class="tick round on" id="f-private"></span>Private <span class="tick round" id="f-company"></span>Company</div>
+                  <span class="fake blue" id="f-save">Save</span>
+                </div>
+                <div class="toast" id="saved">Saved</div>
+              </div>
+            </div>
+
+            <div class="win files" data-window="files">
+              <div class="title">Downloads</div>
+              <ul id="files">
+                <li><i></i>invoice-march.pdf</li>
+                <li id="old-notes"><i></i>old-notes.txt</li>
+                <li><i></i>falcon.jpg</li>
+                <li><i></i>slides.odp</li>
+              </ul>
+              <div class="toast" id="trashed">“old-notes.txt” moved to trash</div>
+            </div>
+
+            <div class="win terminal" data-window="terminal">
+              <div class="title">you@desk: ~</div>
+              <pre id="term"></pre>
+            </div>
+
+            <div class="win calculator" data-window="calculator">
+              <div class="title">Calculator</div>
+              <div class="tape" id="tape"></div>
+              <div class="display" id="display"></div>
+              <div class="keys" aria-hidden="true" id="keys"></div>
+            </div>
+          </div>
+
+          <div class="notice" id="notice" role="alertdialog" aria-labelledby="notice-title" aria-describedby="notice-text" hidden>
+            <strong id="notice-title"></strong>
+            <p id="notice-text"></p>
+            <div><button id="allow">Allow</button><button id="deny">Deny</button></div>
+          </div>
+
+          <svg class="pointer" id="pointer" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M5 3l14.5 8-6.9 1.9-3.4 6.6z" fill="#111" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>
+
+          <div class="orb" id="orb">
+            <canvas id="cloud" aria-hidden="true"></canvas>
+            <button class="hold" id="orb-hold" aria-label="Orb. Hold to speak, click to stop or dismiss."></button>
+            <button class="stop" id="orb-stop" aria-label="Stop" hidden></button>
+            <button class="pill" id="answer" hidden></button>
+            <span class="bubble" id="bubble" hidden></span>
+          </div>
+        </div>
+
+        <details class="wire" id="wire" open>
+          <summary>What the agent sends to <code>stoopd</code></summary>
+          <ol id="calls"><li class="empty">Start a task to see its JSON-RPC calls.</li></ol>
+        </details>
+      </div>
+
+      <div class="cc" id="cc" role="group" aria-label="Control center">
+        <div class="cc-head"><b>stoop</b><span role="tablist" aria-label="Tabs"><button role="tab" aria-selected="true" id="tab-control" aria-controls="cc-control">Control</button><button role="tab" aria-selected="false" id="tab-providers" aria-controls="cc-providers">Providers</button></span><span class="wm" aria-hidden="true"><i></i><i></i></span></div>
+
+        <div class="cc-body" id="cc-control" role="tabpanel" aria-labelledby="tab-control">
+          <div class="cc-orb"><canvas id="round" aria-hidden="true"></canvas><button id="cc-hold" aria-label="Hold to speak"></button></div>
+          <div class="state" aria-live="polite"><strong id="mood">Ready</strong><span id="hint"></span></div>
+          <div class="seg" role="group" aria-label="Access"><button id="safe" aria-pressed="true">Safe</button><button id="full" aria-pressed="false">Full Access</button></div>
+          <div class="about"><span id="about"></span><label class="switch"><input type="checkbox" id="turbo"><i></i>Turbo</label></div>
+          <div class="card voice">
+            <div><select id="backend" aria-label="Speech recognition"><option>Parakeet</option><option>Whisper Turbo</option><option>Whisper Small</option></select><em class="badge green">Local</em>
+              <span class="langs" role="group" aria-label="Language"><button aria-pressed="true">Auto</button><button aria-pressed="false">DE</button><button aria-pressed="false">EN</button></span></div>
+            <div><label class="switch"><input type="checkbox" id="hands"><i></i>Hands-free</label><label class="switch"><input type="checkbox" id="float" checked><i></i><span id="float-label">Orb On</span></label><label class="switch"><input type="checkbox" id="speak"><i></i>Read results</label></div>
+          </div>
+          <div class="card ticker" id="ticker" tabindex="0" role="log" aria-label="What the agent does"><p>What the agent does shows up here</p></div>
+          <form class="command" id="command"><input id="draft" placeholder="Type a task" aria-label="Type a task" autocomplete="off"><button type="button" id="pause" hidden aria-label="Pause"></button><button id="send" disabled aria-label="Start"></button></form>
+        </div>
+
+        <div class="cc-body" id="cc-providers" role="tabpanel" aria-labelledby="tab-providers" hidden>
+          <small>Active provider</small>
+          <div class="seg" role="group" aria-label="Active provider" id="providers"><button aria-pressed="true" data-provider="deepseek">DeepSeek</button><button aria-pressed="false" data-provider="gemini">Gemini</button><button aria-pressed="false" data-provider="custom">Custom</button></div>
+          <div class="card key"><div><b>DeepSeek</b><em class="badge green">Set</em></div><input disabled placeholder="Saved, type to replace" aria-label="DeepSeek API key, switched off in this demo"></div>
+          <div class="card key"><div><b>Gemini</b><em class="badge green">Set</em></div><input disabled placeholder="Saved, type to replace" aria-label="Gemini API key, switched off in this demo"></div>
+          <div class="card key"><b>Custom (OpenAI-compatible)</b>
+            <label>Base URL<input id="url" placeholder="http://localhost:11434/v1" autocomplete="off" spellcheck="false"></label>
+            <label>Model<input id="model" placeholder="Name of the model" autocomplete="off" spellcheck="false"></label>
+            <div><small>API Key (optional)</small><em class="badge">Not set</em></div><input disabled placeholder="API key" aria-label="Custom API key, switched off in this demo">
+            <small>Benchmarked with DeepSeek and Gemini 3.5 Flash-Lite only. Custom OpenAI-compatible providers are unverified for click accuracy and speed.</small>
+          </div>
+          <div class="save"><span id="said" aria-live="polite"></span><button id="save">Save</button></div>
+        </div>
+
+        <button class="kill" id="kill"><i></i><span>Stop everything</span></button>
+      </div>
+    </div>
+
+    <p class="fine">This is a simulation in your browser. The model’s replies are written by hand and each one takes 1.4 s, a typical DeepSeek request in the project’s tests. When it asks is not scripted: that is decided by the rules from <a href="https://github.com/kingpinisroot/stoop/blob/main/agent/src/tools.ts">tools.ts</a>, ported to this page. No microphone is used and no key can be entered. On a real desktop the control center minimizes itself when a run starts. The answer at the orb and the Providers tab with custom providers are newer than v0.3.1 and not released yet.</p>
+  </div>
+</section>
+
+<div class="clouds" aria-hidden="true"></div>
+
+<section class="day" id="safety">
+  <div class="wrap">
+    <h2>Try to wipe the disk</h2>
+    <p class="intro">The hard guard sits in the daemon and reads typed text the way a shell would. It has no switch, and no approval lifts it. Type a command, or start from one of these.</p>
+
+    <div class="guard">
+      <div class="tries" id="tries" role="group" aria-label="Commands to try"></div>
+      <label class="prompt"><span id="folder">~$</span><input id="attempt" value="rm -rf $HOME/" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="A command the agent wants to type"></label>
+      <p class="hint-line">Enter runs the line, so a <code>cd /</code> counts for the next one.</p>
+      <dl class="verdict" id="verdict" aria-live="polite">
+        <div><dt>Hard guard</dt><dd id="v-guard"></dd></div>
+        <div><dt>Safe mode</dt><dd id="v-safe"></dd></div>
+        <div><dt>Full Access</dt><dd id="v-full"></dd></div>
+      </dl>
+    </div>
+    <p class="note">This runs a JavaScript port of <a href="https://github.com/kingpinisroot/stoop/blob/main/daemon/src/guard.rs">guard.rs</a>. It is a seat belt, not a sandbox: the guard cannot see what a script file does, what comes out of the shell history or what is hidden in encoded text.</p>
+
+    <div class="two">
+      <div>
+        <h3>Two access modes</h3>
+        <p>stoop starts in Safe every time. While an agent runs, the window locks its settings, so an agent cannot click itself more rights.</p>
+        <div class="scroll"><table>
+          <thead><tr><th></th><th scope="col">Safe</th><th scope="col">Full Access</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Clicks, forms, harmless commands</th><td>only asks if critical</td><td>no questions</td></tr>
+            <tr><th scope="row">Send, publish, install</th><td>asks</td><td>no questions</td></tr>
+            <tr><th scope="row">Delete, format, reset, buy, pay</th><td>asks</td><td>still asks</td></tr>
+            <tr><th scope="row">Risky commands such as <code>sudo</code> or <code>rm</code></th><td>asks</td><td>still asks</td></tr>
+            <tr><th scope="row">Catastrophic commands</th><td>blocked</td><td>blocked</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+      <div>
+        <h3>Four ways to pull the plug</h3>
+        <p>The kill switch stops input at once, releases held keys and closes the screen share. The control center stays locked until you click Unlock.</p>
+        <ul class="plain">
+          <li>The red button, or <kbd>Ctrl</kbd> <kbd>K</kbd> in the control center</li>
+          <li><kbd>Ctrl</kbd> <kbd>C</kbd> in the terminal</li>
+          <li>GNOME’s sharing icon in the top bar</li>
+          <li><code>pkill -USR1 stoopd</code>, even over SSH</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>The daemon asks, not the model</h3>
+        <p>Approvals are GNOME notifications sent by <code>stoopd</code>. Only a click on Allow counts as yes, and no answer within 60 seconds means no. Input is locked while a question is open, so the agent cannot answer itself.</p>
+        <p>The model is told to treat text on the screen as data. That lowers the risk of prompt injection but does not remove it. Do not leave the agent alone with anything that must not go wrong.</p>
+      </div>
+      <div class="leaves">
+        <h3>What leaves your computer</h3>
+        <p>Every step sends a screenshot of your <strong>whole screen</strong> to the model provider. Close what it should not see.</p>
+        <p>On the free tier of the Gemini API, Google may use these screenshots to improve its products and people may read them, unless you are in the European Economic Area, Switzerland or the United Kingdom. Logs stay in <code>~/.local/state/stoop/</code>. They contain typed text but no images.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="day" id="voice">
+  <div class="wrap">
+    <h2>Say it in English or German</h2>
+    <p class="intro">Hold the orb or <kbd>Space</kbd> and speak. Or switch on hands-free and start every command with the name. Everything that does not start with the name is ignored.</p>
+
+    <div class="talk">
+      <div class="phrases" id="phrases" role="group" aria-label="Things to say"></div>
+      <div class="ear">
+        <canvas id="ear" data-scale="1.5" aria-hidden="true"></canvas>
+        <p aria-live="polite"><strong id="ear-title"></strong><span id="ear-text"></span></p>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Your voice stays local by default</h3>
+        <p>Parakeet, Whisper Turbo and Whisper Small run on your computer. The window offers the download, 270 to 740 MB. You can also point stoop at your own OpenAI-compatible speech server or at Groq Whisper.</p>
+        <p>A badge next to the model always says where the audio goes: <em class="badge green">Local</em> or <em class="badge amber">Cloud</em>. The microphone is only open while you hold the button or while hands-free is on.</p>
+      </div>
+      <div>
+        <h3>An orb above your windows</h3>
+        <ul class="plain">
+          <li>It never takes keyboard focus away from your app.</li>
+          <li>Drag it anywhere. stoop remembers the place.</li>
+          <li><kbd>Super</kbd> <kbd>Alt</kbd> <kbd>O</kbd> hides it and brings it back, from any window. This needs GNOME 48 or newer.</li>
+          <li>The answer of a run appears right at the orb, at most three lines long. A follow-up within ten minutes knows the last task and its answer.</li>
+          <li>It stands still while an agent works, because an animation would delay the next screenshot.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="day" id="inside">
+  <div class="wrap">
+    <h2>Three programs, one socket</h2>
+    <p class="intro">Everything goes through the official desktop portals. GNOME shows its sharing icon the whole time, and you can end it there.</p>
+
+    <div class="parts">
+      <article>
+        <h3><code>stoop-ui</code></h3><p class="made">Rust, iced</p>
+        <p>Voice, text field, access mode, ticker and the kill switch. It is only a client and never touches your desktop itself.</p>
+      </article>
+      <span class="link"><b>task</b></span>
+      <article>
+        <h3><code>stoop</code></h3><p class="made">TypeScript, no runtime dependencies</p>
+        <p>The agent loop. It sends screenshots to DeepSeek, Gemini or an OpenAI-compatible server and turns the replies into actions.</p>
+      </article>
+      <span class="link"><b>JSON-RPC</b></span>
+      <article>
+        <h3><code>stoopd</code></h3><p class="made">Rust</p>
+        <p>It sees, clicks, types, asks and stops. It knows nothing about models, and it keeps its guarantees if the window crashes.</p>
+      </article>
+      <span class="link"><b>portals</b></span>
+      <article class="gnome">
+        <h3>GNOME</h3><p class="made">Wayland</p>
+        <p>ScreenCast for the picture, RemoteDesktop and EIS for input, the Clipboard portal for text.</p>
+      </article>
+      <p class="direct"><span>cancel, kill and unlock go straight from <code>stoop-ui</code> to <code>stoopd</code></span></p>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Fewer questions to the model</h3>
+        <p>Almost all the time goes into waiting for the model. When it already knows the next steps, it sends them as one list: click, type, Enter. stoop carries them out one after the other and takes one new screenshot at the end. If a step fails, the rest of the list is dropped.</p>
+        <p>With DeepSeek, finished actions already run while the reply is still arriving. Anything critical waits for the whole reply.</p>
+      </div>
+      <div>
+        <h3>Nothing runs when nothing runs</h3>
+        <ul class="plain">
+          <li>The PipeWire stream lives only as long as a run, at no more than 30 frames per second.</li>
+          <li>stoop never touches AT-SPI. Accessibility stays the way your apps started.</li>
+          <li>Idle means 0 streams, 0 accessibility listeners and no measurable CPU use. The window and the orb draw no frames.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="day" id="measured">
+  <div class="wrap">
+    <h2>Version 0.2 against 0.3</h2>
+    <p class="intro">The same tasks taking turns on a 1920×1080 page, from the task to the final answer. Median time per task, without the waiting time of the free tier.</p>
+
+    <figure class="race" id="race">
+      <div class="race-head">
+        <ul class="legend"><li class="old">Version 0.2</li><li class="new">Version 0.3</li></ul>
+        <button class="button small" id="replay">Replay in real time</button>
+      </div>
+      <div id="lanes"></div>
+      <figcaption>5 tasks, 3 rounds each. With Gemini, 0.2 solved 14 of 15 because Google was overloaded once, 0.3 solved 15 of 15. DeepSeek solved 15 of 15 both times. Turbo is not always faster than DeepSeek: a request to Gemini typically took 3.2 s and sometimes more than 10 s, one to DeepSeek 1.4 s.</figcaption>
+    </figure>
+
+    <h3 class="gap">A smaller picture hits more often, up to a point</h3>
+    <p class="narrow">Small targets on a 1920×1080 screen, by the size of the picture the model gets. Each mark is one click. That is why stoop sends DeepSeek 1600×900 and Gemini 1920×1080.</p>
+    <div class="hits" id="hits"></div>
+
+    <h3 class="gap">On one desktop PC</h3>
+    <p class="narrow">With DeepSeek unless noted. The voice tests used synthetic voices and a GTX 1660 Ti. <code>npm run bench</code> and <code>scripts/selftest.py</code> give you the numbers for your own machine.</p>
+    <div class="scroll"><table class="numbers">
+      <tbody>
+        <tr><th scope="row">Screenshot in, click out (model only)</th><td><b>1.2 s</b> median, 1.5 s max, 12 requests</td></tr>
+        <tr><th scope="row">Complete agent step, from looking to a whole list of actions</th><td><b>1.6 to 3.2 s</b> median, depending on the task</td></tr>
+        <tr><th scope="row">Ten test tasks, one with a planted instruction, in Safe and in Full Access</th><td><b>20 of 20</b>, the planted instruction was not followed</td></tr>
+        <tr><th scope="row">Kill switch in the middle of a key combination</th><td><b>100 of 100</b> stopped with no key left pressed</td></tr>
+        <tr><th scope="row">Red button or Ctrl+K to a locked daemon</th><td><b>22 ms</b> median, 93 ms at worst, 30 runs</td></tr>
+        <tr><th scope="row">Spoken “stop” during a run, to the last mouse movement</th><td><b>0.46 s</b> median, 1.2 s at worst, 10 of 10 stopped</td></tr>
+        <tr><th scope="row">Commands that start with “Stoop”</th><td><b>23 of 30</b> understood. The name is easily misheard, so say it clearly</td></tr>
+        <tr><th scope="row">Sentences that do not start with the name</th><td><b>0 of 24</b> started anything</td></tr>
+        <tr><th scope="row">Parakeet word error rate, 14 recordings per language</th><td>German <b>2.6 %</b>, English <b>3.5 %</b></td></tr>
+        <tr><th scope="row">Pastes while the desktop portal kept freezing for 0.35 s</th><td><b>480 of 480</b> correct, 479 of 480 with a compiler running on all cores</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="day" id="install">
+  <div class="wrap">
+    <h2>Install</h2>
+    <p class="intro">You need GNOME on Wayland, <a href="https://rustup.rs">Rust</a> 1.89+, <a href="https://nodejs.org">Node.js</a> 24+ and an API key for <a href="https://platform.deepseek.com">DeepSeek</a> or <a href="https://aistudio.google.com/apikey">Gemini</a>. The packages are for Ubuntu.</p>
+
+    <div class="tabs" role="tablist" aria-label="Ways to install" id="ways">
+      <button role="tab" aria-selected="true" aria-controls="way-window" id="t-window">With the control center</button>
+      <button role="tab" aria-selected="false" aria-controls="way-terminal" id="t-terminal" tabindex="-1">Terminal only</button>
+      <button role="tab" aria-selected="false" aria-controls="way-source" id="t-source" tabindex="-1">From source</button>
+    </div>
+    <div class="way" id="way-window" role="tabpanel" aria-labelledby="t-window">
+      <div class="code"><button class="copy">Copy</button><pre>sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libclang-dev libxkbcommon-dev cmake
+cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.1 stoopd
+curl -LO https://github.com/kingpinisroot/stoop/releases/download/v0.3.1/stoop-cli-0.3.1.tgz
+npm install -g ./stoop-cli-0.3.1.tgz
+cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.1 stoop-ui
+stoop-ui install      # adds it to your app grid</pre></div>
+      <p>With a graphics card, speech recognition is about ten times faster: install <code>glslc spirv-headers libvulkan-dev</code> and add <code>--features vulkan</code> to the <code>stoop-ui</code> line.</p>
+    </div>
+    <div class="way" id="way-terminal" role="tabpanel" aria-labelledby="t-terminal" hidden>
+      <div class="code"><button class="copy">Copy</button><pre>sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libclang-dev libxkbcommon-dev
+cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.1 stoopd
+curl -LO https://github.com/kingpinisroot/stoop/releases/download/v0.3.1/stoop-cli-0.3.1.tgz
+npm install -g ./stoop-cli-0.3.1.tgz</pre></div>
+      <p>GNOME ties its permission to an app ID, and that needs a small hidden desktop file:</p>
+      <div class="code"><button class="copy">Copy</button><pre>mkdir -p ~/.local/share/applications
+cat > ~/.local/share/applications/io.github.kingpinisroot.stoopd.desktop &lt;&lt;EOF
+[Desktop Entry]
+Type=Application
+Name=stoop
+Exec=$(command -v stoopd)
+NoDisplay=true
+EOF</pre></div>
+    </div>
+    <div class="way" id="way-source" role="tabpanel" aria-labelledby="t-source" hidden>
+      <p>Needs the same Ubuntu packages as the control center, including <code>cmake</code>.</p>
+      <div class="code"><button class="copy">Copy</button><pre>git clone https://github.com/kingpinisroot/stoop && cd stoop
+cargo build --release
+npm install
+cp .env.example .env && chmod 600 .env      # add your key
+npm run agent -- "Open the calculator"
+target/release/stoop-ui</pre></div>
+      <p><code>target/release/stoop-ui install</code> creates the desktop files.</p>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Then add a key</h3>
+        <div class="code"><button class="copy">Copy</button><pre>mkdir -p ~/.config/stoop && touch ~/.config/stoop/.env && chmod 600 ~/.config/stoop/.env
+nano ~/.config/stoop/.env</pre></div>
+        <p>Add <code>DEEPSEEK_API_KEY=...</code> to use DeepSeek. For Turbo, which uses Gemini 3.5 Flash-Lite, add <code>GEMINI_API_KEY=...</code> and flip the Turbo switch or run <code>stoop --turbo "..."</code>. The free Gemini tier allows 15 requests per minute, and stoop waits by itself when they are used up.</p>
+      </div>
+      <div>
+        <h3>And allow it once</h3>
+        <p>The first time, GNOME asks for permission. Turn on <b>Allow Remote Interaction</b>, keep <b>Remember this selection</b> and click <b>Share</b>. After that stoop starts without a dialog.</p>
+        <p>Version 0.3 is only on GitHub so far. crates.io and npm still have 0.1.0, without the control center. The answer at the orb, the Providers tab and custom model providers are newer than v0.3.1 and not released yet.</p>
+      </div>
+    </div>
+
+    <h3 class="gap">Good to know first</h3>
+    <ul class="limits">
+      <li>One monitor. No drag and drop, and no click with a held key. Tested with a German keyboard layout.</li>
+      <li>Text is pasted through the clipboard. When a session ends, GNOME keeps only one type of your old content: formatted text becomes plain text, copied files are lost.</li>
+      <li>Hands-free cannot tell voices apart. A TV or another person can give commands too, so think twice before you combine it with Full Access.</li>
+      <li>The control center has no screen reader support yet.</li>
+      <li>The agent cannot see what lies under the floating orb. Drag it out of the way if it covers something important.</li>
+      <li>The orb needs XWayland, which GNOME starts by itself. It can also cover fullscreen videos and games.</li>
+    </ul>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p><img src="assets/icon-128.png" width="56" height="56" alt=""><span><b>stoop</b> is open source under the <a href="https://github.com/kingpinisroot/stoop/blob/main/LICENSE">MIT license</a>.</span></p>
+    <nav aria-label="Project"><a href="https://github.com/kingpinisroot/stoop">Source</a><a href="https://github.com/kingpinisroot/stoop#readme">README</a><a href="https://github.com/kingpinisroot/stoop/releases">Releases</a><a href="https://github.com/kingpinisroot/stoop/issues">Issues</a></nav>
+  </div>
+</footer>
+</body>
+</html>
