@@ -16,7 +16,7 @@ Or open the control center and just say it, in English or German:
 
 It runs without root and without a GNOME Shell extension. Everything goes through the official desktop portals, so GNOME shows its sharing icon the whole time and you can end it there.
 
-> **Early release (v0.3.0).** Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor. The output of the test scripts is in German.
+> **Early release (v0.3.1).** Tested on Ubuntu 26.04 with GNOME 50.1 and one monitor. The output of the test scripts is in German.
 
 ## Architecture
 
@@ -59,8 +59,6 @@ The keys work while the window has the focus.
 
 ### Floating orb
 
-This feature is available in the source tree. The v0.3.0 release in Quickstart predates it. From this checkout, run `cargo build --release --locked` and then `./target/release/stoop-ui install`. Launch stoop from the app grid.
-
 The orb starts visible and stays above application windows across workspaces, even while the control center is minimized. It leaves keyboard focus in your app.
 
 | | Does |
@@ -95,6 +93,7 @@ Almost all the time goes into waiting for the model. So stoop asks it less often
 - **It starts while the reply still arrives.** Finished actions of a list run before the model has written the last one. Anything critical waits for the whole reply. This saves about 0.1 s per reply with DeepSeek and nothing with Gemini, which sends a list in one piece. If a reply breaks off, stoop goes on without this for the rest of the run.
 - **Pictures in the size the model reads best:** at most 1600×900 pixels for DeepSeek and 1920×1080 for Gemini, as JPEG. stoop converts the coordinates back to your real screen. This is mostly about hitting the right spot, see [Measured](#measured): it saves only about 0.1 s per request, because both models take about as long for a smaller picture.
 - **Turbo**, see [Quickstart](#quickstart), uses the fastest model and keeps to its limit of requests.
+- **Low local overhead:** GNOME session setup and teardown run in parallel, screenshots encode during the calm window, the provider's TLS connection stays open across steps and opens ahead of time, results appear before teardown finishes, and the control center keeps the agent process warm across tasks.
 
 ## Zero glitch by design
 
@@ -104,7 +103,7 @@ Desktop agents can make Electron apps flicker or slow down, for example by switc
 - **The PipeWire stream lives only as long as a run**, at no more than 30 frames per second.
 - **Idle means idle:** 0 streams, 0 accessibility listeners, no measurable CPU use. The control center and the floating orb draw no frames then, the orb is only a still picture. Hide it, and its process ends: 0 overlays. After you first speak or type, the agent process stays loaded so that the next task starts sooner: about 55 MB of memory, no CPU time and no connection to the daemon between tasks.
 
-The original Electron streaming test showed no flicker with the overlay off. The floating orb still needs testing with your Electron app and graphics driver.
+The original Electron streaming test showed no flicker with the overlay off. The floating orb has been live-tested on GNOME Wayland; behavior alongside Electron apps still depends on your app and graphics driver.
 
 ## Security
 
@@ -181,16 +180,16 @@ You need GNOME on Wayland, [Rust](https://rustup.rs) 1.89+, [Node.js](https://no
 
 ```bash
 sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libclang-dev libxkbcommon-dev
-cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.0 stoopd
-curl -LO https://github.com/kingpinisroot/stoop/releases/download/v0.3.0/stoop-cli-0.3.0.tgz
-npm install -g ./stoop-cli-0.3.0.tgz
+cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.1 stoopd
+curl -LO https://github.com/kingpinisroot/stoop/releases/download/v0.3.1/stoop-cli-0.3.1.tgz
+npm install -g ./stoop-cli-0.3.1.tgz
 ```
 
 For the control center:
 
 ```bash
 sudo apt install cmake
-cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.0 stoop-ui
+cargo install --locked --git https://github.com/kingpinisroot/stoop --tag v0.3.1 stoop-ui
 stoop-ui install      # adds it to your app grid
 ```
 
