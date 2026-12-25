@@ -650,15 +650,20 @@ impl Daemon {
         let asked = async {
             let before = look().await?;
             let allowed = confirm::ask(&title, &text, end).await.map_err(|e| Error::new(Error::PORTAL, e.to_string()))?;
+            if !allowed {
+                // Nothing follows here. The next screenshot waits until the notification is gone.
+                *active.acted.lock().unwrap() = Some(Instant::now());
+                return Ok(json!({ "allowed": false, "changed": false }));
+            }
             // Under the pointer the notification holds the keyboard. If the pointer jumps away
             // before the notification is gone, it stays stuck there.
             calm().await?;
-            let mut changed = allowed;
+            let mut changed = true;
             // After the click the hand often drifts a little further, then the pointer is missing at the target.
             for _ in 0..3 {
                 changed = changed && differs(&before, &look().await?);
             }
-            Ok(json!({ "allowed": allowed, "changed": changed }))
+            Ok(json!({ "allowed": true, "changed": changed }))
         };
         let result = asked.await;
         // Kill switch, cancellation or session end during the question take precedence over any answer.
@@ -835,12 +840,16 @@ async fn connect_control(
         .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
         .set_persist_mode(PersistMode::ExplicitlyRevoked)
         .set_restore_token(token.as_deref());
-    remote.select_devices(session, devices).await?.response()?;
-    let cast = Screencast::new().await?;
-    if with_capture {
-        cast.select_sources(session, sources()).await?.response()?;
-    }
-    let clipboard = Clipboard::request(session.clone()).await?;
+    let choose = async {
+        remote.select_devices(session, devices).await?.response()?;
+        let cast = Screencast::new().await?;
+        if with_capture {
+            cast.select_sources(session, sources()).await?.response()?;
+        }
+        Ok(cast)
+    };
+    // The portal takes this at any time before `Start`, independent of the devices and sources.
+    let (cast, clipboard) = tokio::try_join!(choose, Clipboard::request(session.clone()))?;
     let started = remote.start(session, None, Default::default()).await?.response()?;
     let controls = started.devices().contains(DeviceType::KEYBOARD | DeviceType::POINTER);
     // Do not save an incomplete permission, otherwise the dialog would never come back.
