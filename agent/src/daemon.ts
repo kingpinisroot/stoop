@@ -95,10 +95,10 @@ export async function openDaemon(log: string): Promise<{ daemon: Daemon; close: 
   closeSync(out);
   let missing = false;
   child.on("error", () => { missing = true; });
-  for (let i = 0; i < 100 && child.exitCode === null && !missing; i++) {
+  for (let i = 0; i < 600 && child.exitCode === null && !missing; i++) {
     const daemon = await Daemon.connect(path).catch(() => null);
     if (daemon) return { daemon, close: () => (daemon.close(), child.kill()) };
-    await sleep(30);
+    await sleep(5);
   }
   child.kill();
   if (missing) throw new Error(`stoopd is missing. Run this first: ${source ? "cargo build --release -p stoopd" : "cargo install stoopd"}`);

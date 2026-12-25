@@ -126,6 +126,14 @@ impl Orb {
         self.cache.clear();
     }
 
+    pub fn set_calm(&mut self, calm: bool) {
+        self.calm = calm;
+        if calm {
+            self.settle();
+            self.cache.clear();
+        }
+    }
+
     pub fn mood(&self) -> Mood {
         self.mood
     }
@@ -156,7 +164,7 @@ impl Orb {
         !self.calm && !self.still && (self.mood.moves() || !self.is_settled())
     }
 
-    fn is_settled(&self) -> bool {
+    pub fn is_settled(&self) -> bool {
         (self.light, self.dark, self.glow, self.level) == {
             let (light, dark) = self.mood.color();
             (light, dark, self.mood.glow(), self.loudness)

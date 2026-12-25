@@ -49,6 +49,8 @@ const LINES: usize = 12;
 #[derive(Clone, Debug)]
 pub enum Message {
     Connected(Result<Arc<Stoopd>, String>),
+    /// Whether animations are turned off in GNOME.
+    Calm(bool),
     Changed(Result<Status, String>),
     Voice(voice::Event),
     Agent(u64, agent::Event),
@@ -215,10 +217,13 @@ pub fn run() -> iced::Result {
         .run()
 }
 
-/// GNOME has a setting to turn off animations.
-fn is_calm() -> bool {
-    let answer = Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "enable-animations"]).output();
-    answer.is_ok_and(|output| output.stdout.starts_with(b"false"))
+/// GNOME has a setting to turn off animations. The window does not wait for the answer.
+fn ask_calm() -> Task<Message> {
+    let ask = || {
+        let answer = Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "enable-animations"]).output();
+        answer.is_ok_and(|output| output.stdout.starts_with(b"false"))
+    };
+    Task::perform(async move { spawn_blocking(ask).await.unwrap_or(false) }, Message::Calm)
 }
 
 fn connect(delay: Duration) -> Task<Message> {
@@ -232,10 +237,9 @@ fn connect(delay: Duration) -> Task<Message> {
 impl App {
     fn boot() -> (Self, Task<Message>) {
         let (mut app, voice) = Self::new(settings::Settings::load(), Backend::all());
-        app.orb.calm = is_calm();
         let floating = if app.settings.orb_hidden { Task::none() } else { app.float() };
         let shortcut = if app.settings.no_shortcut { Task::none() } else { app.listen() };
-        (app, Task::batch([voice, connect(Duration::ZERO), floating, shortcut]))
+        (app, Task::batch([voice, connect(Duration::ZERO), ask_calm(), floating, shortcut]))
     }
 
     fn new(settings: settings::Settings, backends: Vec<Backend>) -> (Self, Task<Message>) {
@@ -348,6 +352,7 @@ impl App {
                 self.note = Some(why);
                 return connect(Duration::from_secs(3));
             }
+            Message::Calm(calm) => self.orb.set_calm(calm),
             Message::Changed(Ok(status)) => return self.changed(status),
             Message::Changed(Err(why)) => return self.lost(why),
             Message::Voice(event) => return self.heard(event),
@@ -1417,6 +1422,18 @@ mod tests {
         state(&mut app, &mut daemon, "idle");
         state(&mut app, &mut daemon, "active");
         assert!(app.look().still && !app.orb.is_moving());
+    }
+
+    #[test]
+    fn without_animations_the_orbs_stop_even_in_mid_motion() {
+        let (mut app, _daemon) = app();
+        let _ = app.float();
+        app.hands_free = true;
+        voice(&mut app, voice::Event::Hearing(true));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.orb.is_moving() && !app.look().still);
+        let _ = app.update(Message::Calm(true));
+        assert!(!app.orb.is_moving() && app.orb.is_settled() && app.look().still);
     }
 
     #[test]

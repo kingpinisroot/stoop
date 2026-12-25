@@ -65,14 +65,14 @@ impl Stoopd {
         let mut command = Command::new(beside.unwrap_or_else(|| "stoopd".into()));
         let child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(out).spawn();
         let mut child = child.map_err(|_| "stoopd is missing. Run this first: cargo install stoopd")?;
-        for _ in 0..100 {
+        for _ in 0..600 {
             if let Ok(socket) = UnixStream::connect(&path) {
                 return Self::with(socket, Some(child));
             }
             if child.try_wait().is_ok_and(|status| status.is_some()) {
                 break;
             }
-            thread::sleep(Duration::from_millis(30));
+            thread::sleep(Duration::from_millis(5));
         }
         let _ = child.kill();
         Err(format!("stoopd does not start, see {}", log.display()))

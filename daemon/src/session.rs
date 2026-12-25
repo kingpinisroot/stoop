@@ -497,11 +497,7 @@ impl Daemon {
         let start = Instant::now();
         // A running input ends first. With the kill switch that happens immediately.
         let _turn = timeout(Duration::from_secs(3), active.turn.lock()).await;
-        #[cfg(feature = "input")]
-        if let Some(clipboard) = &active.parts.clipboard {
-            tokio::select! { biased; _ = self.kill.wait() => {}, _ = clipboard.finish() => {} }
-        }
-        active.parts.close().await;
+        active.parts.close(&self.kill).await;
         let portal = Instant::now();
         active.portal.close().await;
         log!("Session closed after {} ms, {} ms of that in GNOME", ms(start), ms(portal));
@@ -720,15 +716,24 @@ impl Parts {
         tokio::select! { _ = capture => {}, _ = input => {} }
     }
 
-    async fn close(&self) {
-        #[cfg(feature = "input")]
-        if let Some(clipboard) = &self.clipboard {
-            let _ = timeout(Duration::from_millis(500), clipboard.restore()).await;
-        }
-        #[cfg(feature = "capture")]
-        if let Some(capture) = &self.capture {
-            capture.stop().await;
-        }
+    /// The clipboard and the picture stream do not depend on each other. Both need the portal session, so
+    /// it may only close after this.
+    #[allow(unused_variables)] // Only the clipboard needs `kill`.
+    async fn close(&self, kill: &Kill) {
+        let clipboard = async {
+            #[cfg(feature = "input")]
+            if let Some(clipboard) = &self.clipboard {
+                tokio::select! { biased; _ = kill.wait() => {}, _ = clipboard.finish() => {} }
+                let _ = timeout(Duration::from_millis(500), clipboard.restore()).await;
+            }
+        };
+        let capture = async {
+            #[cfg(feature = "capture")]
+            if let Some(capture) = &self.capture {
+                capture.stop().await;
+            }
+        };
+        tokio::join!(clipboard, capture);
     }
 }
 
@@ -853,16 +858,46 @@ async fn connect_control(
     let stream = started.streams().first();
     let mapping = stream.and_then(|s| s.mapping_id()).map(str::to_owned);
     let mut parts = Parts { clipboard: started.is_clipboard_enabled().then_some(clipboard), ..Default::default() };
+    let input = async {
+        let fd = remote.connect_to_eis(session, Default::default()).await?;
+        Input::start(fd, mapping).await.map_err(|e| Error::new(Error::INPUT, e))
+    };
     #[cfg(feature = "capture")]
-    if with_capture {
-        let node = stream.ok_or_else(no_stream)?.pipe_wire_node_id();
-        let fd = cast.open_pipe_wire_remote(session, Default::default()).await?;
-        parts.capture = Some(Capture::start(fd, node, kill.clone()).await.map_err(|e| Error::new(Error::CAPTURE, e))?);
-    }
-    let fd = remote.connect_to_eis(session, Default::default()).await?;
-    parts.input = Some(Input::start(fd, mapping).await.map_err(|e| Error::new(Error::INPUT, e))?);
+    let input = {
+        let capture = async {
+            if !with_capture {
+                return Ok(None);
+            }
+            let node = stream.ok_or_else(no_stream)?.pipe_wire_node_id();
+            let fd = cast.open_pipe_wire_remote(session, Default::default()).await?;
+            Capture::start(fd, node, kill.clone()).await.map(Some).map_err(|e| Error::new(Error::CAPTURE, e))
+        };
+        let (capture, input) = both(capture, input).await?;
+        parts.capture = capture;
+        input
+    };
+    #[cfg(not(feature = "capture"))]
+    let input = input.await?;
+    parts.input = Some(input);
     let info = info(parts.size(), token.is_some(), parts.clipboard.is_some(), portal_ms, start);
     Ok((parts, info))
+}
+
+/// Sets up picture stream and input at the same time. If the input fails, the picture stream has really
+/// ended before this returns.
+#[cfg(all(feature = "capture", feature = "input"))]
+async fn both<T>(
+    capture: impl Future<Output = Result<Option<Capture>, Error>>,
+    input: impl Future<Output = Result<T, Error>>,
+) -> Result<(Option<Capture>, T), Error> {
+    let (capture, input) = tokio::join!(capture, input);
+    let capture = capture?;
+    if input.is_err()
+        && let Some(capture) = &capture
+    {
+        capture.stop().await;
+    }
+    Ok((capture, input?))
 }
 
 fn info(size: Option<(u32, u32)>, token: bool, clipboard: bool, portal_ms: Value, start: Instant) -> Value {
@@ -913,5 +948,44 @@ impl From<ashpd::Error> for Error {
             ashpd::Error::Response(ResponseError::Cancelled) => Self::new(Self::PORTAL, "Permission was denied"),
             e => Self::new(Self::PORTAL, format!("Portal: {e}")),
         }
+    }
+}
+
+#[cfg(all(test, feature = "capture", feature = "input"))]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_setup_leaves_no_stream_behind() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let stream = || {
+            let ended = ended.clone();
+            Capture::fake(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                ended.store(true, Ordering::SeqCst);
+            })
+        };
+        let refused = || Error::new(Error::INPUT, "no");
+
+        let failed = both(async { Ok(Some(stream())) }, async { Err::<(), _>(refused()) }).await;
+        assert!(failed.is_err() && ended.load(Ordering::SeqCst));
+        assert!(both(async { Err(refused()) }, async { Ok(()) }).await.is_err());
+        assert!(both(async { Ok(Some(stream())) }, async { Ok(()) }).await.is_ok_and(|(capture, ())| capture.is_some()));
+
+        // Side by side, not one after the other.
+        let start = Instant::now();
+        let slow = Duration::from_millis(200);
+        let capture = async {
+            sleep(slow).await;
+            Ok(None)
+        };
+        let input = async {
+            sleep(slow).await;
+            Ok(())
+        };
+        assert!(both(capture, input).await.is_ok());
+        assert!(start.elapsed() < slow * 2);
     }
 }

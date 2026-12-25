@@ -173,6 +173,13 @@ impl Capture {
         }
     }
 
+    /// A stream without PipeWire. `work` is what its thread does until it ends.
+    #[cfg(all(test, feature = "input"))]
+    pub fn fake(work: impl FnOnce() + Send + 'static) -> Self {
+        let thread = Mutex::new(Some(std::thread::spawn(work)));
+        Self { frames: watch::channel(None).1, quit: pw::channel::channel().0, thread }
+    }
+
     /// Returns as soon as the picture stream ends.
     pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
         let mut frames = self.frames.clone();

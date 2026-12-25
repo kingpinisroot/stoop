@@ -120,7 +120,12 @@ pub fn start(job: Job) -> (Handle, impl Stream<Item = Event> + Send + 'static) {
 
 async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event>) -> Result<Event, String> {
     let (program, args) = command();
-    let mut child = Command::new(&program)
+    let mut command = Command::new(&program);
+    if env::var_os("NODE_COMPILE_CACHE").is_none_or(|folder| folder.is_empty()) {
+        // Node keeps the compiled code there, so the next start is faster.
+        command.env("NODE_COMPILE_CACHE", settings::folder("XDG_CACHE_HOME", ".cache").join("node-compile"));
+    }
+    let mut child = command
         .args(args)
         .arg("--json")
         // Even the empty value takes precedence over a line in `.env`.
