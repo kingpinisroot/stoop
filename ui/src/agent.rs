@@ -1,9 +1,10 @@
-//! Starts the agent (`stoop --json`), gives it a task and reads its messages.
+//! Starts the agent (`stoop --worker`), gives it tasks and reads its messages.
 
 use std::{
     env,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -11,9 +12,10 @@ use iced::futures::{SinkExt, Stream, channel::mpsc::Sender};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, Command},
-    sync::{oneshot, watch},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{Mutex, oneshot, watch},
+    task::JoinHandle,
     time::{Instant, sleep_until},
 };
 
@@ -84,7 +86,7 @@ enum Wish {
     Kill,
 }
 
-/// Stops the agent. If the handle is dropped, the agent ends too.
+/// Stops the task. If the handle is dropped, the task ends too.
 #[derive(Debug)]
 pub struct Handle(watch::Sender<Wish>);
 
@@ -108,8 +110,8 @@ impl Handle {
     }
 }
 
-/// An agent without a task. It only loads its code and does not touch the daemon or the desktop.
-/// If this is dropped, its process ends.
+/// A task that has not started yet. Its agent only loads its code and does not touch the daemon or the desktop.
+/// If this is dropped, the task never starts.
 #[derive(Debug)]
 pub struct Waiting {
     pub job: Job,
@@ -125,69 +127,111 @@ impl Waiting {
     }
 }
 
-/// The process starts with the stream, the task only follows with [`Waiting::begin`]. After that the stream
-/// always ends with exactly one [`Event::End`]. Without a task it ends without any event.
-pub fn prepare(job: Job) -> (Waiting, impl Stream<Item = Event> + Send + 'static) {
-    let (wish, wishes) = watch::channel(Wish::Run);
-    let (give, task) = oneshot::channel();
-    let turbo = job.turbo;
-    let stream = iced::stream::channel(64, async move |mut out: Sender<Event>| {
-        let child = spawn(turbo);
-        let Ok(job) = task.await else {
-            if let Ok(mut child) = child {
-                let _ = child.kill().await;
-            }
-            return;
-        };
-        let end = match child {
-            Ok(child) => run(child, job, wishes, &mut out).await,
-            Err(why) => Err(why),
-        };
-        let _ = out.send(end.unwrap_or_else(|text| Event::End { result: Outcome::Error, text })).await;
-    });
-    (Waiting { job, give, handle: Handle(wish) }, stream)
+#[derive(Debug)]
+struct Process {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    /// Its last line on stderr
+    error: JoinHandle<String>,
 }
 
-fn spawn(turbo: bool) -> Result<Child, String> {
+/// The agent process. It stays after a task, so the next one finds its code loaded and the connection to the model
+/// provider open. Without a task it only waits for a line on stdin. If the control center ends, it ends too.
+#[derive(Clone, Debug, Default)]
+pub struct Worker(Arc<Mutex<Option<Process>>>);
+
+impl Worker {
+    /// Loads the agent before there is a task, unless it is loaded already or busy.
+    pub fn warm(&self) -> impl Future<Output = ()> + Send + 'static {
+        let process = self.0.clone();
+        async move {
+            if let Ok(mut process) = process.try_lock() {
+                // If it does not start, the task will report why.
+                *process = load(process.take()).ok();
+            }
+        }
+    }
+
+    /// The agent loads with the stream, the task only follows with [`Waiting::begin`]. After that the stream always
+    /// ends with exactly one [`Event::End`]. Without a task it ends without any event.
+    pub fn prepare(&self, job: Job) -> (Waiting, impl Stream<Item = Event> + Send + 'static) {
+        let (wish, wishes) = watch::channel(Wish::Run);
+        let (give, task) = oneshot::channel();
+        let process = self.0.clone();
+        let stream = iced::stream::channel(64, async move |mut out: Sender<Event>| {
+            // The task before this one ends first. After a cancel that takes a moment, at most `GRACE`.
+            let mut slot = process.lock().await;
+            let process = load(slot.take());
+            let Ok(job) = task.await else {
+                *slot = process.ok();
+                return;
+            };
+            let end = match process {
+                Ok(mut process) => {
+                    let end = run(&mut process, job, wishes, &mut out).await;
+                    // After an error the next task gets a new process, which also reads changed keys again.
+                    if matches!(&end, Ok(Event::End { result, .. }) if *result != Outcome::Error) {
+                        *slot = Some(process);
+                    }
+                    end
+                }
+                Err(why) => Err(why),
+            };
+            drop(slot);
+            let _ = out.send(end.unwrap_or_else(|text| Event::End { result: Outcome::Error, text })).await;
+        });
+        (Waiting { job, give, handle: Handle(wish) }, stream)
+    }
+}
+
+/// The old process if it still lives, otherwise a new one.
+fn load(old: Option<Process>) -> Result<Process, String> {
+    if let Some(mut old) = old
+        && matches!(old.child.try_wait(), Ok(None))
+    {
+        return Ok(old);
+    }
     let (program, args) = command();
     let mut command = Command::new(&program);
     if env::var_os("NODE_COMPILE_CACHE").is_none_or(|folder| folder.is_empty()) {
         // Node keeps the compiled code there, so the next start is faster.
         command.env("NODE_COMPILE_CACHE", settings::folder("XDG_CACHE_HOME", ".cache").join("node-compile"));
     }
-    command
-        .args(args)
-        .arg("--json")
-        // Even the empty value takes precedence over a line in `.env`.
-        .env("STOOP_PROFILE", if turbo { settings::TURBO } else { "" })
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                format!("{} is missing. Install Node.js 24 and run: npm install -g stoop-cli", program.display())
+    let child =
+        command.args(args).arg("--worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn();
+    let mut child = child.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("{} is missing. Install Node.js 24 and run: npm install -g stoop-cli", program.display())
+        }
+        _ => format!("The agent does not start: {e}"),
+    })?;
+    let stdin = child.stdin.take().expect("stdin is piped");
+    let lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    let mut errors = BufReader::new(child.stderr.take().expect("stderr is piped")).split(b'\n');
+    // Read along, otherwise the agent would hang on a full pipe.
+    let error = tokio::spawn(async move {
+        let mut last = String::new();
+        while let Ok(Some(line)) = errors.next_segment().await {
+            let line = String::from_utf8_lossy(&line);
+            if !line.trim().is_empty() {
+                last = line.trim().to_owned();
             }
-            _ => format!("The agent does not start: {e}"),
-        })
+        }
+        last
+    });
+    Ok(Process { child, stdin, lines, error })
 }
 
-async fn run(mut child: Child, job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event>) -> Result<Event, String> {
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
-    let mut errors = child.stderr.take().expect("stderr is piped");
-    // Read along, otherwise the agent would hang on a full pipe.
-    let errors = tokio::spawn(async move {
-        let mut text = Vec::new();
-        let _ = (&mut errors).take(64 * 1024).read_to_end(&mut text).await;
-        let _ = tokio::io::copy(&mut errors, &mut tokio::io::sink()).await;
-        String::from_utf8_lossy(&text).into_owned()
-    });
+async fn run(process: &mut Process, job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event>) -> Result<Event, String> {
+    let Process { child, stdin, lines, error } = process;
+    if matches!(*wishes.borrow(), Wish::Cancel | Wish::Kill) {
+        return Ok(cancelled()); // It ended while the task before it did.
+    }
     let previous = job.previous.map(|(task, outcome)| json!({ "task": task, "outcome": outcome }));
     let access = if job.access == Access::Full { "full" } else { "safe" };
     // The task goes via stdin because anyone could read it in the process list.
-    let request = json!({ "task": job.task, "access": access, "previous": previous });
+    let request = json!({ "task": job.task, "access": access, "previous": previous, "turbo": job.turbo });
     let _ = stdin.write_all(format!("{request}\n").as_bytes()).await;
 
     let (mut deadline, mut connected) = (None, true);
@@ -195,6 +239,7 @@ async fn run(mut child: Child, job: Job, mut wishes: watch::Receiver<Wish>, out:
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(line)) => match serde_json::from_str(&line) {
+                    // The agent still closes its session now. The daemon already has the request for that.
                     Ok(end @ Event::End { .. }) => return Ok(end),
                     Ok(event) => drop(out.send(event).await),
                     Err(_) => eprintln!("agent: {line}"),
@@ -230,8 +275,8 @@ async fn run(mut child: Child, job: Job, mut wishes: watch::Receiver<Wish>, out:
     if deadline.is_some() {
         return Ok(cancelled());
     }
-    let errors = errors.await.unwrap_or_default();
-    Err(errors.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("The agent ended without a result").trim().to_owned())
+    let error = error.await.unwrap_or_default();
+    Err(if error.is_empty() { "The agent ended without a result".into() } else { error })
 }
 
 fn cancelled() -> Event {
@@ -279,7 +324,7 @@ mod tests {
             std::fs::write(&file, script).unwrap();
             // SAFETY: No other test in this file reads or writes the environment.
             unsafe { env::set_var("STOOP_AGENT", format!("sh {}", file.display())) };
-            let (waiting, events) = prepare(job());
+            let (waiting, events) = Worker::default().prepare(job());
             let handle = waiting.begin();
             let mut events = Box::pin(events);
             let mut seen = Vec::new();
@@ -330,10 +375,19 @@ mod tests {
         let (_, took) = run(&deaf, Handle::kill).await;
         assert!(took < GRACE, "{took:?}");
 
-        // It loads before it has a task, with the right profile and a place for the compiled code.
+        // From here on, one process does several tasks. Its answer names itself and what it was asked.
         let (file, loaded) = (folder.join("agent.sh"), folder.join("loaded"));
-        let script = r#"echo "$$ $STOOP_PROFILE ${NODE_COMPILE_CACHE:-none}" > LOADED.new; mv LOADED.new LOADED
-            read -r job; case "$job" in *'"task":"Test"'*) echo '{"type":"end","result":"done","text":"ok"}';; esac"#;
+        let script = r#"echo "$$ $1 ${NODE_COMPILE_CACHE:-none}" > LOADED.new; mv LOADED.new LOADED
+            end() { echo "{\"type\":\"end\",\"result\":\"$1\",\"text\":\"$$ $2\"}"; }
+            while read -r job; do case "$job" in
+                *'"task":"wait"'*) echo '{"type":"phase","phase":"acting"}'; read -r word; end cancelled "$word";;
+                *'"task":"deaf"'*) echo '{"type":"phase","phase":"acting"}'; exec sleep 20;;
+                *'"task":"crash"'*) echo Boom >&2; exit 1;;
+                *'"task":"error"'*) end error "";;
+                *'"turbo":true'*) end done turbo;;
+                *'"turbo":false'*) end done plain;;
+                *) end stopped "$job";;
+            esac; done"#;
         std::fs::write(&file, script.replace("LOADED", &loaded.display().to_string())).unwrap();
         let until = async |reached: &dyn Fn() -> bool| {
             for _ in 0..1000 {
@@ -344,31 +398,98 @@ mod tests {
             }
             panic!("waited for too long");
         };
-        let load = async || {
-            let _ = std::fs::remove_file(&loaded);
-            let (waiting, events) = prepare(job());
-            let events = tokio::spawn(events.collect::<Vec<_>>());
-            until(&|| loaded.exists()).await;
-            let said = std::fs::read_to_string(&loaded).unwrap();
-            let words: Vec<_> = said.split_whitespace().map(str::to_owned).collect();
-            assert!(words[1] == settings::TURBO && words[2] != "none", "{said}");
-            let process = PathBuf::from(format!("/proc/{}", words[0]));
-            assert!(process.exists() && !events.is_finished());
-            (waiting, events, process)
+        let is_alive = |id: &str| std::fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|stat| !stat.contains(") Z "));
+        let pid = |events: &[Event]| match events.last() {
+            Some(Event::End { text, .. }) => text.split(' ').next().unwrap().to_owned(),
+            _ => panic!("{events:?}"),
         };
-        let (waiting, events, process) = load().await;
-        waiting.begin();
-        assert_eq!(events.await.unwrap(), [end(Outcome::Done, "ok")]);
-        until(&|| !process.exists()).await;
-        // Without a task it says nothing and leaves nothing behind.
-        let (waiting, events, process) = load().await;
+        let task = |name: &str, turbo| Job { task: name.into(), turbo, ..job() };
+        let ask = async |worker: &Worker, name: &str, turbo| {
+            let (waiting, events) = worker.prepare(task(name, turbo));
+            let _handle = waiting.begin();
+            events.collect::<Vec<_>>().await
+        };
+        let stop = async |worker: &Worker, name: &str, stop: fn(&Handle)| {
+            let (waiting, events) = worker.prepare(task(name, true));
+            let (handle, mut events) = (waiting.begin(), Box::pin(events));
+            assert_eq!(events.next().await, Some(Event::Phase { phase: Phase::Acting }));
+            stop(&handle);
+            events.collect::<Vec<_>>().await
+        };
+
+        let worker = Worker::default();
+        worker.warm().await;
+        until(&|| loaded.exists()).await;
+        let said = std::fs::read_to_string(&loaded).unwrap();
+        let words: Vec<_> = said.split_whitespace().collect();
+        assert!(words[1] == "--worker" && words[2] != "none", "{said}");
+        let first = words[0].to_owned();
+        worker.warm().await;
+        // The model can change with every task, the process stays.
+        for turbo in [true, false, true] {
+            let text = format!("{first} {}", if turbo { "turbo" } else { "plain" });
+            assert_eq!(ask(&worker, "Test", turbo).await, [end(Outcome::Done, &text)]);
+        }
+        // A cancel that it obeys does not cost the process either.
+        assert_eq!(stop(&worker, "wait", Handle::cancel).await, [end(Outcome::Cancelled, &format!("{first} cancel"))]);
+        assert_eq!(pid(&ask(&worker, "Test", true).await), first);
+
+        // A task without a start says nothing. One that replaces another waits until that one has ended.
+        let (waiting, events) = worker.prepare(task("Test", true));
         drop(waiting);
-        assert_eq!(events.await.unwrap(), []);
-        assert!(!process.exists());
-        // The same if the whole program lets go of it.
-        let (_waiting, events, process) = load().await;
-        events.abort();
-        until(&|| !process.exists()).await;
+        assert_eq!(events.collect::<Vec<_>>().await, []);
+        let (old, old_events) = worker.prepare(task("wait", true));
+        let (old, mut old_events) = (old.begin(), Box::pin(old_events));
+        old_events.next().await;
+        let (next, next_events) = worker.prepare(task("Test", false));
+        let (next_events, _next) = (tokio::spawn(next_events.collect::<Vec<_>>()), next.begin());
+        old.cancel();
+        assert_eq!(pid(&old_events.collect::<Vec<_>>().await), first);
+        assert_eq!(next_events.await.unwrap(), [end(Outcome::Done, &format!("{first} plain"))]);
+        // What was stopped before its turn never reaches the agent.
+        for early in [Handle::cancel, Handle::kill] {
+            let (waiting, events) = worker.prepare(task("Test", true));
+            early(&waiting.begin());
+            assert_eq!(events.collect::<Vec<_>>().await, [cancelled()]);
+            assert!(is_alive(&first));
+        }
+
+        // Kill, no answer to a cancel, an error and a crash: the process is gone, and the next task gets a new one.
+        let mut now = first;
+        for name in ["kill", "deaf", "error", "crash", "died while idle"] {
+            let start = Instant::now();
+            let events = match name {
+                "kill" => stop(&worker, "wait", Handle::kill).await,
+                "deaf" => stop(&worker, "deaf", Handle::cancel).await,
+                "died while idle" => {
+                    let mut slot = worker.0.lock().await;
+                    slot.as_mut().unwrap().child.kill().await.unwrap();
+                    vec![cancelled()]
+                }
+                _ => ask(&worker, name, true).await,
+            };
+            let expected = match name {
+                "error" => end(Outcome::Error, &format!("{now} ")),
+                "crash" => end(Outcome::Error, "Boom"),
+                _ => cancelled(),
+            };
+            assert_eq!(events, [expected], "{name}");
+            assert!((start.elapsed() < GRACE) == (name != "deaf") && start.elapsed() < GRACE * 2, "{name}");
+            until(&|| !is_alive(&now)).await;
+            let fresh = pid(&ask(&worker, "Test", true).await);
+            assert!(fresh != now && is_alive(&fresh), "{name}");
+            now = fresh;
+        }
+
+        // If the whole program lets go of it, nothing is left behind, not even in the middle of a task.
+        let (waiting, events) = worker.prepare(task("wait", true));
+        let (_handle, mut events) = (waiting.begin(), Box::pin(events));
+        events.next().await;
+        drop(events);
+        until(&|| !is_alive(&now)).await;
+        let now = pid(&ask(&worker, "Test", true).await);
+        drop(worker);
+        until(&|| !is_alive(&now)).await;
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

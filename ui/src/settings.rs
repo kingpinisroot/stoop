@@ -44,7 +44,7 @@ pub struct Settings {
 }
 
 /// The agent profile with the fastest model.
-pub const TURBO: &str = "turbo";
+const TURBO: &str = "turbo";
 
 impl Settings {
     pub fn is_turbo(&self) -> bool {

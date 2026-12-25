@@ -114,7 +114,7 @@ pub struct Run {
     handle: agent::Handle,
 }
 
-/// A task whose agent is already loading. If it is dropped, the agent ends.
+/// A task whose agent is already loading. If it is dropped, the task never starts.
 struct Next {
     id: u64,
     agent: agent::Waiting,
@@ -149,6 +149,9 @@ pub struct App {
     pub access: Access,
     pub hands_free: bool,
     pub can_speak: bool,
+    worker: agent::Worker,
+    /// A task is likely: someone speaks, types, or could say the name at any time.
+    is_expecting: bool,
     pub run: Option<Run>,
     pub draft: String,
     pub lines: Vec<Line>,
@@ -260,6 +263,8 @@ impl App {
             access: Access::Safe,
             hands_free: false,
             can_speak: speak::is_available(),
+            worker: agent::Worker::default(),
+            is_expecting: false,
             run: None,
             draft: String::new(),
             lines: Vec::new(),
@@ -338,6 +343,13 @@ impl App {
             self.busy = busy;
             self.voice.busy(busy);
         }
+        // The agent loads as soon as a task is likely, and not before, because it needs some memory.
+        let is_ready = self.run.is_none() && self.pending.is_none() && self.stoopd.is_some() && !self.is_down();
+        let is_expecting = is_ready && (self.pressed || self.hands_free || !self.draft.is_empty());
+        if is_expecting && !std::mem::replace(&mut self.is_expecting, is_expecting) {
+            return Task::batch([task, Task::future(self.worker.warm()).discard()]);
+        }
+        self.is_expecting = is_expecting;
         task
     }
 
@@ -498,7 +510,7 @@ impl App {
             Message::Minimize => return window::latest().and_then(|id| window::minimize(id, true)),
             Message::Close => {
                 self.hush();
-                // After that the agent ends too, because closing the handle closes its input.
+                // After that the agent ends too, because the end of this process closes its input.
                 let _ = self.cancel();
                 self.run = None;
                 if let Some(stoopd) = self.stoopd.take() {
@@ -627,7 +639,7 @@ impl App {
         self.line(Kind::Task, &task);
         self.runs += 1;
         let id = self.runs;
-        let (agent, events) = agent::prepare(Job { task, access: self.access, previous, turbo: self.turbo });
+        let (agent, events) = self.worker.prepare(Job { task, access: self.access, previous, turbo: self.turbo });
         let events = Task::run(events, move |event| Message::Agent(id, event));
         let next = Next { id, agent };
         if self.cancelling {
@@ -1254,6 +1266,27 @@ mod tests {
         assert!(app.run.as_ref().unwrap().resting);
         voice(&mut app, voice::Event::OnlyClicks);
         assert!(!app.run.as_ref().unwrap().resting && app.note.is_some());
+    }
+
+    #[test]
+    fn the_agent_loads_when_a_task_is_likely() {
+        let (mut app, mut daemon) = app();
+        assert!(!app.is_expecting);
+        for text in ["O", "Op", ""] {
+            let _ = app.update(Message::Draft(text.into()));
+            assert_eq!(app.is_expecting, !text.is_empty());
+        }
+        app.hands_free = true;
+        voice(&mut app, voice::Event::Level(0.1));
+        assert!(app.is_expecting);
+        // During a run it is there anyway. After it, the next task is likely again, even if the process ended.
+        start(&mut app, "Open the calculator");
+        assert!(!app.is_expecting);
+        let _ = app.update(Message::Agent(1, agent::Event::End { result: Outcome::Error, text: "no key".into() }));
+        assert!(app.is_expecting);
+        let _ = app.update(Message::Kill);
+        assert_eq!(daemon.method(), "safety.kill");
+        assert!(!app.is_expecting);
     }
 
     #[test]
