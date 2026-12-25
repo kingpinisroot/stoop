@@ -1,7 +1,7 @@
 {
   "name": "stoop-cli",
   "version": "0.3.1",
-  "description": "Open-source computer-use agent for GNOME Wayland. Don't freefall — stoop.",
+  "description": "Open-source Skydive alternative for GNOME Wayland. Don't Skydive — stoop.",
   "keywords": [
     "computer-use",
     "agent",

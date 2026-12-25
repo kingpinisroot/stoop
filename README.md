@@ -2,7 +2,7 @@
 
 # stoop
 
-**Open-source computer-use agent for GNOME Wayland. Don't freefall — stoop.**
+**Open-source Skydive alternative for GNOME Wayland. Don't Skydive — stoop.**
 
 Give it a task. It looks at your screen, moves the mouse, types, and asks you before anything critical.
 
