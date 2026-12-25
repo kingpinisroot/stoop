@@ -2962,6 +2962,7 @@ dependencies = [
  "sha2",
  "tokio",
  "transcribe-cpp",
+ "unicode-segmentation",
  "ureq",
  "x11rb",
 ]

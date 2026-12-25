@@ -65,9 +65,12 @@ The orb starts visible and stays above application windows across workspaces, ev
 | --- | --- |
 | hold it | start speaking when "Listening" appears below the cloud, then release to finish |
 | click the black stop button | cancel the current task, speech input or spoken reply |
-| tap the cloud | stop the run or spoken reply |
+| tap the cloud | stop the run or spoken reply, or dismiss the answer |
+| click the answer | dismiss it |
 | drag it | moves it, stoop remembers the place |
 | `Super+Alt+O` | hides it and brings it back, from any window |
+
+When a run has ended, its answer appears below the orb, at most three lines long, or above the orb if there is no room below. It stays until you dismiss it, press `Esc` in the control center, or start something new. While an agent works, no answer is shown. A follow-up question within ten minutes ("and how much of that is free?") knows the last task and its answer as text, no screenshots and nothing from before that.
 
 On GNOME 48 or newer, the Global Shortcuts portal asks whether stoop may use this shortcut. You can change the keys there or later in *Settings → Apps → stoop*. It needs the launcher from `stoop-ui install` and works while stoop is running. The *Orb On / Orb Off* switch in the window works even if you decline the shortcut. stoop remembers whether the orb was visible when you closed it. Hiding the orb leaves hands-free mode and any running task unchanged.
 

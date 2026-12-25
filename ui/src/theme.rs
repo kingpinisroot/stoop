@@ -100,6 +100,11 @@ pub fn bubble(_: &Theme) -> container::Style {
     container::Style { background: Some(SURFACE.into()), text_color: Some(TEXT), border: rounded(14), ..Default::default() }
 }
 
+/// The answer below the floating orb. The rim sets it apart from a dark window.
+pub fn answer(theme: &Theme) -> container::Style {
+    container::Style { border: Border { color: HOVER, width: 1.0, radius: 14.into() }, ..bubble(theme) }
+}
+
 pub fn switch(_: &Theme, status: toggler::Status) -> toggler::Style {
     let (on, dim) = match status {
         toggler::Status::Active { is_toggled } | toggler::Status::Hovered { is_toggled } => (is_toggled, 1.0),

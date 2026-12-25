@@ -21,7 +21,7 @@ use tokio::task::spawn_blocking;
 
 use crate::{
     agent::{self, Access, Job, Outcome, Phase},
-    floating::{self, Look},
+    floating::{self, Answer, Look},
     models::{Model, VAD},
     orb::{Mood, Orb},
     settings::{self, Language},
@@ -43,6 +43,8 @@ const CONTEXT: Duration = Duration::from_secs(600);
 /// How long after the last press of the kill switch a click on the same spot does not count as "Unlock" yet.
 /// Someone clicking several times in panic must not unlock by accident.
 const HOLD: Duration = Duration::from_millis(1500);
+/// This much of the previous task and of its outcome goes along with a new one. Every step sends it again.
+const REMEMBERED: usize = 600;
 /// How many lines the ticker keeps.
 const LINES: usize = 12;
 
@@ -160,6 +162,8 @@ pub struct App {
     floating: Option<floating::Handle>,
     /// Counts the floating orbs. What an old one still reports does not matter.
     floats: u64,
+    /// The last result, as long as the floating orb shows it. It has no timer, only you or a new task end it.
+    answer: Option<Answer>,
     /// The keys that show and hide the orb, as soon as GNOME has confirmed them
     keys: Option<String>,
     /// GNOME is asking about the keys or watching them.
@@ -272,6 +276,7 @@ impl App {
             orb: Orb::default(),
             floating: None,
             floats: 0,
+            answer: None,
             keys: None,
             is_shortcut_open: false,
             note: None,
@@ -320,6 +325,10 @@ impl App {
         {
             run.resting = rest;
             run.handle.rest(rest);
+        }
+        // Nothing new appears on the screen while an agent looks at it or while you speak.
+        if self.floating.is_none() || self.is_locked() || self.is_heard() {
+            self.answer = None;
         }
         let (mood, still) = self.face();
         self.orb.show(mood, still);
@@ -577,7 +586,7 @@ impl App {
 
     /// Controls through which a running agent could change its permissions are locked during that time.
     pub fn is_locked(&self) -> bool {
-        self.run.is_some() || self.foreign || self.cancelling || self.is_down()
+        self.run.is_some() || self.foreign || self.pending.is_some() || self.cancelling || self.is_down()
     }
 
     /// Kill switch. First the message goes to the daemon, everything else is cleanup.
@@ -599,7 +608,7 @@ impl App {
             self.remember(run.task, "Stopped by the kill switch.");
             self.line(Kind::Stopped, "By the kill switch");
         }
-        self.pending = None;
+        (self.pending, self.answer) = (None, None);
         self.voice.off();
         self.hush();
         (self.hands_free, self.pressed, self.recording, self.paused) = (false, false, false, false);
@@ -681,7 +690,7 @@ impl App {
     /// Stops what is running right now: your own agent, a foreign one, or speech output.
     fn cancel(&mut self) -> Task<Message> {
         self.hush();
-        self.pending = None;
+        (self.pending, self.answer) = (None, None);
         self.paused = false;
         if let Some(run) = self.run.take() {
             run.handle.cancel();
@@ -717,6 +726,9 @@ impl App {
                 self.note = None;
                 self.paused = false;
                 if let Some(run) = self.run.take() {
+                    if matches!(result, Outcome::Done | Outcome::Stopped) && !text.trim().is_empty() {
+                        self.answer = Some(Answer { id: run.id, text: text.split_whitespace().collect::<Vec<_>>().join(" ") });
+                    }
                     // A window cannot un-minimize itself under Wayland. A click on the notification does it.
                     if self.hidden {
                         self.notify(&run.task, &text);
@@ -746,8 +758,9 @@ impl App {
         }
     }
 
+    /// Only words, and only of this one task. No screenshot and nothing from before it.
     fn remember(&mut self, task: String, outcome: &str) {
-        self.previous = Some((task, outcome.into(), Instant::now()));
+        self.previous = Some((clip(&task, REMEMBERED), clip(outcome, REMEMBERED), Instant::now()));
     }
 
     fn line(&mut self, kind: Kind, text: &str) {
@@ -775,6 +788,7 @@ impl App {
     }
 
     fn press(&mut self) -> Task<Message> {
+        self.answer = None;
         if self.pressed || self.is_down() || self.stoopd.is_none() || !self.is_voice_ready() {
             return Task::none();
         }
@@ -960,6 +974,8 @@ impl App {
                 self.note = Some("Stopped by a tap on the orb.".into());
                 return task;
             }
+            Event::Tap | Event::Dismiss if self.answer.is_some() => self.answer = None,
+            Event::Dismiss => {}
             Event::Tap => self.note = Some("Hold the orb while you speak.".into()),
             Event::Hold => return self.press(),
             Event::Release => self.release(),
@@ -990,7 +1006,7 @@ impl App {
             None if self.offer.is_some() => "Speech recognition is not set up yet. Open the stoop window.".into(),
             None => String::new(),
         };
-        Look { mood, still: still || self.orb.calm, level: self.orb.loudness(), text }
+        Look { mood, still: still || self.orb.calm, level: self.orb.loudness(), text, answer: self.answer.clone() }
     }
 
     // Display
@@ -1102,6 +1118,13 @@ pub fn short(text: &str) -> String {
     let text = text.trim_end_matches(['.', '!', '?']);
     let excess = text.chars().count().saturating_sub(40);
     if excess == 0 { text.into() } else { ['…'].into_iter().chain(text.chars().skip(excess)).collect() }
+}
+
+/// The beginning of a long text, up to a whole word
+fn clip(text: &str, most: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(most) else { return text.into() };
+    let end = text[..end].rfind(char::is_whitespace).filter(|&at| at > 0).unwrap_or(end);
+    format!("{}…", text[..end].trim_end())
 }
 
 fn input(event: Event, handled: Handled, _: window::Id) -> Option<Message> {
@@ -1441,6 +1464,138 @@ mod tests {
         touch(&mut app, floating::Event::Stop);
         assert_eq!(daemon.method(), "safety.cancel");
         assert!(!app.is_heard() && !app.is_busy());
+    }
+
+    fn end(app: &mut App, result: Outcome, text: &str) {
+        let _ = app.update(Message::Agent(app.runs, agent::Event::End { result, text: text.into() }));
+    }
+
+    fn shown(app: &App) -> Option<String> {
+        app.look().answer.map(|answer| answer.text)
+    }
+
+    /// An app whose last run has just given an answer
+    fn answered() -> (App, Daemon) {
+        let (mut app, daemon) = app();
+        let _ = app.float();
+        start(&mut app, "How much memory is free?");
+        end(&mut app, Outcome::Done, " 6.4 GiB\n of  16 GiB free ");
+        assert_eq!(shown(&app).as_deref(), Some("6.4 GiB of 16 GiB free"));
+        (app, daemon)
+    }
+
+    #[test]
+    fn an_answer_appears_only_after_the_run() {
+        let (mut app, mut daemon) = app();
+        let _ = app.float();
+        start(&mut app, "How much memory is free?");
+        for phase in [Phase::Looking, Phase::Thinking, Phase::Waiting, Phase::Acting, Phase::Asking, Phase::Paused] {
+            let _ = app.update(Message::Agent(1, agent::Event::Phase { phase }));
+            let _ = app.update(Message::Agent(1, agent::Event::Step { text: "I look".into(), actions: Vec::new() }));
+            assert_eq!(shown(&app), None, "{phase:?}");
+        }
+        state(&mut app, &mut daemon, "active");
+        end(&mut app, Outcome::Done, "6.4 GiB free");
+        let first = app.look().answer.unwrap();
+        assert!(app.run.is_none() && !app.look().still && first.text == "6.4 GiB free");
+        // The end of the own session does not hide it, and neither does time.
+        state(&mut app, &mut daemon, "idle");
+        let _ = app.update(Message::Tick(Instant::now() + Duration::from_secs(3600)));
+        assert_eq!(app.look().answer, Some(first.clone()));
+        // The same words from the next run are a new answer.
+        start(&mut app, "And now?");
+        assert_eq!(shown(&app), None);
+        end(&mut app, Outcome::Stopped, "6.4 GiB free");
+        assert!(app.look().answer.is_some_and(|answer| answer.id > first.id && answer.text == first.text));
+    }
+
+    #[test]
+    fn only_a_result_becomes_an_answer() {
+        for (result, text) in
+            [(Outcome::Error, "no key"), (Outcome::Killed, "x"), (Outcome::Cancelled, "Cancelled."), (Outcome::Done, " \n")]
+        {
+            let (mut app, _daemon) = app();
+            let _ = app.float();
+            start(&mut app, "Open the calculator");
+            end(&mut app, result, text);
+            assert_eq!(shown(&app), None, "{result:?}");
+        }
+        // Without the orb nothing waits to be shown when it comes back.
+        let (mut app, _daemon) = app();
+        start(&mut app, "Open the calculator");
+        end(&mut app, Outcome::Done, "ok");
+        let _ = app.float();
+        assert_eq!(shown(&app), None);
+    }
+
+    #[test]
+    fn an_answer_goes_when_you_dismiss_it_or_want_something_new() {
+        type Act = fn(&mut App);
+        let acts: [(&str, Act); 14] = [
+            ("click on it", |app| touch(app, floating::Event::Dismiss)),
+            ("tap", |app| touch(app, floating::Event::Tap)),
+            ("stop button", |app| touch(app, floating::Event::Stop)),
+            // There is no speech model here, so nothing listens. It counts anyway.
+            ("hold the orb", |app| touch(app, floating::Event::Hold)),
+            ("hold Space", |app| drop(app.update(Message::Talk(true)))),
+            ("name", |app| voice(app, voice::Event::Hearing(true))),
+            ("spoken stop", |app| voice(app, voice::Event::Interrupt("Stop".into()))),
+            ("spoken task", |app| say(app, "open Firefox")),
+            ("typed task", |app| start(app, "open Firefox")),
+            ("Esc", |app| drop(app.update(Message::Cancel))),
+            ("kill", |app| drop(app.update(Message::Kill))),
+            ("killed elsewhere", |app| drop(app.update(Message::Changed(Ok(Status { state: "killed".into(), killed_by: None }))))),
+            ("another agent", |app| {
+                for state in ["idle", "active"] {
+                    let _ = app.update(Message::Changed(Ok(Status { state: state.into(), killed_by: None })));
+                }
+                assert!(app.foreign);
+            }),
+            ("hide the orb", |app| {
+                let _ = app.update(Message::Float(false));
+                let _ = app.update(Message::Float(true));
+            }),
+        ];
+        for (name, act) in acts {
+            let (mut app, _daemon) = answered();
+            act(&mut app);
+            assert_eq!(shown(&app), None, "{name}");
+            // It does not come back either.
+            voice(&mut app, voice::Event::Hearing(false));
+            assert_eq!(shown(&app), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tap_that_dismisses_an_answer_does_nothing_else() {
+        let (mut app, mut daemon) = answered();
+        touch(&mut app, floating::Event::Tap);
+        assert!(app.note.is_none() && daemon.is_silent());
+        // Only the next one explains the orb. A late click on the answer does not.
+        touch(&mut app, floating::Event::Dismiss);
+        assert!(app.note.is_none());
+        touch(&mut app, floating::Event::Tap);
+        assert!(app.note.as_ref().unwrap().contains("Hold"));
+        // Moving the orb takes the answer along.
+        let (mut app, _daemon) = answered();
+        touch(&mut app, floating::Event::Moved(5, 6));
+        assert!(shown(&app).is_some());
+    }
+
+    #[test]
+    fn a_new_task_knows_only_the_words_of_the_last_one() {
+        let (mut app, _daemon) = app();
+        start(&mut app, "How much memory do I have?");
+        let step = agent::Event::Step { text: "I open the terminal".into(), actions: Vec::new() };
+        let _ = app.update(Message::Agent(1, step));
+        end(&mut app, Outcome::Done, "16 GiB");
+        start(&mut app, "And how much of it is free?");
+        let previous = |app: &App| app.previous.as_ref().map(|(task, outcome, _)| (task.clone(), outcome.clone())).unwrap();
+        assert_eq!(previous(&app), ("How much memory do I have?".into(), "16 GiB".into()));
+        end(&mut app, Outcome::Done, &"Größe ".repeat(500));
+        let (task, outcome) = previous(&app);
+        assert_eq!(task, "And how much of it is free?");
+        assert!(outcome.chars().count() <= REMEMBERED + 1 && outcome.ends_with("Größe…"));
     }
 
     #[test]
