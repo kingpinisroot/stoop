@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createSecureServer } from "node:https";
+import { createServer as createPlainServer, type AddressInfo, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { suite, test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { TLSSocket } from "node:tls";
 import type { Connection } from "../src/chat.ts";
 import { DeepSeek } from "../src/deepseek.ts";
 import { Gemini } from "../src/gemini.ts";
@@ -25,17 +32,17 @@ const part = (index: number, id: string | undefined, name: string | undefined, a
 
 /** Starts a server that answers the requests one after another with `answers`. */
 async function serve(t: TestContext, answers: ((res: ServerResponse) => void)[], more: Connection = {}, Kind: typeof DeepSeek | typeof Gemini = DeepSeek) {
-  const seen: { body: any; key?: string }[] = [];
+  const seen: { body: any; key?: string }[] = [], sockets: Socket[] = [];
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const data of req) body += data;
     seen.push({ body: JSON.parse(body), key: req.headers.authorization });
     answers[seen.length - 1](res);
-  }).listen(0, "127.0.0.1");
+  }).on("connection", (socket: Socket) => sockets.push(socket)).listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (server.closeAllConnections(), server.close()));
-  const provider = new Kind("geheim", { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, ...more });
-  return { seen, provider, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`, provider = new Kind("geheim", { base, ...more });
+  return { base, seen, sockets, provider, next: (signal = new AbortController().signal) => provider.next(REQUEST, signal) };
 }
 const send = (...chunks: string[]) => (res: ServerResponse) => {
   // Split at awkward places on purpose, that is also how it comes from the network.
@@ -197,5 +204,148 @@ suite("Gemini", { concurrency: true }, () => {
     const { seen, next } = await gemini(t, quota("71002s"));
     await assert.rejects(next(), /The Gemini quota of this API key is used up\. It opens again in 20 hours\./);
     assert.equal(seen.length, 1);
+  });
+});
+
+suite("Verbindung", { concurrency: true }, () => {
+  const ok = send(chunk({ content: "ok" }, "stop"));
+  const until = async (is: () => boolean) => {
+    for (let i = 0; i < 400 && !is(); i++) await sleep(5);
+    assert.ok(is());
+  };
+
+  test("nimmt für alle Anfragen dieselbe, auch nach einer Ablehnung", async (t) => {
+    const { seen, sockets, next } = await serve(t, [ok, status(401), ok]);
+    assert.equal((await next()).text, "ok");
+    await assert.rejects(next(), /HTTP 401/);
+    await sleep(100);
+    assert.equal((await next()).text, "ok");
+    assert.deepEqual([seen.length, sockets.length], [3, 1]);
+  });
+
+  test("verbindet sich vorab, ohne etwas zu schicken, und nutzt das für die erste Anfrage", async (t) => {
+    const { seen, sockets, provider, next } = await serve(t, [ok, ok]);
+    provider.preconnect();
+    provider.preconnect();
+    await until(() => sockets.length > 0);
+    await sleep(50);
+    assert.deepEqual([seen.length, sockets.length, sockets[0].bytesRead], [0, 1, 0]);
+    await next();
+    provider.preconnect(); // One is still open.
+    await next();
+    assert.deepEqual([seen.length, sockets.length], [2, 1]);
+  });
+
+  test("close schließt alles, danach geht es mit einer neuen weiter", async (t) => {
+    const { sockets, provider, next } = await serve(t, [ok, ok]);
+    provider.preconnect();
+    await until(() => sockets.length === 1);
+    provider.close();
+    await until(() => sockets[0].destroyed);
+    await next();
+    provider.close();
+    await until(() => sockets[1].destroyed);
+    assert.equal((await next()).text, "ok");
+    assert.equal(sockets.length, 3);
+  });
+
+  test("ist die vorab geöffnete schon wieder zu, stört das nicht", async (t) => {
+    const { sockets, provider, next } = await serve(t, [ok]);
+    provider.preconnect();
+    await until(() => sockets.length === 1);
+    sockets[0].destroy();
+    await sleep(50);
+    assert.equal((await next()).text, "ok");
+    assert.equal(sockets.length, 2);
+  });
+
+  test("schließt der Server sie genau beim Abschicken, versucht es sofort eine neue", async (t) => {
+    for (const early of [true, false]) {
+      let connections = 0;
+      const answer = `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }], usage: USAGE })}\n\n`;
+      const server = createPlainServer((socket) => {
+        // The first connection dies with the request that reuses it.
+        let left = ++connections > 1 ? 9 : early ? 0 : 1;
+        socket.on("error", () => {}).on("data", (data) => {
+          if (!data.includes("POST ")) return;
+          if (!left--) return void socket.destroy();
+          socket.write(`HTTP/1.1 200 OK\r\ncontent-length: ${answer.length}\r\n\r\n${answer}`);
+        });
+      }).listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const provider = new DeepSeek("geheim", { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+      t.after(() => (provider.close(), server.close()));
+      const signal = new AbortController().signal, begin = performance.now();
+      if (early) provider.preconnect();
+      else await provider.next(REQUEST, signal);
+      assert.equal((await provider.next(REQUEST, signal)).text, "ok");
+      assert.ok(performance.now() - begin < 900, "ohne die Pause vor einem neuen Versuch");
+      assert.equal(connections, 2);
+    }
+  });
+
+  test("ein Abbruch mitten in der Antwort trennt sie, danach geht es weiter", async (t) => {
+    const stop = new AbortController();
+    const { seen, sockets, provider, next } = await serve(t, [(res) => void res.write(part(0, "a", "act", '{"act')), ok]);
+    await assert.rejects(provider.next(REQUEST, stop.signal, () => stop.abort(new Error("Not-Aus"))), /^Error: Not-Aus$/);
+    await until(() => sockets[0].destroyed);
+    assert.equal((await next()).text, "ok");
+    assert.deepEqual([seen.length, sockets.length], [2, 2]);
+  });
+
+  test("ohne Netz schweigt preconnect, und die Anfrage nennt den Grund", async () => {
+    const provider = new DeepSeek("geheim", { base: "http://127.0.0.1:1" });
+    provider.preconnect();
+    await sleep(50);
+    const stop = AbortSignal.timeout(5000);
+    await assert.rejects(provider.next(REQUEST, stop, () => {}), /The connection to DeepSeek failed \(ECONNREFUSED\)/);
+  });
+
+  /** Runs `code` with `provider` in its own process. It returns how long that took to end after its last output. */
+  async function program(base: string, code: string, env = {}): Promise<{ out: string; took: number; exit: number }> {
+    const file = join(import.meta.dirname, "../src/deepseek.ts");
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+      import { DeepSeek } from ${JSON.stringify(file)};
+      const provider = new DeepSeek("geheim", { base: ${JSON.stringify(base)} }), signal = new AbortController().signal;
+      ${code}
+      console.log("end");`], { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "inherit"] });
+    let out = "", last = 0;
+    child.stdout.setEncoding("utf8").on("data", (data) => (out += data, last = performance.now()));
+    const [exit] = await once(child, "exit");
+    return { out, took: performance.now() - last, exit };
+  }
+  const ASK = `console.log((await provider.next({ system: "S", tools: [], turns: [{ role: "user", text: "x" }] }, signal)).text);`;
+
+  test("hält das Programm am Ende nicht auf", async (t) => {
+    const { base } = await serve(t, [ok]);
+    const [used, unused] = await Promise.all([
+      program(base, `provider.preconnect(); ${ASK} provider.close();`), program(base, "provider.preconnect(); await new Promise((go) => setTimeout(go, 100));"),
+    ]);
+    assert.deepEqual([used.out, used.exit, unused.out, unused.exit], ["ok\nend\n", 0, "end\n", 0]);
+    assert.ok(used.took < 1000 && unused.took < 1000, `${used.took} ${unused.took}`);
+  });
+
+  test("verschlüsselt mit dem richtigen Namen und prüft das Zertifikat", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "stoop-tls-")), key = join(dir, "key"), cert = join(dir, "cert");
+    t.after(() => rmSync(dir, { recursive: true }));
+    try {
+      execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert], { stdio: "ignore" });
+    } catch {
+      return t.skip("needs openssl");
+    }
+    const seen: unknown[] = [];
+    let requests = 0;
+    const server = createSecureServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => (requests++, req.resume(), ok(res)))
+      .on("secureConnection", (socket: TLSSocket & { servername?: string }) => seen.push([socket.servername, socket.alpnProtocol])).listen(0, "localhost");
+    await once(server, "listening");
+    t.after(() => (server.closeAllConnections(), server.close()));
+    const base = `https://localhost:${(server.address() as AddressInfo).port}`;
+    const { out, exit, took } = await program(base, `provider.preconnect(); ${ASK} ${ASK} provider.close();`, { NODE_EXTRA_CA_CERTS: cert });
+    assert.deepEqual([out, exit, requests, seen], ["ok\nok\nend\n", 0, 2, [["localhost", "http/1.1"]]]);
+    assert.ok(took < 1000);
+    // Without the certificate nothing is sent, not even over the connection opened ahead of time.
+    const refused = await program(base, `provider.preconnect(); await provider.next({ system: "S", tools: [], turns: [] }, signal, () => {}).catch((error) => console.log(error.message));`);
+    assert.match(refused.out, /The connection to DeepSeek failed \(DEPTH_ZERO_SELF_SIGNED_CERT\)/);
+    assert.equal(requests, 2);
   });
 });

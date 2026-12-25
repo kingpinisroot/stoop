@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use jpeg_encoder::{ColorType, Encoder};
 use pipewire as pw;
 use pw::spa::{
@@ -22,7 +23,11 @@ use pw::spa::{
     pod::{Pod, Value, object, property, serialize::PodSerializer},
     utils::{Direction, Fraction, Rectangle, SpaTypes},
 };
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::watch,
+    task::{JoinHandle as Work, spawn_blocking},
+    time::timeout,
+};
 
 use crate::{kill::Kill, log};
 
@@ -123,6 +128,31 @@ pub fn differs(before: &[[u8; 4]], now: &[[u8; 4]]) -> bool {
     before.len() != now.len() || before.iter().zip(now).filter(|(a, b)| a != b).count() * 100 > before.len()
 }
 
+/// Largest number of pixels and JPEG quality.
+#[derive(Clone, Copy)]
+pub struct Size {
+    pub max_pixels: u32,
+    pub quality: u8,
+}
+
+/// JPEG as Base64, its width and height.
+type Encoded = Result<(String, u32, u32), String>;
+
+fn encode(frame: Arc<Frame>, size: Size) -> Work<Encoded> {
+    spawn_blocking(move || {
+        let (jpeg, width, height) = frame.jpeg(size.quality, size.max_pixels)?;
+        Ok((STANDARD.encode(jpeg), width, height))
+    })
+}
+
+/// A screenshot whose picture may still be encoding.
+pub struct Shot {
+    pub frame: Arc<Frame>,
+    /// Whether nothing moved anymore.
+    pub settled: bool,
+    pub encoded: Work<Encoded>,
+}
+
 /// How long a screenshot waits for a calm picture.
 pub struct Wait {
     pub calm: Duration,
@@ -193,9 +223,29 @@ impl Capture {
     /// Newest picture, once nothing has moved for `calm`. The second value says whether that happened
     /// before `max`. If input came before, something must have changed since then or `react` must have
     /// passed. Otherwise the picture sometimes still showed the state before the click.
+    #[cfg(any(feature = "input", test))]
     pub async fn frame(&self, input: Option<Instant>, wait: &Wait) -> Result<(Arc<Frame>, bool), String> {
+        self.settle(input, wait, |_| {}).await
+    }
+
+    /// Like `frame`, but the picture is encoded while the rest of the calm time still runs. If something moves
+    /// after all, that work is lost and the new picture is encoded.
+    pub async fn shot(&self, input: Option<Instant>, wait: &Wait, size: Size) -> Result<Shot, String> {
+        let mut early = None;
+        let (frame, settled) = self.settle(input, wait, |frame| early = Some((frame.clone(), encode(frame.clone(), size)))).await?;
+        let encoded = match early {
+            Some((same, encoded)) if Arc::ptr_eq(&same, &frame) => encoded,
+            _ => encode(frame.clone(), size),
+        };
+        Ok(Shot { frame, settled, encoded })
+    }
+
+    /// Calls `likely` at most once, with the picture that will probably be the result. That is after half of the
+    /// calm time: right after a click the first change is rarely the last one, and half is enough to encode.
+    async fn settle(&self, input: Option<Instant>, wait: &Wait, likely: impl FnOnce(&Arc<Frame>)) -> Result<(Arc<Frame>, bool), String> {
         let mut frames = self.frames.clone();
         let start = Instant::now();
+        let mut likely = Some(likely);
         loop {
             let frame = frames.borrow_and_update().clone().ok_or("no frame yet")?;
             let calm_at = frame.calm_since.max(start) + wait.calm;
@@ -208,7 +258,14 @@ impl Capture {
             if now >= start + wait.max {
                 return Ok((frame, false));
             }
-            if let Ok(Err(_)) = timeout(ready_at.min(start + wait.max) - now, frames.changed()).await {
+            // Without a reaction to the input yet, this is hardly the final picture.
+            let likely_at = calm_at - wait.calm / 2;
+            let is_due = react_at.is_none() && now >= likely_at;
+            if let Some(likely) = likely.take_if(|_| is_due) {
+                likely(&frame);
+            }
+            let next = if likely.is_some() && react_at.is_none() { likely_at } else { ready_at };
+            if let Ok(Err(_)) = timeout(next.min(start + wait.max) - now, frames.changed()).await {
                 return Err("the video stream has ended".into());
             }
         }
@@ -497,5 +554,56 @@ mod tests {
         moving.abort();
         capture.ended().await;
         assert!(capture.frame(None, &wait).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn encodes_ahead_and_again_if_something_moves() {
+        let ms = Duration::from_millis;
+        let wait = Wait { calm: ms(400), react: ms(600), max: ms(3000) };
+        let size = Size { max_pixels: 32 * 32, quality: 80 };
+        let picture = |color: u8| {
+            let data = (0..64 * 64 * 4).map(|i| color.wrapping_add((i / 7) as u8)).collect();
+            Arc::new(Frame { calm_since: Instant::now(), width: 64, height: 64, color: ColorType::Bgra, data })
+        };
+        let expected = |frame: &Frame| {
+            let (jpeg, width, height) = frame.jpeg(size.quality, size.max_pixels).unwrap();
+            (STANDARD.encode(jpeg), width, height)
+        };
+        let first = picture(0);
+        let (tx, frames) = watch::channel(Some(first.clone()));
+        let capture = Capture { frames, quit: pw::channel::channel().0, thread: Mutex::default() };
+
+        // Nothing moves: the likely picture is the result, known well before the calm time is over.
+        let (start, mut early) = (Instant::now(), Vec::new());
+        let (frame, _) = capture.settle(None, &wait, |frame| early.push((frame.clone(), start.elapsed()))).await.unwrap();
+        assert!(early.len() == 1 && Arc::ptr_eq(&early[0].0, &frame) && (ms(200)..ms(400)).contains(&early[0].1));
+        let shot = capture.shot(None, &wait, size).await.unwrap();
+        assert!(shot.settled && Arc::ptr_eq(&shot.frame, &first));
+        assert_eq!(shot.encoded.await.unwrap().unwrap(), expected(&first));
+
+        // Something moves after that: the new picture counts, and there is no second attempt.
+        let second = picture(90);
+        let move_later = |frame: &Arc<Frame>| {
+            let (tx, frame) = (tx.clone(), frame.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(ms(300)).await;
+                let now = Frame { calm_since: Instant::now(), data: frame.data.clone(), ..*frame };
+                tx.send_replace(Some(Arc::new(now)));
+            });
+        };
+        let mut early = Vec::new();
+        move_later(&second);
+        let (frame, _) = capture.settle(None, &wait, |frame| early.push(frame.clone())).await.unwrap();
+        assert!(early.len() == 1 && Arc::ptr_eq(&early[0], &first) && frame.data == second.data);
+        move_later(&first);
+        let shot = capture.shot(None, &wait, size).await.unwrap();
+        assert!(shot.settled && shot.frame.data == first.data);
+        assert_eq!(shot.encoded.await.unwrap().unwrap(), expected(&first));
+        assert_ne!(expected(&first), expected(&second));
+
+        // As long as an input shows no effect, the old picture is not worth the work.
+        let mut early = 0;
+        capture.settle(Some(Instant::now()), &wait, |_| early += 1).await.unwrap();
+        assert_eq!(early, 0);
     }
 }

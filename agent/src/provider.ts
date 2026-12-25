@@ -43,6 +43,10 @@ export interface Provider {
   readonly grid?: number;
   /** The model handles pictures up to this size well. The daemon shrinks anything larger. */
   readonly picture?: { max_pixels: number; quality: number };
+  /** Connects ahead of time, without a request. Never fails, because `next` connects by itself if needed. */
+  preconnect?(): void;
+  /** Closes idle connections. Without this the program would wait for them at the end. */
+  close?(): void;
   /** Once `listen` has received something, a provider does not try again by itself after an error. */
   next(request: Request, signal: AbortSignal, listen?: Listen): Promise<Reply>;
 }

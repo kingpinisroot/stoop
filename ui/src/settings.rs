@@ -56,6 +56,9 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        if cfg!(test) {
+            return; // Tests must not overwrite the settings of whoever runs them.
+        }
         let path = path();
         let _ = fs::create_dir_all(path.parent().unwrap_or(&path));
         if let Err(e) = fs::write(&path, serde_json::to_vec_pretty(self).unwrap_or_default()) {

@@ -4,6 +4,7 @@
 //   npm run bench:agent -- --repeat 4 Suche     single tasks, several times
 //   npm run bench:agent -- --desktop Formular   real desktop with daemon, you answer the approval prompts
 //   npm run bench:agent -- --full               with full access: only asks before deleting
+//   STOOP_PICTURES=3 npm run bench:agent         the model sees three pictures instead of two
 //   STOOP_PROVIDER=gemini npm run bench:agent -- Suche   another provider, better one at a time in the free quota
 //
 // Meant for changes to the prompt, the tools or the provider: the same tasks, before and after.

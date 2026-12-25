@@ -1,7 +1,9 @@
 // The OpenAI-compatible chat API that several providers speak. What differs between them is in `Api`.
+import { text as whole } from "node:stream/consumers";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Pace } from "./pace.ts";
 import { Busy, type Image, type Listen, type Provider, type Reply, type Request, type Turn } from "./provider.ts";
+import { Wire } from "./wire.ts";
 
 const ATTEMPTS = 3;
 
@@ -36,9 +38,19 @@ export class Chat implements Provider {
   readonly grid?: number;
   readonly picture?: Provider["picture"];
   #api: Api;
+  #wire: Wire;
 
   constructor(api: Api) {
     this.#api = api;
+    this.#wire = new Wire(`${api.base}/chat/completions`);
+  }
+
+  preconnect() {
+    this.#wire.preconnect();
+  }
+
+  close() {
+    this.#wire.close();
   }
 
   async next({ system, tools, turns }: Request, signal: AbortSignal, listen?: Listen): Promise<Reply> {
@@ -62,11 +74,12 @@ export class Chat implements Provider {
   }
 
   async #ask(body: string, start: number, signal: AbortSignal, listen: Listen): Promise<Reply> {
-    const { name, key, base, pace, silence_ms = 30_000 } = this.#api;
+    const { name, key, pace, silence_ms = 30_000 } = this.#api;
     const early = pace?.take();
     if (early) throw new Busy(full(name), early);
     const ms = () => Math.round(performance.now() - start);
     const stalled = new AbortController();
+    const over = AbortSignal.any([signal, stalled.signal]);
     const watchdog = setTimeout(() => stalled.abort(new Error(`${name} stopped sending data`)), silence_ms);
     let text = "", rest = "", finish = "connection lost", ttft_ms = 0, usage: any;
     const calls: ToolCall[] = [];
@@ -92,24 +105,26 @@ export class Chat implements Provider {
     };
 
     try {
-      const response = await fetch(`${base}/chat/completions`, {
-        method: "POST", body, signal: AbortSignal.any([signal, stalled.signal]),
-        headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-      });
-      if (!response.ok || !response.body) {
-        const answer = await response.text();
+      const response = await this.#wire.post(body, { "content-type": "application/json", authorization: `Bearer ${key}` }, over);
+      const status = response.statusCode!;
+      if (status < 200 || status > 299) {
+        const answer = await whole(response);
         const seconds = Number(answer.match(/"retryDelay":\s*"([\d.]+)s"/)?.[1] ?? 0);
-        if (response.status === 429 && seconds > PATIENCE) throw new Refused(`The ${name} quota of this API key is used up. It opens again in ${duration(seconds)}.`);
-        if (response.status === 429 && seconds) throw new Busy(full(name), seconds);
-        const Kind = response.status < 500 && response.status !== 429 ? Refused : Error;
-        throw new Kind(`${name} returned HTTP ${response.status}: ${answer.slice(0, 300)}`);
+        if (status === 429 && seconds > PATIENCE) throw new Refused(`The ${name} quota of this API key is used up. It opens again in ${duration(seconds)}.`);
+        if (status === 429 && seconds) throw new Busy(full(name), seconds);
+        const Kind = status < 500 && status !== 429 ? Refused : Error;
+        throw new Kind(`${name} returned HTTP ${status}: ${answer.slice(0, 300)}`);
       }
       const decoder = new TextDecoder();
-      for await (const chunk of response.body) {
+      for await (const chunk of response) {
         const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
         rest = lines.pop()!;
         lines.forEach(read);
       }
+    } catch (error) {
+      if (over.aborted) throw over.reason; // `node:http` would only say that it was aborted.
+      const { code } = error as NodeJS.ErrnoException;
+      throw code ? new Error(`The connection to ${name} failed (${code})`, { cause: error }) : error;
     } finally {
       clearTimeout(watchdog);
     }

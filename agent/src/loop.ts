@@ -67,6 +67,12 @@ export type Outcome = { done: boolean; text: string };
  * lists (bench/agent.ts). */
 const PICTURES = 2;
 
+/** `STOOP_PICTURES` is for comparing other numbers with bench/agent.ts. Anything unusable counts as not set. */
+function pictures(): number {
+  const wanted = Number(process.env.STOOP_PICTURES?.trim() || PICTURES);
+  return Number.isInteger(wanted) && wanted > 0 ? Math.min(wanted, 10) : PICTURES;
+}
+
 /** This many answers in a row may fail or be declined. After that the model only goes in circles. */
 const FAILURES = 5;
 
@@ -119,9 +125,17 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   const turns: Turn[] = [{ role: "user", text: `${before}Task: ${task}` }];
   const tried = new Map<string, number>();
   const declined: [number, number][] = [];
+  const kept = pictures();
   let last = "", failures = 0, eager = true;
 
-  await daemon.call("session.start");
+  // Runs alongside GNOME's setup and the first screenshot.
+  provider.preconnect?.();
+  try {
+    await daemon.call("session.start");
+  } catch (error) {
+    provider.close?.();
+    throw error;
+  }
   try {
     for (let step = 1; step <= max_steps; step++) {
       const { shot, reply, start, batch } = await think(step);
@@ -148,6 +162,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     if (error instanceof RpcError && error.code === BLOCKED) return { done: false, text: error.message };
     throw error;
   } finally {
+    provider.close?.();
     await daemon.call("session.stop").catch(() => {});
   }
 
@@ -289,7 +304,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     last = shot.data;
     turn.image = { mime: shot.mime, data: shot.data };
     const shown = turns.filter((turn) => turn.role !== "assistant" && turn.image);
-    for (const old of shown.slice(0, -PICTURES)) delete (old as { image?: Image }).image;
+    for (const old of shown.slice(0, -kept)) delete (old as { image?: Image }).image;
   }
 
   /** Carries out one after another what is still open. If something fails, everything after it is left undone. */

@@ -296,7 +296,7 @@ A session closes by itself 5 seconds after the last client leaves, or after 2 mi
 ```bash
 stoop-ui uninstall
 npm uninstall -g stoop-cli && cargo uninstall stoopd stoop-ui
-rm -r ~/.local/state/stoopd ~/.local/state/stoop ~/.local/share/stoop ~/.config/stoop
+rm -r ~/.local/state/stoopd ~/.local/state/stoop ~/.local/share/stoop ~/.config/stoop ~/.cache/stoop
 rm ~/.local/share/applications/io.github.kingpinisroot.stoopd.desktop
 ```
 

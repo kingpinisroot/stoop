@@ -23,7 +23,7 @@ use tokio::{
 };
 
 #[cfg(feature = "capture")]
-use crate::capture::{Capture, Wait};
+use crate::capture::{Capture, Size, Wait};
 #[cfg(all(feature = "capture", feature = "input"))]
 use crate::{capture::differs, confirm};
 #[cfg(feature = "input")]
@@ -506,7 +506,6 @@ impl Daemon {
 
     #[cfg(feature = "capture")]
     async fn screenshot(&self, client: u64, p: Screenshot) -> Result<Value, Error> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         if p.max_pixels < 10_000 || !(1..=100).contains(&p.quality) {
             return Err(Error::new(-32602, "max_pixels must be at least 10000 and quality 1 to 100"));
         }
@@ -519,20 +518,16 @@ impl Daemon {
         let shot = tokio::select! {
             biased;
             why = self.revoked(client) => return Err(why),
-            shot = capture.frame(acted, &wait) => shot,
+            shot = capture.shot(acted, &wait, Size { max_pixels: p.max_pixels, quality: p.quality }) => shot,
         };
-        let (frame, settled) = shot.map_err(|e| Error::new(Error::CAPTURE, e))?;
+        let shot = shot.map_err(|e| Error::new(Error::CAPTURE, e))?;
         let (capture_ms, encoding) = (ms(start), Instant::now());
-        let (width, height) = (frame.width, frame.height);
-        let encoded = tokio::task::spawn_blocking(move || {
-            let (jpeg, width, height) = frame.jpeg(p.quality, p.max_pixels)?;
-            Ok::<_, String>((STANDARD.encode(jpeg), width, height))
-        });
+        let (width, height) = (shot.frame.width, shot.frame.height);
         let (data, image_width, image_height) =
-            encoded.await.map_err(|e| e.to_string()).flatten().map_err(|e| Error::new(Error::CAPTURE, e))?;
+            shot.encoded.await.map_err(|e| e.to_string()).flatten().map_err(|e| Error::new(Error::CAPTURE, e))?;
         Ok(json!({
             "mime": "image/jpeg", "data": data, "width": width, "height": height, "image_width": image_width, "image_height": image_height,
-            "calm": settled, "capture_ms": capture_ms, "encode_ms": ms(encoding),
+            "calm": shot.settled, "capture_ms": capture_ms, "encode_ms": ms(encoding),
         }))
     }
 

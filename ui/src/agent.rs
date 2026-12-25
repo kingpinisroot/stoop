@@ -1,4 +1,4 @@
-//! Starts the agent (`stoop --json`) for a task and reads its messages.
+//! Starts the agent (`stoop --json`), gives it a task and reads its messages.
 
 use std::{
     env,
@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
-    sync::watch,
+    process::{Child, Command},
+    sync::{oneshot, watch},
     time::{Instant, sleep_until},
 };
 
@@ -108,28 +108,58 @@ impl Handle {
     }
 }
 
-/// The stream always ends with exactly one [`Event::End`].
-pub fn start(job: Job) -> (Handle, impl Stream<Item = Event> + Send + 'static) {
-    let (wish, wishes) = watch::channel(Wish::Run);
-    let stream = iced::stream::channel(64, async move |mut out: Sender<Event>| {
-        let end = run(job, wishes, &mut out).await.unwrap_or_else(|text| Event::End { result: Outcome::Error, text });
-        let _ = out.send(end).await;
-    });
-    (Handle(wish), stream)
+/// An agent without a task. It only loads its code and does not touch the daemon or the desktop.
+/// If this is dropped, its process ends.
+#[derive(Debug)]
+pub struct Waiting {
+    pub job: Job,
+    give: oneshot::Sender<Job>,
+    handle: Handle,
 }
 
-async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event>) -> Result<Event, String> {
+impl Waiting {
+    /// From here on the agent works.
+    pub fn begin(self) -> Handle {
+        let _ = self.give.send(self.job);
+        self.handle
+    }
+}
+
+/// The process starts with the stream, the task only follows with [`Waiting::begin`]. After that the stream
+/// always ends with exactly one [`Event::End`]. Without a task it ends without any event.
+pub fn prepare(job: Job) -> (Waiting, impl Stream<Item = Event> + Send + 'static) {
+    let (wish, wishes) = watch::channel(Wish::Run);
+    let (give, task) = oneshot::channel();
+    let turbo = job.turbo;
+    let stream = iced::stream::channel(64, async move |mut out: Sender<Event>| {
+        let child = spawn(turbo);
+        let Ok(job) = task.await else {
+            if let Ok(mut child) = child {
+                let _ = child.kill().await;
+            }
+            return;
+        };
+        let end = match child {
+            Ok(child) => run(child, job, wishes, &mut out).await,
+            Err(why) => Err(why),
+        };
+        let _ = out.send(end.unwrap_or_else(|text| Event::End { result: Outcome::Error, text })).await;
+    });
+    (Waiting { job, give, handle: Handle(wish) }, stream)
+}
+
+fn spawn(turbo: bool) -> Result<Child, String> {
     let (program, args) = command();
     let mut command = Command::new(&program);
     if env::var_os("NODE_COMPILE_CACHE").is_none_or(|folder| folder.is_empty()) {
         // Node keeps the compiled code there, so the next start is faster.
         command.env("NODE_COMPILE_CACHE", settings::folder("XDG_CACHE_HOME", ".cache").join("node-compile"));
     }
-    let mut child = command
+    command
         .args(args)
         .arg("--json")
         // Even the empty value takes precedence over a line in `.env`.
-        .env("STOOP_PROFILE", if job.turbo { settings::TURBO } else { "" })
+        .env("STOOP_PROFILE", if turbo { settings::TURBO } else { "" })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -140,7 +170,10 @@ async fn run(job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event
                 format!("{} is missing. Install Node.js 24 and run: npm install -g stoop-cli", program.display())
             }
             _ => format!("The agent does not start: {e}"),
-        })?;
+        })
+}
+
+async fn run(mut child: Child, job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event>) -> Result<Event, String> {
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
     let mut errors = child.stderr.take().expect("stderr is piped");
@@ -238,6 +271,7 @@ mod tests {
     /// One test for everything, because `STOOP_AGENT` applies to the whole process.
     #[tokio::test]
     async fn runs_cancels_and_kills_a_process() {
+        let job = || Job { task: "Test".into(), access: Access::Full, previous: None, turbo: true };
         let folder = env::temp_dir().join(format!("stoop-ui-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let run = async |script: &str, stop: fn(&Handle)| {
@@ -245,7 +279,8 @@ mod tests {
             std::fs::write(&file, script).unwrap();
             // SAFETY: No other test in this file reads or writes the environment.
             unsafe { env::set_var("STOOP_AGENT", format!("sh {}", file.display())) };
-            let (handle, events) = start(Job { task: "Test".into(), access: Access::Full, previous: None, turbo: false });
+            let (waiting, events) = prepare(job());
+            let handle = waiting.begin();
             let mut events = Box::pin(events);
             let mut seen = Vec::new();
             let start = std::time::Instant::now();
@@ -294,6 +329,46 @@ mod tests {
         assert_eq!((seen.last(), took < GRACE * 2), (Some(&end(Outcome::Cancelled, "Cancelled.")), true));
         let (_, took) = run(&deaf, Handle::kill).await;
         assert!(took < GRACE, "{took:?}");
+
+        // It loads before it has a task, with the right profile and a place for the compiled code.
+        let (file, loaded) = (folder.join("agent.sh"), folder.join("loaded"));
+        let script = r#"echo "$$ $STOOP_PROFILE ${NODE_COMPILE_CACHE:-none}" > LOADED.new; mv LOADED.new LOADED
+            read -r job; case "$job" in *'"task":"Test"'*) echo '{"type":"end","result":"done","text":"ok"}';; esac"#;
+        std::fs::write(&file, script.replace("LOADED", &loaded.display().to_string())).unwrap();
+        let until = async |reached: &dyn Fn() -> bool| {
+            for _ in 0..1000 {
+                if reached() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("waited for too long");
+        };
+        let load = async || {
+            let _ = std::fs::remove_file(&loaded);
+            let (waiting, events) = prepare(job());
+            let events = tokio::spawn(events.collect::<Vec<_>>());
+            until(&|| loaded.exists()).await;
+            let said = std::fs::read_to_string(&loaded).unwrap();
+            let words: Vec<_> = said.split_whitespace().map(str::to_owned).collect();
+            assert!(words[1] == settings::TURBO && words[2] != "none", "{said}");
+            let process = PathBuf::from(format!("/proc/{}", words[0]));
+            assert!(process.exists() && !events.is_finished());
+            (waiting, events, process)
+        };
+        let (waiting, events, process) = load().await;
+        waiting.begin();
+        assert_eq!(events.await.unwrap(), [end(Outcome::Done, "ok")]);
+        until(&|| !process.exists()).await;
+        // Without a task it says nothing and leaves nothing behind.
+        let (waiting, events, process) = load().await;
+        drop(waiting);
+        assert_eq!(events.await.unwrap(), []);
+        assert!(!process.exists());
+        // The same if the whole program lets go of it.
+        let (_waiting, events, process) = load().await;
+        events.abort();
+        until(&|| !process.exists()).await;
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

@@ -114,6 +114,12 @@ pub struct Run {
     handle: agent::Handle,
 }
 
+/// A task whose agent is already loading. If it is dropped, the agent ends.
+struct Next {
+    id: u64,
+    agent: agent::Waiting,
+}
+
 /// Missing speech models: prompt and progress
 pub struct Offer {
     pub models: Vec<&'static Model>,
@@ -165,7 +171,7 @@ pub struct App {
     unlockable: Instant,
     /// A cancel is in flight. The next task waits until it is confirmed.
     cancelling: bool,
-    pending: Option<Job>,
+    pending: Option<Next>,
     /// Another program is controlling the desktop right now.
     pub foreign: bool,
     previous: Option<(String, String, Instant)>,
@@ -360,8 +366,8 @@ impl App {
             Message::Agent(..) => {}
             Message::Cancelled => {
                 self.cancelling = false;
-                if let Some(job) = self.pending.take() {
-                    return self.launch(job);
+                if let Some(next) = self.pending.take() {
+                    return self.launch(next);
                 }
             }
             Message::KillDone(took) => {
@@ -619,31 +625,33 @@ impl App {
         let previous =
             self.previous.as_ref().filter(|(.., at)| at.elapsed() < CONTEXT).map(|(task, outcome, _)| (task.clone(), outcome.clone()));
         self.line(Kind::Task, &task);
-        let job = Job { task, access: self.access, previous, turbo: self.turbo };
+        self.runs += 1;
+        let id = self.runs;
+        let (agent, events) = agent::prepare(Job { task, access: self.access, previous, turbo: self.turbo });
+        let events = Task::run(events, move |event| Message::Agent(id, event));
+        let next = Next { id, agent };
         if self.cancelling {
-            self.pending = Some(job);
-            return cancel;
+            // The agent loads in the meantime. It gets its task when the daemon has closed the old session.
+            self.pending = Some(next);
+            return Task::batch([cancel, events]);
         }
-        self.launch(job)
+        Task::batch([self.launch(next), events])
     }
 
-    fn launch(&mut self, job: Job) -> Task<Message> {
+    fn launch(&mut self, Next { id, agent }: Next) -> Task<Message> {
         if self.is_down() || self.stoopd.is_none() {
             return Task::none();
         }
-        self.runs += 1;
         // Otherwise the old notification would be in the agent's screenshot.
         self.notify("", "");
-        let (id, task) = (self.runs, job.task.clone());
-        let (handle, events) = agent::start(job);
-        self.run = Some(Run { id, task, phase: Phase::Thinking, resting: false, handle });
-        let events = Task::run(events, move |event| Message::Agent(id, event));
+        let task = agent.job.task.clone();
+        self.run = Some(Run { id, task, phase: Phase::Thinking, resting: false, handle: agent.begin() });
         if !self.focused {
-            return events;
+            return Task::none();
         }
         // Then GNOME gives focus to the window below. That is where the agent wants to type.
         self.hidden = true;
-        Task::batch([window::latest().and_then(|id| window::minimize(id, true)), events])
+        window::latest().and_then(|id| window::minimize(id, true))
     }
 
     fn pause(&mut self, on: bool) {
@@ -1258,6 +1266,34 @@ mod tests {
         let _ = app.update(Message::Cancelled);
         assert!(app.run.is_none() && app.pending.is_none() && app.busy == Busy::No);
         assert_eq!(daemon.method(), "safety.cancel");
+    }
+
+    #[test]
+    fn an_agent_that_is_still_loading_never_outlives_its_task() {
+        type End = fn(&mut App);
+        let ends: [(&str, End); 5] = [
+            ("kill", |app| drop(app.update(Message::Kill))),
+            ("killed elsewhere", |app| drop(app.update(Message::Changed(Ok(Status { state: "killed".into(), killed_by: None }))))),
+            ("cancel", |app| drop(app.update(Message::Cancel))),
+            ("connection lost", |app| drop(app.update(Message::Changed(Err("gone".into()))))),
+            ("another task", |app| say(app, "open the editor")),
+        ];
+        for (name, end) in ends {
+            let (mut app, _daemon) = app();
+            start(&mut app, "Open the calculator");
+            say(&mut app, "open Firefox");
+            let waiting = app.pending.as_ref().unwrap().id;
+            // Until the daemon is ready, the rights of the task cannot change anymore.
+            let _ = app.update(Message::Access(Access::Full));
+            let _ = app.update(Message::Turbo(true));
+            let job = &app.pending.as_ref().unwrap().agent.job;
+            assert!(app.access == Access::Safe && job.access == Access::Safe && !app.turbo && !job.turbo);
+            end(&mut app);
+            assert!(app.pending.as_ref().is_none_or(|next| next.id > waiting), "{name}");
+            let _ = app.update(Message::Cancelled);
+            assert!(app.run.as_ref().is_none_or(|run| run.id > waiting && run.task == "open the editor"), "{name}");
+            assert_eq!(app.run.is_some(), name == "another task");
+        }
     }
 
     #[test]

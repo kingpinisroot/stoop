@@ -77,6 +77,33 @@ test("führt Schritte aus und schickt nur die zwei neuesten Bilder", async (t) =
   assert.deepEqual(log.map(({ step, actions }) => [step, actions.length]), [[1, 2], [2, 1], [3, 0]]);
 });
 
+test("STOOP_PICTURES ändert die Zahl der Bilder, Unbrauchbares nicht", async (t) => {
+  const old = process.env.STOOP_PICTURES;
+  t.after(() => (old === undefined ? delete process.env.STOOP_PICTURES : (process.env.STOOP_PICTURES = old)));
+  for (const [value, most] of [[undefined, 2], ["", 2], ["0", 2], ["-3", 2], ["2.5", 2], ["viele", 2], ["1", 1], [" 3 ", 3], ["99", 10]] as const) {
+    if (value === undefined) delete process.env.STOOP_PICTURES;
+    else process.env.STOOP_PICTURES = value;
+    const model = script(...Array.from({ length: 12 }, (_, i) => reply(`${i}`, ["key", { keys: `F${i + 1}`, critical: false }])), reply("fertig"));
+    assert.equal((await start(await daemon(t), model).outcome).done, true);
+    const pictures = model.seen.map((turns) => turns.flatMap((turn) => ("image" in turn ? [turn.image!.data] : [])));
+    assert.deepEqual(pictures.map((shown) => shown.length), pictures.map((_, i) => Math.min(i + 1, most)), `${value}`);
+    assert.equal(pictures.at(-1)!.at(-1), "Bild13");
+  }
+});
+
+test("verbindet sich vor dem Start der Sitzung mit dem Anbieter und trennt sich immer", async (t) => {
+  const order: string[] = [];
+  const open = (next: Provider["next"]): Provider => ({ next, preconnect: () => order.push("preconnect"), close: () => order.push("close") });
+  const handlers = { "session.start": () => (order.push("start"), {}), "session.stop": () => (order.push("stop"), {}) };
+  await start(await daemon(t, handlers), { seen: [], provider: open(async () => reply("fertig")) }).outcome;
+  assert.deepEqual(order.splice(0), ["preconnect", "start", "close", "stop"]);
+  await assert.rejects(start(await daemon(t, handlers), { seen: [], provider: open(() => Promise.reject(new Error("weg"))) }).outcome, /weg/);
+  assert.deepEqual(order.splice(0), ["preconnect", "start", "close", "stop"]);
+  // A session that did not start may belong to someone else, so it is not stopped.
+  await assert.rejects(start(await daemon(t, { ...handlers, "session.start": () => fail(-32007) }), { seen: [], provider: open(async () => reply("")) }).outcome);
+  assert.deepEqual(order, ["preconnect", "close"]);
+});
+
 test("nach einem Fehler bleibt der Rest der Antwort liegen", async (t) => {
   let n = 0;
   const fake = await daemon(t, { "input.pointer": () => (++n === 2 ? fail(-32602, "außerhalb") : {}) });
