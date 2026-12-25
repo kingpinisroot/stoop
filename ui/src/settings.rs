@@ -77,12 +77,13 @@ pub fn folder(variable: &str, default: &str) -> PathBuf {
     base.unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(default)).join("stoop")
 }
 
+/// The file with the keys. Tests get a path that can neither be read nor written, they must never see the real one.
+pub fn env_file() -> PathBuf {
+    if cfg!(test) { "/dev/null/stoop/.env".into() } else { folder("XDG_CONFIG_HOME", ".config").join(".env") }
+}
+
 /// Value from the environment or from `~/.config/stoop/.env`, as with the agent.
 pub fn secret(name: &str) -> Option<String> {
-    let value = env::var(name).ok().or_else(|| {
-        let file = fs::read_to_string(folder("XDG_CONFIG_HOME", ".config").join(".env")).ok()?;
-        let line = file.lines().find_map(|line| line.trim().strip_prefix(name)?.trim_start().strip_prefix('='))?;
-        Some(line.trim().trim_matches(['"', '\'']).to_owned())
-    });
+    let value = env::var(name).ok().or_else(|| crate::env::value(&crate::env::read(&env_file()).ok()?, name));
     value.filter(|value| !value.is_empty())
 }

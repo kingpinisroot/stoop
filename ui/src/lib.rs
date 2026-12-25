@@ -5,10 +5,12 @@
 
 pub mod agent;
 pub mod app;
+pub mod env;
 pub mod floating;
 pub mod launcher;
 pub mod models;
 pub mod orb;
+pub mod providers;
 pub mod settings;
 pub mod shortcut;
 pub mod stoopd;

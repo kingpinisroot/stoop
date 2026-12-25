@@ -7,8 +7,9 @@ use iced::{
 
 use crate::{
     agent::Access,
-    app::{App, Kind, Message, Offer},
+    app::{App, Kind, Message, Offer, Tab},
     orb::{Icon, tone},
+    providers::{Field, Key, Provider, Typed},
     settings::Language,
     theme::{self, ACCENT, AMBER, BASE, BOLD, DANGER, DANGER_TEXT, GREEN, HOVER, MUTED, RAISED, SURFACE, TEXT},
     voice::stt::Place,
@@ -19,7 +20,22 @@ const SMALL: f32 = 13.0;
 type View<'a> = Element<'a, Message>;
 
 pub fn view(app: &App) -> View<'_> {
-    let body = column![
+    let tab = match app.tab {
+        Tab::Control => control(app),
+        Tab::Providers => providers(app),
+    };
+    let sides = Padding { top: 0.0, right: 20.0, bottom: 0.0, left: 20.0 };
+    // The kill switch hangs on the bottom edge, so no tab can move it.
+    let page = column![
+        header(app),
+        container(tab).height(Length::Fill).padding(sides).clip(true),
+        container(kill(app)).padding(sides.top(12).bottom(20))
+    ];
+    container(page).width(Length::Fill).height(Length::Fill).style(theme::window).into()
+}
+
+fn control(app: &App) -> View<'_> {
+    column![
         app.orb.view(app.is_talkable().then_some(Message::Talk(true)), 164.0, false),
         state(app),
         Space::new().height(14),
@@ -33,19 +49,24 @@ pub fn view(app: &App) -> View<'_> {
         },
         Space::new().height(12),
         command(app),
-        Space::new().height(12),
-        kill(app),
-    ];
-    let page = column![header(), container(body).padding(Padding { top: 0.0, right: 20.0, bottom: 20.0, left: 20.0 })];
-    container(page).width(Length::Fill).height(Length::Fill).style(theme::window).into()
+    ]
+    .into()
 }
 
-fn header<'a>() -> View<'a> {
+fn header(app: &App) -> View<'_> {
+    let tab = |label, tab| {
+        let (normal, color) = if app.tab == tab { (HOVER, TEXT) } else { (Color::TRANSPARENT, MUTED) };
+        let label = text(label).size(SMALL).font(BOLD);
+        button(label).padding([6, 12]).style(theme::fill(normal, RAISED, color, 8.0)).on_press(Message::Tab(tab))
+    };
     let small = |icon: Icon, message| {
         button(icon.view(16.0, MUTED)).padding(8).style(theme::fill(Color::TRANSPARENT, RAISED, MUTED, 8.0)).on_press(message)
     };
     let bar = row![
         text("stoop").size(14).font(BOLD),
+        Space::new().width(Length::Fill),
+        tab("Control", Tab::Control),
+        tab("Providers", Tab::Providers),
         Space::new().width(Length::Fill),
         small(Icon::Minimize, Message::Minimize),
         small(Icon::Close, Message::Close)
@@ -63,16 +84,20 @@ fn state(app: &App) -> View<'_> {
     column![title, hint].spacing(4).align_x(Alignment::Center).width(Length::Fill).into()
 }
 
+/// One of several choices next to each other
+fn choice<'a>(label: &'a str, active: bool, on: Color, tint: Color, message: Option<Message>) -> View<'a> {
+    let (normal, hovered, color) = if active { (tint, tint, on) } else { (Color::TRANSPARENT, RAISED, MUTED) };
+    button(text(label).size(14).font(BOLD).center().width(Length::Fill))
+        .width(Length::Fill)
+        .padding(9)
+        .style(theme::fill(normal, hovered, color, 9.0))
+        .on_press_maybe(message)
+        .into()
+}
+
 fn mode(app: &App) -> View<'_> {
-    let choice = |label, access, on: Color, tint: Color| {
-        let active = app.access == access;
-        let (normal, hovered, color) = if active { (tint, tint, on) } else { (Color::TRANSPARENT, RAISED, MUTED) };
-        button(text(label).size(14).font(BOLD).center().width(Length::Fill))
-            .width(Length::Fill)
-            .padding(9)
-            .style(theme::fill(normal, hovered, color, 9.0))
-            .on_press_maybe((!app.is_locked()).then_some(Message::Access(access)))
-    };
+    let choice =
+        |label, access, on, tint| choice(label, app.access == access, on, tint, (!app.is_locked()).then_some(Message::Access(access)));
     let switch = container(
         row![choice("Safe", Access::Safe, TEXT, HOVER), choice("Full Access", Access::Full, AMBER, AMBER.scale_alpha(0.18))].spacing(4),
     )
@@ -230,6 +255,72 @@ fn command(app: &App) -> View<'_> {
     row![field, pause, send].spacing(8).align_y(Alignment::Center).into()
 }
 
+const DISCLAIMER: &str = "Benchmarked with DeepSeek and Gemini 3.5 Flash-Lite only. \
+                          Custom OpenAI-compatible providers are unverified for click accuracy and speed.";
+
+/// Everything here is locked while an agent runs. Otherwise it could send your screen to another server.
+fn providers(app: &App) -> View<'_> {
+    let (form, free) = (&app.providers, !app.is_locked());
+    let choices = Provider::ALL
+        .map(|provider| choice(provider.name(), form.chosen == provider, TEXT, HOVER, free.then_some(Message::Provider(provider))));
+    let title = |label| text(label).size(14).font(BOLD);
+    let field = |field: Field, hint| {
+        text_input(hint, form.typed(field))
+            .secure(field.is_secret())
+            .on_input_maybe(free.then_some(move |typed| Message::Field(field, Typed(typed))))
+            .on_submit(Message::Save)
+            .size(SMALL)
+            .padding([8, 12])
+            .style(theme::field)
+    };
+    let key = |label, name: Field| {
+        let is_saved = form.key(name) == Key::Saved;
+        let state = if form.key(name) == Key::Missing { badge("Not set", MUTED) } else { badge("Set", GREEN) };
+        let clear = is_saved.then(|| {
+            button(text("Clear").size(12).font(BOLD))
+                .padding([4, 8])
+                .style(theme::fill(Color::TRANSPARENT, HOVER, DANGER_TEXT, 7.0))
+                .on_press_maybe(free.then_some(Message::Clear(name)))
+        });
+        // The same height with and without the button
+        let head = row![label, Space::new().width(Length::Fill), clear, state].spacing(6).height(24).align_y(Alignment::Center);
+        column![head, field(name, if is_saved { "Saved — type to replace" } else { "API key" })].spacing(6)
+    };
+    let small = |label| text(label).size(12).color(MUTED);
+    let card = |content| container(content).padding(12).width(Length::Fill).style(theme::card);
+    let custom = column![
+        title("Custom (OpenAI-compatible)"),
+        row![small("Base URL").width(64), field(Field::Url, "http://localhost:11434/v1")].align_y(Alignment::Center),
+        row![small("Model").width(64), field(Field::Model, "Name of the model")].align_y(Alignment::Center),
+        key(small("API Key (optional)"), Field::Key),
+        small(DISCLAIMER),
+    ];
+    let list = column![
+        small("Active provider"),
+        container(row(choices).spacing(4)).padding(4).style(theme::card),
+        card(key(title("DeepSeek"), Field::DeepSeek)),
+        card(key(title("Gemini"), Field::Gemini)),
+        card(custom.spacing(8)),
+    ];
+    let list = scrollable(list.spacing(8).padding(Padding::ZERO.top(8)))
+        .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+        .height(Length::Fill)
+        .style(theme::scroll);
+    let (said, color) = match &form.feedback {
+        _ if app.is_down() => ("Locked by the kill switch", MUTED),
+        _ if !free => ("Locked while an agent is running", MUTED),
+        Some(Ok(done)) => (done.as_str(), GREEN),
+        Some(Err(why)) => (why.as_str(), DANGER_TEXT),
+        None => ("Stored in ~/.config/stoop/.env, only for you", MUTED),
+    };
+    let save = button(text("Save").size(14).font(BOLD))
+        .padding([10, 22])
+        .style(theme::fill(ACCENT, TEXT, BASE, 10.0))
+        .on_press_maybe(free.then_some(Message::Save));
+    let said = container(text(said).size(12).color(color)).height(32).align_y(Alignment::Center).width(Length::Fill).clip(true);
+    column![list, row![said, save].spacing(12).align_y(Alignment::Center)].spacing(12).into()
+}
+
 /// Always stays in the same place so you can find it blindly.
 fn kill(app: &App) -> View<'_> {
     let big = |icon: Icon, label, normal: Color, hovered: Color, color: Color| {
@@ -241,4 +332,105 @@ fn kill(app: &App) -> View<'_> {
         return big(Icon::Lock, label, RAISED, hovered, color).on_press(Message::Unlock).into();
     }
     big(Icon::Stop, "Stop everything", DANGER, Color::from_rgb8(0xB5, 0x2B, 0x31), Color::WHITE).on_press(Message::Kill).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::{Rectangle, Settings};
+    use iced_test::{Simulator, selector::Candidate};
+
+    use super::*;
+    use crate::app::{
+        HEIGHT, WIDTH,
+        tests::{app_with, start},
+    };
+
+    const KEYS: &str = "DEEPSEEK_API_KEY=sk-secret\nSTOOP_CUSTOM_KEY=k-secret\n";
+
+    fn window(app: &App) -> Simulator<'_, Message> {
+        Simulator::with_size(Settings { default_font: theme::FONT, ..Settings::default() }, [WIDTH, HEIGHT], view(app))
+    }
+
+    fn place(app: &App, label: &str) -> Rectangle {
+        window(app).find(label).unwrap_or_else(|e| panic!("{label}: {e}")).bounds()
+    }
+
+    #[test]
+    fn the_kill_switch_never_moves() {
+        let (mut app, _daemon, _folder) = app_with(KEYS);
+        for down in [false, true] {
+            let label = if down { "Locked" } else { "Stop everything" };
+            let both = [Tab::Control, Tab::Providers].map(|tab| {
+                let _ = app.update(Message::Tab(tab));
+                place(&app, label)
+            });
+            assert_eq!(both[0], both[1]);
+            assert!(both[0].y + both[0].height < HEIGHT - 20.0);
+            let mut window = window(&app);
+            window.click(label).unwrap();
+            assert!(window.into_messages().any(|message| matches!(message, Message::Kill | Message::Unlock)));
+            let _ = app.update(Message::Kill);
+        }
+    }
+
+    #[test]
+    fn everything_above_the_kill_switch_fits() {
+        let (mut app, _daemon, _folder) = app_with(KEYS);
+        let kill = place(&app, "Stop everything").y - 14.0;
+        let save = place(&app, "Save");
+        // Everything in the tab is there without scrolling, and with it the warning about other providers.
+        let last = place(&app, DISCLAIMER);
+        assert!(last.y + last.height + 12.0 < save.y - 12.0, "{last:?} {save:?}");
+        assert!(save.y + save.height + 10.0 < kill, "{save:?} {kill}");
+        let _ = app.update(Message::Tab(Tab::Control));
+        let field = window(&app).find(|part: Candidate<'_>| matches!(part, Candidate::TextInput { .. }).then(|| part.bounds())).unwrap();
+        assert!(field.y + field.height < kill, "{field:?} {kill}");
+    }
+
+    #[test]
+    fn the_tab_does_nothing_while_an_agent_runs() {
+        let clicks = |app: &App| {
+            let mut window = window(app);
+            for label in ["Gemini", "Custom", "Clear", "Save"] {
+                window.click(label).unwrap();
+            }
+            window.into_messages().filter(|message| !matches!(message, Message::Release)).count()
+        };
+        let (mut app, _daemon, _folder) = app_with(KEYS);
+        assert_eq!(clicks(&app), 4);
+        start(&mut app, "Open the calculator");
+        assert_eq!(clicks(&app), 0);
+        assert!(window(&app).find("Locked while an agent is running").is_ok());
+    }
+
+    #[test]
+    fn the_window_says_that_there_is_a_key_and_never_which() {
+        let (app, _daemon, _folder) = app_with(KEYS);
+        let mut window = window(&app);
+        for text in ["Set", "Not set", "Clear", DISCLAIMER] {
+            assert!(window.find(text).is_ok(), "{text}");
+        }
+        for text in ["sk-secret", "k-secret"] {
+            assert!(window.find(text).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "writes pictures of the window into the folder STOOP_PICTURES_OF_UI"]
+    fn pictures() {
+        let folder = std::path::PathBuf::from(std::env::var("STOOP_PICTURES_OF_UI").unwrap());
+        let (mut app, _daemon, _folder) = app_with(KEYS);
+        let shoot =
+            |app: &App, name: &str| assert!(window(app).snapshot(&theme::theme()).unwrap().matches_image(folder.join(name)).unwrap());
+        shoot(&app, "providers");
+        let _ = app.update(Message::Provider(Provider::Custom));
+        let _ = app.update(Message::Field(Field::Gemini, Typed("typed-secret".into())));
+        let _ = app.update(Message::Save);
+        shoot(&app, "invalid");
+        let _ = app.update(Message::Tab(Tab::Control));
+        shoot(&app, "control");
+        start(&mut app, "Open the calculator");
+        let _ = app.update(Message::Tab(Tab::Providers));
+        shoot(&app, "locked");
+    }
 }

@@ -32,3 +32,7 @@ transcribe-cpp = { version = "0.6", default-features = false, optional = true }
 unicode-segmentation = "1"
 ureq = "3"
 x11rb = { version = "0.13", features = ["cursor", "randr", "shape"] }
+
+[dev-dependencies]
+# Lays out and clicks the window without a display.
+iced_test = "0.14"

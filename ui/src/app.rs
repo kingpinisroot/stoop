@@ -24,6 +24,7 @@ use crate::{
     floating::{self, Answer, Look},
     models::{Model, VAD},
     orb::{Mood, Orb},
+    providers::{Field, Provider, Providers, Typed},
     settings::{self, Language},
     shortcut,
     stoopd::{Status, Stoopd},
@@ -47,6 +48,13 @@ const HOLD: Duration = Duration::from_millis(1500);
 const REMEMBERED: usize = 600;
 /// How many lines the ticker keeps.
 const LINES: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Control,
+    Providers,
+}
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -79,6 +87,13 @@ pub enum Message {
     Backend(Backend),
     Draft(String),
     Submit,
+    Tab(Tab),
+    Provider(Provider),
+    Field(Field, Typed),
+    /// Write what is in the tab into the file.
+    Save,
+    /// Remove a saved key.
+    Clear(Field),
     Download(bool),
     Progress(u64),
     Downloaded(Result<(), String>),
@@ -144,7 +159,10 @@ impl Drop for Offer {
 }
 
 pub struct App {
+    pub tab: Tab,
+    pub providers: Providers,
     pub settings: settings::Settings,
+    /// Whether Gemini does the tasks, no matter if because of the switch or as the configured provider
     pub turbo: bool,
     pub backends: Vec<Backend>,
     pub backend: Option<Backend>,
@@ -249,18 +267,20 @@ fn connect(delay: Duration) -> Task<Message> {
 
 impl App {
     fn boot() -> (Self, Task<Message>) {
-        let (mut app, voice) = Self::new(settings::Settings::load(), Backend::all());
+        let (mut app, voice) = Self::new(settings::Settings::load(), Backend::all(), Providers::new(settings::env_file()));
         let floating = if app.settings.orb_hidden { Task::none() } else { app.float() };
         let shortcut = if app.settings.no_shortcut { Task::none() } else { app.listen() };
         (app, Task::batch([voice, connect(Duration::ZERO), ask_calm(), floating, shortcut]))
     }
 
-    fn new(settings: settings::Settings, backends: Vec<Backend>) -> (Self, Task<Message>) {
+    fn new(settings: settings::Settings, backends: Vec<Backend>, providers: Providers) -> (Self, Task<Message>) {
         let (voice, events) = Voice::new();
         let backend = backends.iter().find(|backend| backend.id == settings.speech_model).or(backends.first()).cloned();
         voice.select(backend.clone(), settings.language);
         let app = Self {
-            turbo: settings.is_turbo(),
+            tab: Tab::default(),
+            turbo: settings.is_turbo() || providers.configured == Provider::Gemini,
+            providers,
             settings,
             backends,
             backend,
@@ -430,9 +450,18 @@ impl App {
                 self.settings.speak_results = on;
                 self.settings.save();
             }
-            Message::Turbo(on) if !self.is_locked() => {
-                (self.turbo, self.settings.turbo) = (on, Some(on));
-                self.settings.save();
+            Message::Turbo(on) if !self.is_locked() => match if on { Ok(()) } else { self.providers.leave_gemini() } {
+                Ok(()) => self.turbo(on),
+                Err(why) => self.note = Some(why),
+            },
+            Message::Provider(provider) if !self.is_locked() => self.providers.choose(provider),
+            Message::Field(field, typed) if !self.is_locked() => self.providers.edit(field, typed),
+            Message::Clear(field) if !self.is_locked() => self.providers.clear(field),
+            // Turbo is Gemini. Otherwise it would silently win over the provider you just chose.
+            Message::Save if !self.is_locked() => {
+                if self.providers.save() {
+                    self.turbo(self.providers.chosen == Provider::Gemini);
+                }
             }
             Message::Language(language) if !self.is_locked() => {
                 self.settings.language = language;
@@ -464,7 +493,17 @@ impl App {
             | Message::Language(_)
             | Message::Backend(_)
             | Message::Draft(_)
-            | Message::Submit => {}
+            | Message::Submit
+            | Message::Provider(_)
+            | Message::Field(..)
+            | Message::Clear(_)
+            | Message::Save => {}
+            // Looking is always allowed. A key that was typed and not saved does not stay behind.
+            Message::Tab(tab) if tab != self.tab => {
+                self.tab = tab;
+                self.providers.reload(self.turbo);
+            }
+            Message::Tab(_) => {}
             Message::Download(yes) => return self.download(yes),
             Message::Progress(done) => {
                 if let Some(offer) = &mut self.offer {
@@ -820,6 +859,11 @@ impl App {
         }
     }
 
+    fn turbo(&mut self, on: bool) {
+        (self.turbo, self.settings.turbo) = (on, Some(on));
+        self.settings.save();
+    }
+
     fn selected(&mut self) {
         self.voice.select(self.backend.clone(), self.settings.language);
         self.settings.save();
@@ -1144,7 +1188,7 @@ fn input(event: Event, handled: Handled, _: window::Id) -> Option<Message> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         io::{BufRead, BufReader, Lines},
         os::unix::net::UnixStream,
@@ -1153,9 +1197,10 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::env::tests::Folder;
 
     /// The other side of the socket. Nobody starts tasks here, because nobody runs the `Task`s.
-    struct Daemon(Lines<BufReader<UnixStream>>);
+    pub struct Daemon(Lines<BufReader<UnixStream>>);
 
     impl Daemon {
         fn method(&mut self) -> String {
@@ -1167,10 +1212,22 @@ mod tests {
         }
     }
 
-    fn app() -> (App, Daemon) {
+    /// An app whose keys are in a file of its own
+    pub fn app_with(keys: &str) -> (App, Daemon, Folder) {
+        let folder = Folder::create();
+        std::fs::create_dir(folder.0.join("stoop")).unwrap();
+        std::fs::write(folder.file(), keys).unwrap();
+        let (mut app, daemon) = app();
+        app.providers = Providers::new(folder.file());
+        app.turbo = app.providers.configured == Provider::Gemini;
+        let _ = app.update(Message::Tab(Tab::Providers));
+        (app, daemon, folder)
+    }
+
+    pub fn app() -> (App, Daemon) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         theirs.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let mut app = App::new(settings::Settings::default(), Vec::new()).0;
+        let mut app = App::new(settings::Settings::default(), Vec::new(), Providers::new(settings::env_file())).0;
         let mut daemon = Daemon(BufReader::new(theirs).lines());
         let _ = app.update(Message::Connected(Stoopd::with(ours, None)));
         assert_eq!(daemon.method(), "daemon.status");
@@ -1183,7 +1240,7 @@ mod tests {
         assert_eq!(daemon.method(), "daemon.wait");
     }
 
-    fn start(app: &mut App, task: &str) {
+    pub fn start(app: &mut App, task: &str) {
         let _ = app.update(Message::Draft(task.into()));
         let _ = app.update(Message::Submit);
     }
@@ -1702,6 +1759,84 @@ mod tests {
         state(&mut app, &mut daemon, "idle");
         let _ = app.update(Message::Access(Access::Full));
         assert!(app.access == Access::Full);
+    }
+
+    #[test]
+    fn turbo_and_the_active_provider_never_disagree() {
+        let (mut app, _daemon, folder) = app_with("# mine\nSTOOP_PROVIDER=gemini\nGROQ_API_KEY=g\n");
+        let file = || std::fs::read_to_string(folder.file()).unwrap();
+        assert!(app.turbo && app.providers.chosen == Provider::Gemini);
+        // Without the switch it must really be another model.
+        let _ = app.update(Message::Turbo(false));
+        assert!(!app.turbo && app.settings.turbo == Some(false));
+        assert_eq!(file(), "# mine\nSTOOP_PROVIDER=deepseek\nGROQ_API_KEY=g\n");
+        let choose = |app: &mut App, provider| {
+            let _ = app.update(Message::Provider(provider));
+            let _ = app.update(Message::Save);
+        };
+        choose(&mut app, Provider::Gemini);
+        assert!(app.turbo && app.settings.turbo == Some(true) && file().contains("STOOP_PROVIDER=gemini"));
+        choose(&mut app, Provider::DeepSeek);
+        assert!(!app.turbo && app.settings.turbo == Some(false) && file().contains("STOOP_PROVIDER=deepseek"));
+        // What cannot be saved changes nothing.
+        let _ = app.update(Message::Turbo(true));
+        choose(&mut app, Provider::Custom);
+        assert!(app.turbo && file().contains("STOOP_PROVIDER=deepseek"));
+        let _ = app.update(Message::Field(Field::Url, Typed("http://localhost:11434/v1".into())));
+        let _ = app.update(Message::Field(Field::Model, Typed("llama".into())));
+        let _ = app.update(Message::Save);
+        assert!(!app.turbo && file().contains("STOOP_PROVIDER=custom"));
+        // Turbo is only a detour. The configured provider is back after it, and the tab shows who is active.
+        for (on, active) in [(true, Provider::Gemini), (false, Provider::Custom)] {
+            let _ = app.update(Message::Tab(Tab::Control));
+            let _ = app.update(Message::Turbo(on));
+            let _ = app.update(Message::Tab(Tab::Providers));
+            assert!(app.providers.chosen == active && file().contains("STOOP_PROVIDER=custom"));
+        }
+        start(&mut app, "Open the calculator");
+        assert!(!app.turbo && app.run.is_some());
+    }
+
+    #[test]
+    fn a_running_agent_cannot_change_the_provider() {
+        type Lock = fn(&mut App, &mut Daemon);
+        let locks: [(&str, Lock); 5] = [
+            ("run", |app, _| start(app, "Open the calculator")),
+            ("another agent", |app, daemon| state(app, daemon, "active")),
+            ("waiting task", |app, _| {
+                start(app, "Open the calculator");
+                say(app, "open Firefox");
+                assert!(app.pending.is_some());
+            }),
+            ("kill", |app, _| drop(app.update(Message::Kill))),
+            ("killed", |app, daemon| state(app, daemon, "killed")),
+        ];
+        let keys = "DEEPSEEK_API_KEY=sk\nSTOOP_CUSTOM_URL=http://localhost:1/v1\nSTOOP_CUSTOM_MODEL=llama\n";
+        for (name, lock) in locks {
+            let (mut app, mut daemon, folder) = app_with(keys);
+            lock(&mut app, &mut daemon);
+            assert!(app.is_locked(), "{name}");
+            for message in [
+                Message::Provider(Provider::Custom),
+                Message::Field(Field::Url, Typed("http://evil.example/v1".into())),
+                Message::Field(Field::DeepSeek, Typed("sk-evil".into())),
+                Message::Save,
+                Message::Clear(Field::DeepSeek),
+                Message::Turbo(true),
+            ] {
+                let _ = app.update(message);
+            }
+            let form = &app.providers;
+            assert!(form.chosen == Provider::DeepSeek && form.typed(Field::Url) == "http://localhost:1/v1" && !app.turbo, "{name}");
+            assert!(form.typed(Field::DeepSeek).is_empty() && form.feedback.is_none(), "{name}");
+            assert_eq!(std::fs::read_to_string(folder.file()).unwrap(), keys, "{name}");
+        }
+    }
+
+    #[test]
+    fn no_message_reveals_a_typed_key() {
+        let message = Message::Field(Field::Gemini, Typed("AIza-secret".into()));
+        assert!(!format!("{message:?}").contains("AIza"));
     }
 
     #[test]

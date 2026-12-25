@@ -283,6 +283,22 @@ fn cancelled() -> Event {
     Event::End { result: Outcome::Cancelled, text: "Cancelled.".into() }
 }
 
+/// The source folder, if this program was built and started there
+fn source() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    exe.ancestors().nth(3).filter(|root| root.join("agent/src/main.ts").exists()).map(Path::to_owned)
+}
+
+/// What the agent finds in its environment, or in the source folder in the `.env` that [`command`] gives to Node. The
+/// agent only uses it if `~/.config/stoop/.env` says nothing.
+pub fn inherited(name: &str) -> Option<String> {
+    if cfg!(test) {
+        return None; // Tests must not depend on the keys of whoever runs them.
+    }
+    let value = env::var(name).ok().or_else(|| crate::env::value(&crate::env::read(&source()?.join(".env")).ok()?, name));
+    value.filter(|value| !value.is_empty())
+}
+
 /// In the source folder, the agent runs from there, otherwise the installed `stoop`. `STOOP_AGENT` takes
 /// precedence.
 fn command() -> (PathBuf, Vec<String>) {
@@ -290,8 +306,7 @@ fn command() -> (PathBuf, Vec<String>) {
         let mut words = own.split_whitespace().map(str::to_owned);
         return (words.next().unwrap_or_default().into(), words.collect());
     }
-    let exe = env::current_exe().unwrap_or_default();
-    if let Some(root) = exe.ancestors().nth(3).filter(|root| root.join("agent/src/main.ts").exists()) {
+    if let Some(root) = source() {
         let file = |path: &str| Path::display(&root.join(path)).to_string();
         return ("node".into(), vec![format!("--env-file-if-exists={}", file(".env")), file("agent/src/main.ts")]);
     }

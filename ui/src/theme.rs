@@ -79,6 +79,16 @@ pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
+/// A text field on a card
+pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = input(theme, status);
+    (style.background, style.border.radius) = (RAISED.into(), 9.into());
+    if matches!(status, text_input::Status::Disabled) {
+        (style.value, style.placeholder) = (style.value.scale_alpha(0.45), style.placeholder.scale_alpha(0.45));
+    }
+    style
+}
+
 pub fn picker(_: &Theme, status: pick_list::Status) -> pick_list::Style {
     let background = if matches!(status, pick_list::Status::Active) { RAISED } else { HOVER };
     pick_list::Style { text_color: TEXT, placeholder_color: MUTED, handle_color: MUTED, background: background.into(), border: rounded(8) }

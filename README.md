@@ -33,7 +33,7 @@ It runs without root and without a GNOME Shell extension. Everything goes throug
 
 - **`stoopd`** sees, clicks, types, asks and stops. It knows nothing about models.
 - **`stoop-ui`** is only a client. It never touches your desktop itself, and `stoopd` keeps all its guarantees if the window crashes or closes.
-- **`stoop`** sends screenshots to the model and turns the answers into actions. It has no runtime dependencies. To use another model, write one class with a `next()` method ([`provider.ts`](https://github.com/kingpinisroot/stoop/blob/main/agent/src/provider.ts)), add it to `PROVIDERS` in `providers.ts` and select it with `STOOP_PROVIDER`.
+- **`stoop`** sends screenshots to the model and turns the answers into actions. It has no runtime dependencies. It speaks to DeepSeek, Gemini and any [OpenAI-compatible server](#providers). For anything else, write one class with a `next()` method ([`provider.ts`](https://github.com/kingpinisroot/stoop/blob/main/agent/src/provider.ts)), add it to `PROVIDERS` in `providers.ts` and select it with `STOOP_PROVIDER`.
 
 ## Control center
 
@@ -56,6 +56,16 @@ A small window next to your work and an optional floating orb. Both stop redrawi
 | `Ctrl+K` | kill switch |
 
 The keys work while the window has the focus.
+
+### Providers
+
+The *Providers* tab selects the model provider and stores its key in `~/.config/stoop/.env`, readable only by you. All other lines of that file stay as they are. A saved key is never shown again, you can only replace or clear it. While an agent runs, the whole tab is locked. Changes apply from the next task on.
+
+*Turbo* and *Gemini* are the same thing: choosing DeepSeek or Custom switches Turbo off, and Turbo switches to Gemini for as long as it is on. If Gemini is also the provider in the file, switching Turbo off selects DeepSeek.
+
+**Custom** is any server with an OpenAI-compatible chat API that accepts pictures and tool calls, for example Ollama, vLLM or LM Studio. It needs a base URL such as `http://localhost:11434/v1` and a model, the key is optional. Benchmarked with DeepSeek and Gemini 3.5 Flash-Lite only. Custom OpenAI-compatible providers are unverified for click accuracy and speed.
+
+For the agents of the control center, the providers and keys in this file win over environment variables. For `stoop` in the terminal it is the other way round.
 
 ### Floating orb
 
@@ -200,7 +210,7 @@ Version 0.3 is only on GitHub so far. crates.io and npm still have 0.1.0, withou
 
 With a graphics card, speech recognition is about ten times faster. Install `glslc spirv-headers libvulkan-dev` and add `--features vulkan` to the `cargo install` line of `stoop-ui`. If the window does not draw correctly, start it with `ICED_BACKEND=tiny-skia`.
 
-Add your key to `~/.config/stoop/.env` as `DEEPSEEK_API_KEY=...`:
+Add your key in the *Providers* tab of the control center, or to `~/.config/stoop/.env` as `DEEPSEEK_API_KEY=...`:
 
 ```bash
 mkdir -p ~/.config/stoop && touch ~/.config/stoop/.env && chmod 600 ~/.config/stoop/.env
