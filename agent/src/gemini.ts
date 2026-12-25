@@ -2,6 +2,9 @@
 import { Chat, type Connection } from "./chat.ts";
 import type { Reply, Request, Tool } from "./provider.ts";
 
+const RESULT = "The result for the user, in the language of the task and as short as it can be and still be true. "
+  + "For a question only the answer itself, for example \"6.4 GiB of 16 GiB free\", without how you found it. Say it if something did not work or is missing.";
+
 // Without the requirement to call a tool, the model often only announces what it wants to do, and that would
 // look like the result. With it, it writes no more text. That is why the sentence about the step goes into `note`.
 const DONE: Tool = {
@@ -10,7 +13,7 @@ const DONE: Tool = {
     + "If the task is about all of something, scroll through the whole list first. What you see is often only its beginning.",
   parameters: {
     type: "object", required: ["result"], additionalProperties: false,
-    properties: { result: { type: "string", description: "The result for the user, in the language of the task" } },
+    properties: { result: { type: "string", description: RESULT } },
   },
 };
 const NOTE = {
