@@ -35,6 +35,9 @@ const MAX_FPS: u32 = 30;
 /// If only so few pixels change from one picture to the next, the picture counts as calm.
 /// Otherwise a blinking text cursor alone would hold up every screenshot.
 const CALM_PIXELS: usize = 600;
+/// Even a picture that has been calm for long enough waits this long, unless an input came before: a little more
+/// than one frame, so that what just started to move, like a window that minimizes, is still noticed.
+const GRACE: Duration = Duration::from_millis(40);
 
 pub struct Frame {
     /// Since when nothing notable has moved.
@@ -221,8 +224,9 @@ impl Capture {
     }
 
     /// Newest picture, once nothing has moved for `calm`. The second value says whether that happened
-    /// before `max`. If input came before, something must have changed since then or `react` must have
-    /// passed. Otherwise the picture sometimes still showed the state before the click.
+    /// before `max`. Without input, the time before this call counts too, except for [`GRACE`]. If input came
+    /// before, something must have changed since then or `react` must have passed. Otherwise the picture
+    /// sometimes still showed the state before the click.
     #[cfg(any(feature = "input", test))]
     pub async fn frame(&self, input: Option<Instant>, wait: &Wait) -> Result<(Arc<Frame>, bool), String> {
         self.settle(input, wait, |_| {}).await
@@ -248,7 +252,10 @@ impl Capture {
         let mut likely = Some(likely);
         loop {
             let frame = frames.borrow_and_update().clone().ok_or("no frame yet")?;
-            let calm_at = frame.calm_since.max(start) + wait.calm;
+            let calm_at = match input {
+                Some(_) => frame.calm_since.max(start) + wait.calm,
+                None => (frame.calm_since + wait.calm).max(start + GRACE.min(wait.calm)),
+            };
             let react_at = input.filter(|at| frame.calm_since < *at).map(|at| at + wait.react);
             let ready_at = react_at.map_or(calm_at, |at| at.max(calm_at));
             let now = Instant::now();
@@ -557,6 +564,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_calm_screen_only_waits_for_the_next_frame() {
+        let ms = Duration::from_millis;
+        let wait = Wait { calm: ms(200), react: ms(600), max: ms(3000) };
+        let since = |calm_since| Some(Arc::new(Frame { calm_since, ..Arc::into_inner(picture().unwrap()).unwrap() }));
+        let (tx, frames) = watch::channel(since(Instant::now() - ms(300)));
+        let capture = Capture { frames, quit: pw::channel::channel().0, thread: Mutex::default() };
+        let within = |start: Instant, from, to| (ms(from)..ms(to)).contains(&start.elapsed());
+
+        let start = Instant::now();
+        assert!(capture.frame(None, &wait).await.unwrap().1 && start.elapsed() >= GRACE && within(start, 40, 150));
+        // Calm for a part of the time: only the rest is missing.
+        let start = Instant::now();
+        tx.send_replace(since(start - ms(80)));
+        assert!(capture.frame(None, &wait).await.unwrap().1 && within(start, 120, 190));
+        // After an input, the time before it does not count.
+        tx.send_replace(since(Instant::now() - ms(300)));
+        let start = Instant::now();
+        assert!(capture.frame(Some(start), &wait).await.unwrap().1 && within(start, 600, 800));
+
+        // A window starts to minimize while the call already waits, and moves for a while.
+        let start = Instant::now();
+        let animation = tokio::spawn(async move {
+            tokio::time::sleep(ms(20)).await;
+            for _ in 0..10 {
+                tx.send_replace(picture());
+                tokio::time::sleep(ms(30)).await;
+            }
+            let last = picture();
+            tx.send_replace(last.clone());
+            (last.unwrap(), tx)
+        });
+        let (frame, settled) = capture.frame(None, &wait).await.unwrap();
+        let (last, _tx) = animation.await.unwrap();
+        assert!(settled && Arc::ptr_eq(&frame, &last) && within(start, 520, 800));
+    }
+
+    #[tokio::test]
     async fn encodes_ahead_and_again_if_something_moves() {
         let ms = Duration::from_millis;
         let wait = Wait { calm: ms(400), react: ms(600), max: ms(3000) };
@@ -574,14 +618,14 @@ mod tests {
         let capture = Capture { frames, quit: pw::channel::channel().0, thread: Mutex::default() };
 
         // Nothing moves: the likely picture is the result, known well before the calm time is over.
-        let (start, mut early) = (Instant::now(), Vec::new());
+        let (start, mut early) = (first.calm_since, Vec::new());
         let (frame, _) = capture.settle(None, &wait, |frame| early.push((frame.clone(), start.elapsed()))).await.unwrap();
         assert!(early.len() == 1 && Arc::ptr_eq(&early[0].0, &frame) && (ms(200)..ms(400)).contains(&early[0].1));
         let shot = capture.shot(None, &wait, size).await.unwrap();
         assert!(shot.settled && Arc::ptr_eq(&shot.frame, &first));
         assert_eq!(shot.encoded.await.unwrap().unwrap(), expected(&first));
 
-        // Something moves after that: the new picture counts, and there is no second attempt.
+        // Something moves after the likely picture: the new one counts, and there is no second attempt.
         let second = picture(90);
         let move_later = |frame: &Arc<Frame>| {
             let (tx, frame) = (tx.clone(), frame.clone());
@@ -592,9 +636,12 @@ mod tests {
             });
         };
         let mut early = Vec::new();
+        let first = picture(0);
+        tx.send_replace(Some(first.clone()));
         move_later(&second);
         let (frame, _) = capture.settle(None, &wait, |frame| early.push(frame.clone())).await.unwrap();
         assert!(early.len() == 1 && Arc::ptr_eq(&early[0], &first) && frame.data == second.data);
+        tx.send_replace(Some(picture(90)));
         move_later(&first);
         let shot = capture.shot(None, &wait, size).await.unwrap();
         assert!(shot.settled && shot.frame.data == first.data);
