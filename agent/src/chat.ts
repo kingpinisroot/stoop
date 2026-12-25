@@ -49,6 +49,10 @@ export class Chat implements Provider {
     this.#wire.preconnect();
   }
 
+  wait() {
+    return this.#api.pace?.wait() ?? 0;
+  }
+
   close() {
     this.#wire.close();
   }

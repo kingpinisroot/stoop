@@ -26,13 +26,22 @@ export class Pace {
     const lock = `${this.#file}.lock`;
     acquire(lock);
     try {
-      const now = at ?? Date.now(), recent = this.#recent(now);
-      if (recent.length >= this.#limit) return (recent.at(-this.#limit)! + WINDOW - now) / 1000;
+      const now = at ?? Date.now(), recent = this.#recent(now), seconds = this.#until(recent, now);
+      if (seconds) return seconds;
       writeFileSync(this.#file, [...recent, now].map((time) => `${time}\n`).join(""), { mode: 0o600 });
       return 0;
     } finally {
       rmSync(lock, { recursive: true, force: true });
     }
+  }
+
+  /** What `take` would return, without counting a request. Another program may still take the slot first. */
+  wait(at = Date.now()): number {
+    return this.#limit ? this.#until(this.#recent(at), at) : 0;
+  }
+
+  #until(recent: number[], now: number): number {
+    return recent.length < this.#limit ? 0 : (recent.at(-this.#limit)! + WINDOW - now) / 1000;
   }
 
   #recent(now: number): number[] {

@@ -318,6 +318,25 @@ test("nimmt nach einer Wartezeit des Anbieters ein neues Bild", async (t) => {
   await assert.rejects(start(await daemon(t), busy(9)).outcome, /Kurz warten/);
 });
 
+test("wartet auf einen freien Platz beim Anbieter vor dem Bild, nicht danach", async (t) => {
+  const waits = [0.02, 0], phases: Phase[] = [], fake = await daemon(t), model = script(reply("fertig"));
+  const provider: Provider = { ...model.provider, wait: () => waits.shift() ?? 0 };
+  assert.equal((await start(fake, { ...model, provider }, { phase: (phase) => phases.push(phase) }).outcome).done, true);
+  assert.deepEqual(phases, ["waiting", "looking", "thinking"]);
+  assert.equal(fake.calls.filter(({ method }) => method === "capture.screenshot").length, 1);
+  // Others may keep taking the slot. After three times the provider itself decides.
+  const never_free: Provider = { wait: () => 0.01, next: () => Promise.reject(new Busy("Kurz warten.", 0.01)) };
+  const full = await daemon(t);
+  await assert.rejects(start(full, { seen: [], provider: never_free }).outcome, /Kurz warten/);
+  assert.equal(full.calls.filter(({ method }) => method === "capture.screenshot").length, 1);
+  // A pause during that time still lets go of the desktop, and a cancel ends it.
+  const pause = new Pause(), stop = new AbortController(), paused = await daemon(t);
+  setTimeout(() => pause.begin(), 5);
+  setTimeout(() => stop.abort(new Error("cancelled")), 100);
+  await assert.rejects(start(paused, { seen: [], provider: { ...never_free, wait: () => 0.02 } }, { pause, signal: stop.signal }).outcome);
+  assert.deepEqual(paused.calls.map(({ method }) => method), ["session.start", "session.stop", "session.stop"]);
+});
+
 test("Not-Aus bricht auch die Wartezeit des Anbieters ab", async (t) => {
   const stop = new AbortController(), begin = performance.now();
   setTimeout(() => stop.abort(new Error("SIGINT")), 50);

@@ -45,6 +45,9 @@ export interface Provider {
   readonly picture?: { max_pixels: number; quality: number };
   /** Connects ahead of time, without a request. Never fails, because `next` connects by itself if needed. */
   preconnect?(): void;
+  /** The seconds until it accepts another request, 0 if it does now. Only an estimate, because another
+   * program may be faster: `next` still throws `Busy` then. */
+  wait?(): number;
   /** Closes idle connections. Without this the program would wait for them at the end. */
   close?(): void;
   /** Once `listen` has received something, a provider does not try again by itself after an error. */

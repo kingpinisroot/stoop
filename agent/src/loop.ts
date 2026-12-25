@@ -171,6 +171,13 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   async function think(step: number) {
     for (let waited = 0; ; waited++) {
       if (pause.on) await rest();
+      // Whoever has to wait anyway does that before the picture, otherwise it would be old.
+      const seconds = waited < WAITS && provider.wait?.() || 0;
+      if (seconds > 0) {
+        phase("waiting");
+        await sleep(seconds * 1000, undefined, { signal });
+        continue;
+      }
       const start = performance.now(), pauses = pause.count;
       phase("looking");
       const shot = await look();

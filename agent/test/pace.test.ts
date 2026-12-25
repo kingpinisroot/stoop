@@ -23,6 +23,20 @@ test("lässt so viele Anfragen durch wie erlaubt und nennt dann die Wartezeit", 
   assert.equal(statSync(path).mode & 0o777, 0o600);
 });
 
+test("nennt die Wartezeit, ohne einen Platz zu belegen", (t) => {
+  const path = file(t), pace = new Pace(path, 2), start = 1_000_000;
+  assert.equal(pace.wait(start), 0);
+  assert.ok(!existsSync(path));
+  assert.deepEqual([pace.take(start), pace.wait(start + 1000), pace.wait(start + 1000), pace.take(start + 1000)], [0, 0, 0, 0]);
+  const before = readFileSync(path, "utf8");
+  assert.deepEqual([pace.wait(start + 21_000), pace.wait(start + 60_999), pace.wait(start + 61_000)], [40, 0.001, 0]);
+  assert.equal(readFileSync(path, "utf8"), before);
+  assert.equal(new Pace(path, 0).wait(start + 2000), 0);
+  // It never waits for the lock of another program.
+  mkdirSync(`${path}.lock`);
+  assert.equal(pace.wait(start + 21_000), 40);
+});
+
 test("zählt über mehrere Läufe hinweg", (t) => {
   const path = file(t);
   assert.equal(new Pace(path, 1).take(5_000_000), 0);
