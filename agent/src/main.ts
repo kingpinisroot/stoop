@@ -2,31 +2,33 @@
 // Usage: stoop "Open the settings and turn off Bluetooth"
 //        stoop --turbo "…"   with the fastest model
 //
-// `stoop --json` is for other programs such as the control center. It reads one line of JSON from stdin:
-// {"task": "…", "access": "safe" | "full", "previous": {"task": "…", "outcome": "…"}}
+// `stoop --json` is for other programs. It reads one line of JSON from stdin:
+// {"task": "…", "access": "safe" | "full", "previous": {"task": "…", "outcome": "…"}, "turbo": true | false}
 // It then writes one event per line to stdout. The line "cancel" or the end of stdin stops the run,
 // "pause" and "resume" hold it between two inputs.
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+//
+// `stoop --worker` is for the control center. It does the same for any number of tasks until the end of stdin.
+// The next one can come right after the event `end`.
+import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface as readLines } from "node:readline";
 import { createInterface } from "node:readline/promises";
-import { CANCELLED, KILLED, RpcError, openDaemon, type Status } from "./daemon.ts";
-import { Pause, run, type Options, type StepLog } from "./loop.ts";
-import { SECRETS, STATE, choose } from "./providers.ts";
-import type { Access } from "./tools.ts";
+import { KILLED, RpcError, openDaemon, type Status } from "./daemon.ts";
+import { serve } from "./jobs.ts";
+import { run, type StepLog } from "./loop.ts";
+import { Providers, STATE } from "./providers.ts";
 
-type Job = { task: string; access: Access; previous?: Options["previous"] };
+const providers = new Providers();
+const open = () => openDaemon(join(STATE, "stoopd.log"));
 
 async function main(): Promise<number> {
-  const stop = new AbortController(), pause = new Pause();
-  if (process.argv[2] === "--json") return json(await job(stop, pause), stop, pause);
-  const turbo = process.argv[2] === "--turbo";
-  if (turbo) process.env.STOOP_PROFILE = "turbo";
+  const stop = new AbortController(), mode = process.argv[2];
+  if (mode === "--json" || mode === "--worker") return json(mode === "--json");
+  const turbo = mode === "--turbo";
   const task = process.argv.slice(turbo ? 3 : 2).join(" ").trim();
   // `--help` lands here too, instead of becoming a task on the desktop.
   if (!task || task.startsWith("-")) throw new Error('Usage: stoop [--turbo] "Open the calculator"');
-  const { choice, provider, log, write } = prepare();
-  const { daemon, close } = await openDaemon(join(STATE, "stoopd.log"));
+  const { choice, provider, log, write } = prepare(turbo || undefined);
+  const { daemon, close } = await open();
   const emergency = (cause: string) => {
     stop.abort(new Error(cause));
     // If Ctrl+C also reached the daemon, it is done already and the connection is gone.
@@ -67,69 +69,22 @@ async function main(): Promise<number> {
   }
 }
 
-/** Model and protocol, the same in both modes. */
-function prepare() {
-  // What is already in the environment takes precedence.
-  if (existsSync(SECRETS)) process.loadEnvFile(SECRETS);
-  const { choice, provider } = choose();
+/** Model and protocol, the same in all modes. */
+function prepare(turbo?: boolean) {
+  const { choice, provider } = providers.get(turbo === undefined ? undefined : turbo ? "turbo" : "");
   mkdirSync(STATE, { recursive: true, mode: 0o700 });
   const log = join(STATE, `agent-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
   const write = (entry: object) => appendFileSync(log, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
   return { choice, provider, log, write };
 }
 
-/** Reads the task from stdin. After that, every "cancel" there and the end of input abort the run. */
-function job(stop: AbortController, pause: Pause): Promise<Job> {
-  return new Promise((resolve, reject) => {
-    let started = false;
-    readLines({ input: process.stdin }).on("line", (line) => {
-      if (line.trim() === "cancel") stop.abort(new Error("cancelled"));
-      if (line.trim() === "pause") pause.begin();
-      if (line.trim() === "resume") pause.end();
-      if (started) return;
-      started = true;
-      try {
-        const { task, access, previous } = JSON.parse(line);
-        if (typeof task !== "string" || !task.trim()) throw new Error("The task is empty.");
-        // Anything other than a clear "full" means: ask.
-        resolve({ task: task.trim(), access: access === "full" ? "full" : "safe", previous: previous ?? undefined });
-      } catch (error) {
-        reject(error);
-      }
-    }).on("close", () => (stop.abort(new Error("cancelled")), reject(new Error("No task on stdin."))));
-  });
-}
-
-/** Reports every step as a JSON line. Stopping is up to the caller through the daemon, nothing is locked here. */
-async function json({ task, access, previous }: Job, stop: AbortController, pause: Pause): Promise<number> {
+async function json(once: boolean): Promise<number> {
+  const stop = new AbortController();
+  for (const cause of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(cause, () => stop.abort());
   const send = (event: object) => console.log(JSON.stringify(event));
-  const end = (result: string, text: string) => (send({ type: "end", result, text }), result === "done" ? 0 : 1);
-  for (const cause of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(cause, () => stop.abort(new Error("cancelled")));
-  let close = () => {};
   try {
-    const { choice, provider, write } = prepare();
-    const opened = await openDaemon(join(STATE, "stoopd.log"));
-    close = opened.close;
-    write({ at: new Date().toISOString(), task, access, previous, provider: choice });
-    try {
-      const outcome = await run({
-        task, access, previous, provider, daemon: opened.daemon, signal: stop.signal, pause,
-        phase: (phase) => send({ type: "phase", phase }),
-        report: (step) => (write(step), send({ type: "step", ...step })),
-      });
-      write(outcome);
-      return end(outcome.done ? "done" : "stopped", outcome.text);
-    } catch (error) {
-      write({ error: (error as Error).message });
-      throw error;
-    }
-  } catch (error) {
-    const code = error instanceof RpcError ? error.code : 0;
-    if (code === KILLED) return end("killed", (error as Error).message);
-    if (code === CANCELLED || stop.signal.aborted) return end("cancelled", "Cancelled.");
-    return end("error", (error as Error).message);
+    return await serve({ input: process.stdin, send, prepare, open, signal: stop.signal }, once);
   } finally {
-    close();
     process.stdin.destroy();
   }
 }
@@ -145,4 +100,4 @@ function print({ step, text, actions, tokens, ...ms }: StepLog) {
 process.exitCode = await main().catch((error: Error) => {
   console.error(error.message);
   return 1;
-});
+}).finally(() => providers.close());

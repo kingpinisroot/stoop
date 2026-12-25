@@ -1,7 +1,7 @@
 // The flow: get a picture, ask the model, carry out the inputs, start again.
 import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BLOCKED, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError, type Daemon, type Shot } from "./daemon.ts";
+import { BLOCKED, BUSY, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError, type Daemon, type Shot } from "./daemon.ts";
 import { Busy, type Call, type Image, type Listen, type Provider, type Reply, type Turn } from "./provider.ts";
 import { pixels, planner, short, toolbox, unpack, unpacker, type Access, type Step } from "./tools.ts";
 
@@ -58,6 +58,9 @@ export type Options = {
   pause?: Pause;
   report: (step: StepLog) => void;
   phase?: (phase: Phase) => void;
+  /** With this, the run does not wait at its end until the session is closed, which takes up to 300 ms. The
+   * daemon already has the request then. The connection must stay open until the promise resolves. */
+  closing?: (closed: Promise<unknown>) => void;
   max_steps?: number;
 };
 
@@ -81,6 +84,9 @@ const NEAR = 40;
 
 /** How often a step waits for a provider that is not accepting anything right now. */
 const WAITS = 3;
+
+/** The session of the task before this one may still be closing. Then it tries again this often, every 25 ms. */
+const TRIES = 20;
 
 const system = ({ image_width: width, image_height: height }: Shot, grid?: number) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of the whole screen, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. ${grid
   ? `Coordinates are not pixels: x runs from 0 at the left edge to ${grid} at the right edge, y from 0 at the top edge to ${grid} at the bottom edge.`
@@ -116,7 +122,7 @@ const DONE = "Done.";
 const FAILED = "Not executed because an earlier action in this reply failed.";
 const PAUSED = "Not executed because the user paused you here. Now you may go on, but the user may have changed something. Look at the new screenshot first.";
 
-export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase = () => {}, max_steps = 50 }: Options): Promise<Outcome> {
+export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase = () => {}, closing, max_steps = 50 }: Options): Promise<Outcome> {
   const { begin: replan, plan } = planner(access);
   const { grid, picture } = provider, tools = toolbox(grid);
   const before = previous
@@ -130,12 +136,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
 
   // Runs alongside GNOME's setup and the first screenshot.
   provider.preconnect?.();
-  try {
-    await daemon.call("session.start");
-  } catch (error) {
-    provider.close?.();
-    throw error;
-  }
+  await open();
   try {
     for (let step = 1; step <= max_steps; step++) {
       const { shot, reply, start, batch } = await think(step);
@@ -162,8 +163,21 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     if (error instanceof RpcError && error.code === BLOCKED) return { done: false, text: error.message };
     throw error;
   } finally {
-    provider.close?.();
-    await daemon.call("session.stop").catch(() => {});
+    const closed = daemon.call("session.stop").catch(() => {});
+    if (closing) closing(closed);
+    else await closed;
+  }
+
+  async function open() {
+    for (let tries = 1; ; tries++) {
+      signal.throwIfAborted();
+      try {
+        return await daemon.call("session.start");
+      } catch (error) {
+        if (!(error instanceof RpcError) || error.code !== BUSY || tries === TRIES) throw error;
+        await sleep(25, undefined, { signal });
+      }
+    }
   }
 
   /** After a pause or when the provider first has to catch its breath, the picture is old. So start over
@@ -297,7 +311,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       // After two minutes without a request the daemon closes the session, for example when the model
       // hangs that long.
       if (!(error instanceof RpcError) || error.code !== NO_SESSION) throw error;
-      await daemon.call("session.start");
+      await open();
       return daemon.call<Shot>("capture.screenshot", picture);
     }
   }

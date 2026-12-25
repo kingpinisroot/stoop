@@ -249,6 +249,17 @@ suite("Verbindung", { concurrency: true }, () => {
     assert.equal(sockets.length, 3);
   });
 
+  test("nach dem Schlaf des Computers traut preconnect keiner alten Verbindung", async (t) => {
+    const { sockets, provider, next } = await serve(t, [ok, ok]);
+    await next();
+    const now = Date.now();
+    t.mock.method(Date, "now", () => now + 3_600_000);
+    provider.preconnect();
+    await until(() => sockets.length === 2 && sockets[0].destroyed);
+    assert.equal((await next()).text, "ok");
+    assert.equal(sockets.length, 2);
+  });
+
   test("ist die vorab geöffnete schon wieder zu, stört das nicht", async (t) => {
     const { sockets, provider, next } = await serve(t, [ok]);
     provider.preconnect();

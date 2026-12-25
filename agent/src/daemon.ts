@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 export const INVALID = -32602;
 export const NO_SESSION = -32001;
 export const KILLED = -32006;
+export const BUSY = -32007;
 export const CANCELLED = -32008;
 export const BLOCKED = -32009;
 

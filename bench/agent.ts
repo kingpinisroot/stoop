@@ -109,6 +109,7 @@ try {
     }));
   }
 } finally {
+  provider.close?.();
   await browser.close();
 }
 console.log(`\n${tasks.length - failed} von ${tasks.length} in Ordnung`);

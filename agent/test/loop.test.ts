@@ -1,59 +1,10 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { suite, test, type TestContext } from "node:test";
+import { suite, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BLOCKED, CANCELLED, Daemon, INVALID, KILLED, NO_SESSION, RpcError } from "../src/daemon.ts";
+import { BLOCKED, BUSY, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError } from "../src/daemon.ts";
 import { Pause, run, type Options, type Phase, type StepLog } from "../src/loop.ts";
-import { Busy, type Call, type Provider, type Reply, type Request } from "../src/provider.ts";
-
-type Handler = (params: any) => object;
-const fail = (code: number, message = "nein"): never => { throw { code, message }; };
-
-/** A fake daemon behind a real socket. `handlers` replace single answers. */
-async function daemon(t: TestContext, handlers: Record<string, Handler> = {}) {
-  const calls: { method: string; params: any }[] = [];
-  const sockets: Socket[] = [];
-  let shots = 0;
-  const answer: Record<string, Handler> = {
-    "session.start": () => ({}), "session.stop": () => ({}), "input.pointer": () => ({ input_ms: 1 }), "input.key": () => ({ input_ms: 1 }),
-    "input.text": () => ({ delivered: true }), "safety.confirm": () => ({ allowed: true, changed: false }),
-    "capture.screenshot": () => ({ mime: "image/jpeg", data: `Bild${++shots}`, width: 1600, height: 900, image_width: 1600, image_height: 900, calm: true, capture_ms: 1, encode_ms: 1 }),
-    ...handlers,
-  };
-  const dir = mkdtempSync(join(tmpdir(), "stoop-test-"));
-  const server = createServer((socket) => {
-    sockets.push(socket);
-    createInterface({ input: socket }).on("line", (line) => {
-      const { id, method, params } = JSON.parse(line);
-      calls.push({ method, params });
-      try {
-        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: answer[method](params) })}\n`);
-      } catch (error) {
-        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, error })}\n`);
-      }
-    });
-  }).listen(join(dir, "s"));
-  await once(server, "listening");
-  t.after(() => (sockets.forEach((socket) => socket.destroy()), server.close(), rmSync(dir, { recursive: true })));
-  return { daemon: await Daemon.connect(join(dir, "s")), calls, sockets, inputs: () => calls.filter(({ method }) => method.startsWith("input.")).map(({ method }) => method) };
-}
-
-const reply = (text: string, ...calls: [string, object][]): Reply => ({
-  text, calls: calls.map(([name, args], i): Call => ({ id: `${text}-${i}`, name, args })), raw: { raw: text },
-  ttft_ms: 1, total_ms: 2, tokens: { input: 1, cached: 0, output: 1 },
-});
-
-/** A model following a script. It remembers what it got to see. */
-function script(...replies: Reply[]) {
-  const seen: Request["turns"][] = [];
-  const provider: Provider = { next: async ({ turns }) => (seen.push(structuredClone(turns)), replies[seen.length - 1]) };
-  return { provider, seen };
-}
+import { Busy, type Call, type Provider, type Request } from "../src/provider.ts";
+import { daemon, fail, reply, script, type Handler } from "./fake.ts";
 
 const never = new AbortController().signal;
 const click = (critical = false): [string, object] => ["click", { target: "Knopf", x: 10, y: 20, critical }];
@@ -91,17 +42,61 @@ test("STOOP_PICTURES ändert die Zahl der Bilder, Unbrauchbares nicht", async (t
   }
 });
 
-test("verbindet sich vor dem Start der Sitzung mit dem Anbieter und trennt sich immer", async (t) => {
+test("verbindet sich vor dem Start der Sitzung mit dem Anbieter und schließt sie immer", async (t) => {
   const order: string[] = [];
   const open = (next: Provider["next"]): Provider => ({ next, preconnect: () => order.push("preconnect"), close: () => order.push("close") });
   const handlers = { "session.start": () => (order.push("start"), {}), "session.stop": () => (order.push("stop"), {}) };
   await start(await daemon(t, handlers), { seen: [], provider: open(async () => reply("fertig")) }).outcome;
-  assert.deepEqual(order.splice(0), ["preconnect", "start", "close", "stop"]);
+  // The connection to the provider belongs to the caller, who may have another task for it.
+  assert.deepEqual(order.splice(0), ["preconnect", "start", "stop"]);
   await assert.rejects(start(await daemon(t, handlers), { seen: [], provider: open(() => Promise.reject(new Error("weg"))) }).outcome, /weg/);
-  assert.deepEqual(order.splice(0), ["preconnect", "start", "close", "stop"]);
+  assert.deepEqual(order.splice(0), ["preconnect", "start", "stop"]);
   // A session that did not start may belong to someone else, so it is not stopped.
-  await assert.rejects(start(await daemon(t, { ...handlers, "session.start": () => fail(-32007) }), { seen: [], provider: open(async () => reply("")) }).outcome);
-  assert.deepEqual(order, ["preconnect", "close"]);
+  await assert.rejects(start(await daemon(t, { ...handlers, "session.start": () => fail(-32003) }), { seen: [], provider: open(async () => reply("")) }).outcome);
+  assert.deepEqual(order, ["preconnect"]);
+});
+
+test("wartet kurz, bis die Sitzung davor geschlossen ist, aber nicht ewig", async (t) => {
+  for (const [closing, works] of [[4, true], [Infinity, false]] as const) {
+    let tries = 0;
+    const fake = await daemon(t, { "session.start": () => (++tries > closing ? {} : fail(BUSY, "A session is already running")) });
+    const begin = performance.now(), { outcome } = start(fake, script(reply("fertig")));
+    if (works) assert.equal((await outcome).done, true);
+    else await assert.rejects(outcome, { code: BUSY });
+    const ms = performance.now() - begin;
+    assert.ok(works ? tries === 5 && ms >= 95 && ms < 400 : tries === 20 && ms >= 450 && ms < 1500, `${tries} ${ms}`);
+    assert.equal(fake.calls.filter(({ method }) => method === "session.stop").length, works ? 1 : 0);
+  }
+});
+
+test("ein Abbruch beendet auch das Warten auf die Sitzung davor", async (t) => {
+  const stop = new AbortController(), fake = await daemon(t, { "session.start": () => fail(BUSY) });
+  setTimeout(() => stop.abort(new Error("cancelled")), 60);
+  const begin = performance.now();
+  await assert.rejects(start(fake, script(), { signal: stop.signal }).outcome);
+  assert.ok(performance.now() - begin < 250);
+  const tries = fake.calls.length;
+  await sleep(80);
+  assert.equal(fake.calls.length, tries);
+  // Whoever cancelled before the start never opens a session.
+  const late = await daemon(t);
+  await assert.rejects(start(late, script(), { signal: stop.signal }).outcome, /cancelled/);
+  assert.deepEqual(late.calls, []);
+});
+
+test("mit closing kommt das Ergebnis, während sich die Sitzung noch schließt", async (t) => {
+  for (const fails of [false, true]) {
+    let release = () => {}, closed: Promise<unknown> | undefined, over = false;
+    const fake = await daemon(t, { "session.stop": () => new Promise((done) => (release = () => done({}))) });
+    const provider: Provider = { next: async () => (fails ? Promise.reject(new Error("weg")) : reply("fertig")) };
+    const { outcome } = start(fake, { seen: [], provider }, { closing: (promise) => (closed = promise.then(() => (over = true))) });
+    if (fails) await assert.rejects(outcome, /weg/);
+    else assert.deepEqual(await outcome, { done: true, text: "fertig" });
+    await sleep(30);
+    assert.deepEqual([fake.calls.at(-1)!.method, over], ["session.stop", false]);
+    release();
+    await closed;
+  }
 });
 
 test("nach einem Fehler bleibt der Rest der Antwort liegen", async (t) => {
