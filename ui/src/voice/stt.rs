@@ -209,6 +209,9 @@ pub mod local {
     }
 
     /// Parakeet and Whisper, both via transcribe.cpp. On the graphics card if the build knows it.
+    ///
+    /// Every glance computes the whole audio again. None of the models in [`crate::models::MODELS`] can take it piece
+    /// by piece: `Session::stream` answers `NotImplemented` (transcribe-cpp 0.6.0, `Capabilities::supports_streaming`).
     pub struct Local(Session);
 
     impl Local {

@@ -102,7 +102,7 @@ Desktop agents can make Electron apps flicker or slow down, for example by switc
 
 - **Accessibility stays off.** stoop never touches AT-SPI. Apps started with `ACCESSIBILITY_ENABLED=0` stay that way. For version 0.3 we tried it as a source of exact button positions and dropped it: on Wayland, GTK 4 apps cannot say where their window is, positions inside the window were up to 12 pixels off, reading one window took between 90 ms (terminal) and 300 ms (Brave), and Brave only answers if you start it with a special option.
 - **The PipeWire stream lives only as long as a run**, at no more than 30 frames per second.
-- **Idle means idle:** 0 streams, 0 accessibility listeners, no measurable CPU use. The control center and the floating orb draw no frames then, the orb is only a still picture. Hide it, and its process ends: 0 overlays.
+- **Idle means idle:** 0 streams, 0 accessibility listeners, no measurable CPU use. The control center and the floating orb draw no frames then, the orb is only a still picture. Hide it, and its process ends: 0 overlays. After you first speak or type, the agent process stays loaded so that the next task starts sooner: about 55 MB of memory, no CPU time and no connection to the daemon between tasks.
 
 The original Electron streaming test showed no flicker with the overlay off. The floating orb still needs testing with your Electron app and graphics driver.
 
