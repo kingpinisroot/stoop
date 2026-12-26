@@ -182,7 +182,7 @@
       $(id).setAttribute("aria-pressed", String(access === value));
       $(id).disabled = locked;
     }
-    show("about", access === "safe" ? "Asks you before anything risky" : "At your own risk: clicks run without asking");
+    show("about", access === "safe" ? "Asks before anything risky" : "At your own risk: rarely asks");
     $("about").classList.toggle("warn", access === "full");
     $("turbo").checked = provider === "gemini";
     for (const field of ["turbo", "backend", "speak", "url", "model"]) $(field).disabled = locked;
@@ -208,6 +208,8 @@
 
     $("sharing").hidden = !session;
     $("orb").hidden = !$("float").checked;
+    // The orb draws it.
+    $("marker").disabled = !$("float").checked;
     show("float-label", $("float").checked ? "Orb On" : "Orb Off");
     $("orb-stop").hidden = ["idle", "locked"].includes(now);
     document.querySelectorAll("#tasks button").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.task === selected.id)));
@@ -381,6 +383,7 @@
         if (method !== "input.pointer") continue;
         point(params.x, params.y);
         await sleep(320, now);
+        mark(params.x, params.y);
         press_pointer();
       }
       step.done();
@@ -487,6 +490,12 @@
   }
   function point(x, y) {
     Object.assign($("pointer").style, { left: `${(x / SCREEN_W) * 100}%`, top: `${(y / SCREEN_H) * 100}%` });
+  }
+  /** The ring around a click. Here it stays a little longer than the real one, so that you can see it. */
+  function mark(x, y) {
+    if (!$("marker").checked || !$("float").checked) return;
+    Object.assign($("mark").style, { left: `${(x / SCREEN_W) * 100}%`, top: `${(y / SCREEN_H) * 100}%` });
+    $("mark").animate(calm.matches ? [{ opacity: 1 }, { opacity: 1 }] : [{ opacity: 1, scale: 1 }, { opacity: 1, scale: 0.65 }], 240);
   }
   function press_pointer() {
     if (!calm.matches) $("pointer").animate([{ scale: 1 }, { scale: 0.75 }, { scale: 1 }], 180);

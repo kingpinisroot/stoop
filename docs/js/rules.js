@@ -1,4 +1,5 @@
-// The fixed rules for when a human is asked first, ported from agent/src/tools.ts. They work on top of what the
+// The fixed rules for when a human is asked first, ported from agent/src/tools.ts as far as this page needs them: it
+// never drags, holds or scrolls. They work on top of what the
 // model says about its own actions. If the two ever disagree, tools.ts is right.
 (() => {
   "use strict";
