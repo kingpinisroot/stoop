@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=stoop
+Comment=Computer-use agent with voice and a kill switch
+Exec=stoop-ui
+Icon=io.github.kingpinisroot.stoop
+Categories=Utility;
+Keywords=agent;voice;automation;

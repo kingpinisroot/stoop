@@ -6,6 +6,8 @@
 node_modules/
 target/
 dist/
+*.deb
+SHA256SUMS
 __pycache__/
 *.tgz
 
