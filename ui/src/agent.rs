@@ -9,7 +9,7 @@ use std::{
 };
 
 use iced::futures::{SinkExt, Stream, channel::mpsc::Sender};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -39,6 +39,15 @@ pub struct Job {
     pub previous: Option<(String, String)>,
     /// With the fastest model instead of the configured one.
     pub turbo: bool,
+    /// You just agreed that this one may get screenshots.
+    pub consent: Option<Recipient>,
+}
+
+/// A model provider and its server.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Recipient {
+    pub provider: String,
+    pub host: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -72,9 +81,19 @@ pub struct Action {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Event {
-    Phase { phase: Phase },
-    Step { text: String, actions: Vec<Action> },
-    End { result: Outcome, text: String },
+    Phase {
+        phase: Phase,
+    },
+    Step {
+        text: String,
+        actions: Vec<Action>,
+    },
+    /// Nobody agreed yet that this one may get screenshots. Nothing was sent, and the task ends.
+    Consent(Recipient),
+    End {
+        result: Outcome,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,7 +250,7 @@ async fn run(process: &mut Process, job: Job, mut wishes: watch::Receiver<Wish>,
     let previous = job.previous.map(|(task, outcome)| json!({ "task": task, "outcome": outcome }));
     let access = if job.access == Access::Full { "full" } else { "safe" };
     // The task goes via stdin because anyone could read it in the process list.
-    let request = json!({ "task": job.task, "access": access, "previous": previous, "turbo": job.turbo });
+    let request = json!({ "task": job.task, "access": access, "previous": previous, "turbo": job.turbo, "consent": job.consent });
     let _ = stdin.write_all(format!("{request}\n").as_bytes()).await;
 
     let (mut deadline, mut connected) = (None, true);
@@ -310,7 +329,9 @@ fn command() -> (PathBuf, Vec<String>) {
         let file = |path: &str| Path::display(&root.join(path)).to_string();
         return ("node".into(), vec![format!("--env-file-if-exists={}", file(".env")), file("agent/src/main.ts")]);
     }
-    ("stoop".into(), Vec::new())
+    // Installed together, they lie next to each other and fit together, whatever else is in the PATH.
+    let beside = env::current_exe().ok().map(|exe| exe.with_file_name("stoop")).filter(|agent| agent.is_file());
+    (beside.unwrap_or_else(|| "stoop".into()), Vec::new())
 }
 
 #[cfg(test)]
@@ -325,13 +346,15 @@ mod tests {
         assert_eq!(read(r#"{"type":"phase","phase":"thinking"}"#), Event::Phase { phase: Phase::Thinking });
         let step = read(r#"{"type":"step","step":1,"text":"a","actions":[{"label":"Click","result":"Done."}],"tokens":{"input":1}}"#);
         assert_eq!(step, Event::Step { text: "a".into(), actions: vec![Action { label: "Click".into(), result: "Done.".into() }] });
+        let to = Recipient { provider: "deepseek".into(), host: "api.deepseek.com".into() };
+        assert_eq!(read(r#"{"type":"consent","provider":"deepseek","host":"api.deepseek.com"}"#), Event::Consent(to));
         assert_eq!(read(r#"{"type":"end","result":"done","text":"b"}"#), Event::End { result: Outcome::Done, text: "b".into() });
     }
 
     /// One test for everything, because `STOOP_AGENT` applies to the whole process.
     #[tokio::test]
     async fn runs_cancels_and_kills_a_process() {
-        let job = || Job { task: "Test".into(), access: Access::Full, previous: None, turbo: true };
+        let job = || Job { task: "Test".into(), access: Access::Full, previous: None, turbo: true, consent: None };
         let folder = env::temp_dir().join(format!("stoop-ui-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let run = async |script: &str, stop: fn(&Handle)| {

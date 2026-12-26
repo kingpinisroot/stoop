@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Usage: stoop "Open the settings and turn off Bluetooth"
-//        stoop --turbo "…"   with the fastest model
+// Usage: stoop "Open the settings and turn off Bluetooth", see cli.ts for everything else.
 //
 // `stoop --json` is for other programs. It reads one line of JSON from stdin:
 // {"task": "…", "access": "safe" | "full", "previous": {"task": "…", "outcome": "…"}, "turbo": true | false}
@@ -9,25 +8,51 @@
 //
 // `stoop --worker` is for the control center. It does the same for any number of tasks until the end of stdin.
 // The next one can come right after the event `end`.
+//
+// If nobody agreed yet that the provider gets screenshots, both send the event `consent` with `provider` and `host`
+// before `end`. The same task with "consent": {"provider": "…", "host": "…"} says yes, and so does `--json --yes`.
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline/promises";
+import { HELP, parse, version, type Command } from "./cli.ts";
+import { check, Consents, recipient } from "./consent.ts";
+import { kill, status, unlock, type Said } from "./control.ts";
 import { KILLED, RpcError, openDaemon, type Status } from "./daemon.ts";
+import { demo } from "./demo.ts";
+import { doctor, providers as list } from "./doctor.ts";
 import { serve } from "./jobs.ts";
-import { run, type StepLog } from "./loop.ts";
-import { Providers, SECRETS, STATE } from "./providers.ts";
+import { run } from "./loop.ts";
+import { CONSENTS, Providers, SECRETS, STATE } from "./providers.ts";
+import { ask, is_interactive, print } from "./terminal.ts";
 
-const providers = new Providers(SECRETS, process.argv[2] === "--worker");
+const mode = process.argv[2];
+const providers = new Providers(SECRETS, mode === "--worker"), consents = new Consents(CONSENTS);
 const open = () => openDaemon(join(STATE, "stoopd.log"));
 
 async function main(): Promise<number> {
-  const stop = new AbortController(), mode = process.argv[2];
   if (mode === "--json" || mode === "--worker") return json(mode === "--json");
-  const turbo = mode === "--turbo";
-  const task = process.argv.slice(turbo ? 3 : 2).join(" ").trim();
-  // `--help` lands here too, instead of becoming a task on the desktop.
-  if (!task || task.startsWith("-")) throw new Error('Usage: stoop [--turbo] "Open the calculator"');
-  const { choice, provider, log, write } = prepare(turbo || undefined);
+  const command = parse(process.argv.slice(2));
+  const human = is_interactive() ? (question: string) => ask(question) : undefined;
+  switch (command.name) {
+    case "help": return say({ text: HELP, code: 0 });
+    case "version": return say({ text: `stoop ${version()}`, code: 0 });
+    case "demo": return demo();
+    case "status": return say(await status(command.json));
+    case "kill": return say(await kill());
+    case "unlock": return say(await unlock(human));
+    case "providers": return say(list(providers, consents, command.json));
+    case "doctor": return say(await doctor(providers, consents, command.json));
+    case "run": return perform(command);
+  }
+}
+
+function say({ text, code }: Said): number {
+  console.log(text);
+  return code;
+}
+
+async function perform({ task, turbo, provider: wanted, access, yes }: Command): Promise<number> {
+  const stop = new AbortController();
+  const { choice, provider, log, write } = prepare(turbo || undefined, wanted);
   const { daemon, close } = await open();
   const emergency = (cause: string) => {
     stop.abort(new Error(cause));
@@ -38,12 +63,21 @@ async function main(): Promise<number> {
 
   try {
     const { state, killed_by } = await daemon.call<Status>("daemon.hello");
-    if (state === "killed") await unlock(killed_by);
+    if (state === "killed") await release(killed_by);
     // If agent text lands in this terminal, the shell should not run it afterwards.
     process.stdin.on("data", () => {});
 
-    write({ at: new Date().toISOString(), task, provider: choice });
-    const outcome = await run({ task, daemon, provider, signal: stop.signal, report: (step) => (write(step), print(step)) });
+    write({ at: new Date().toISOString(), task, provider: choice, access });
+    const outcome = await run({
+      task, access, daemon, provider, signal: stop.signal, report: (step) => (write(step), print(step)),
+      consent: () => check(consents, recipient(choice, provider), "Run stoop in a terminal to answer, or add --yes.", async ({ host }) => {
+        if (yes || !is_interactive()) return yes;
+        console.log(`Every step sends a screenshot of your screen to the model provider: ${choice} at ${host}. Close what it should not see.`);
+        const agreed = await ask(`Allow that for ${host} from now on?`, stop.signal);
+        process.stdin.resume(); // The question paused it.
+        return agreed;
+      }),
+    });
     write(outcome);
     console.log(`\n${outcome.done ? "Done" : "Stopped"}: ${outcome.text}\nLog: ${log}`);
     return outcome.done ? 0 : 1;
@@ -59,19 +93,16 @@ async function main(): Promise<number> {
   }
 
   /** After a kill switch, it goes on only if a human says so. */
-  async function unlock(cause: string | null) {
-    if (!process.stdin.isTTY) throw new Error(`The kill switch was used (${cause}) and the daemon is locked. Run stoop in a terminal to unlock it.`);
-    const terminal = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = await terminal.question(`The kill switch was used (${cause}) and the daemon is locked. Unlock it? [y/N] `, { signal: stop.signal });
-    terminal.close();
-    if (!/^y/i.test(answer)) throw new Error("Still locked.");
+  async function release(cause: string | null) {
+    if (!is_interactive()) throw new Error(`The kill switch was used (${cause}) and the daemon is locked. Run "stoop unlock" in a terminal.`);
+    if (!await ask(`The kill switch was used (${cause}) and the daemon is locked. Unlock it?`, stop.signal)) throw new Error("Still locked.");
     await daemon.call("daemon.reset");
   }
 }
 
 /** Model and protocol, the same in all modes. */
-function prepare(turbo?: boolean) {
-  const { choice, provider } = providers.get(turbo === undefined ? undefined : turbo ? "turbo" : "");
+function prepare(turbo?: boolean, wanted?: string) {
+  const { choice, provider } = providers.get(turbo === undefined ? undefined : turbo ? "turbo" : "", wanted);
   mkdirSync(STATE, { recursive: true, mode: 0o700 });
   const log = join(STATE, `agent-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
   const write = (entry: object) => appendFileSync(log, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
@@ -79,22 +110,14 @@ function prepare(turbo?: boolean) {
 }
 
 async function json(once: boolean): Promise<number> {
-  const stop = new AbortController();
+  const stop = new AbortController(), yes = once && process.argv.includes("--yes");
   for (const cause of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(cause, () => stop.abort());
   const send = (event: object) => console.log(JSON.stringify(event));
   try {
-    return await serve({ input: process.stdin, send, prepare, open, signal: stop.signal }, once);
+    return await serve({ input: process.stdin, send, prepare, open, consents, yes, signal: stop.signal }, once);
   } finally {
     process.stdin.destroy();
   }
-}
-
-function print({ step, text, actions, tokens, ...ms }: StepLog) {
-  console.log(`\n${step}. ${text.trim()}`);
-  for (const { label, result } of actions) console.log(`   ${result === "Done." ? "→" : "✗"} ${label}${result === "Done." ? "" : `: ${result}`}`);
-  const asked = ms.confirm_ms ? `, approval ${ms.confirm_ms}` : "";
-  console.log(`   ms: screenshot ${ms.capture_ms} + ${ms.encode_ms}, model ${ms.model_ms} (first token ${ms.ttft_ms}), input ${ms.input_ms}${asked}, total ${ms.total_ms}. `
-    + `Tokens: ${tokens.input} (${tokens.cached} cached) + ${tokens.output}`);
 }
 
 process.exitCode = await main().catch((error: Error) => {

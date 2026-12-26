@@ -58,6 +58,8 @@ export type Options = {
   pause?: Pause;
   report: (step: StepLog) => void;
   phase?: (phase: Phase) => void;
+  /** Runs before anything opens or connects, and throws if the provider may not get screenshots. */
+  consent: (provider: Provider) => void | Promise<void>;
   /** With this, the run does not wait at its end until the session is closed, which takes up to 300 ms. The
    * daemon already has the request then. The connection must stay open until the promise resolves. */
   closing?: (closed: Promise<unknown>) => void;
@@ -123,7 +125,7 @@ const DONE = "Done.";
 const FAILED = "Not executed because an earlier action in this reply failed.";
 const PAUSED = "Not executed because the user paused you here. Now you may go on, but the user may have changed something. Look at the new screenshot first.";
 
-export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase = () => {}, closing, max_steps = 50 }: Options): Promise<Outcome> {
+export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase: tell = () => {}, consent, closing, max_steps = 50 }: Options): Promise<Outcome> {
   const { begin: replan, plan } = planner(access);
   const { grid, picture } = provider, tools = toolbox(grid);
   const before = previous
@@ -135,8 +137,14 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   const tried = new Map<string, number>();
   const declined: [number, number][] = [];
   const kept = pictures();
-  let last = "", failures = 0, eager = true;
+  let last = "", failures = 0, eager = true, now: Phase | undefined;
+  const phase = (next: Phase) => {
+    if (next !== now) tell(now = next);
+  };
 
+  await consent(provider);
+  // From here on it works on the desktop. The control center steps aside now, while GNOME sets up the session.
+  phase("looking");
   // Runs alongside GNOME's setup and the first screenshot.
   provider.preconnect?.();
   await open();

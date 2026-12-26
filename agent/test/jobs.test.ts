@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { Consents } from "../src/consent.ts";
 import { KILLED } from "../src/daemon.ts";
 import { serve } from "../src/jobs.ts";
 import type { Provider } from "../src/provider.ts";
@@ -18,17 +19,19 @@ import { daemon, fail, reply, type Handler } from "./fake.ts";
 type Event = { type: string; result?: string; text?: string; phase?: string };
 
 /** A worker with everything around it. `answers` stands for the model, once per request. */
-async function worker(t: TestContext, next: Provider["next"], handlers: Record<string, Handler> = {}, once = false) {
+async function worker(t: TestContext, next: Provider["next"], handlers: Record<string, Handler> = {}, once = false, host?: string, yes = false) {
   const fake = await daemon(t, handlers), input = new PassThrough(), stop = new AbortController();
   const events: Event[] = [], logs: object[][] = [], profiles: (boolean | undefined)[] = [];
+  const dir = mkdtempSync(join(tmpdir(), "stoop-consent-")), consents = new Consents(join(dir, "consent.json"));
+  t.after(() => rmSync(dir, { recursive: true }));
   let opened = 0, closed = 0;
   const code = serve({
-    input, signal: stop.signal, send: (event) => events.push(event as Event),
+    input, signal: stop.signal, consents, yes, send: (event) => events.push(event as Event),
     prepare: (turbo) => {
       const log: object[] = [];
       logs.push(log);
       profiles.push(turbo);
-      return { choice: "test", provider: { next }, write: (entry) => log.push(entry) };
+      return { choice: "test", provider: { next, host }, write: (entry) => log.push(entry) };
     },
     open: async () => {
       const daemon = await fake.connect();
@@ -42,7 +45,7 @@ async function worker(t: TestContext, next: Provider["next"], handlers: Record<s
   };
   const ends = () => events.filter(({ type }) => type === "end");
   return {
-    fake, input, stop, events, logs, profiles, code, until, ends, count: () => [opened, closed],
+    fake, input, stop, consents, events, logs, profiles, code, until, ends, count: () => [opened, closed],
     say: (word: string) => input.write(`${word}\n`), give: (job: object) => input.write(`${JSON.stringify(job)}\n`),
   };
 }
@@ -138,6 +141,36 @@ test("mit once zählt nur die erste Aufgabe", async (t) => {
   }
 });
 
+test("fragt vor dem ersten Bild, wer es bekommen darf, und merkt sich nur ein Ja für genau diesen Anbieter", async (t) => {
+  let asked = 0;
+  const w = await worker(t, async () => (asked++, reply("fertig")), {}, false, "api.example.com");
+  const told = () => w.events.filter(({ type }) => type === "consent" || type === "end");
+  w.give({ task: "a" });
+  await w.until(() => w.ends().length === 1);
+  assert.deepEqual(told()[0], { type: "consent", provider: "test", host: "api.example.com" });
+  assert.match(w.ends()[0].text!, /Nothing was sent.*api\.example\.com/);
+  // A yes for somebody else is none, and neither is a mere "true".
+  for (const consent of [{ provider: "test", host: "evil.example.com" }, { provider: "anderer", host: "api.example.com" }, true, "ja", {}]) {
+    const before = w.ends().length;
+    w.give({ task: "a", consent });
+    await w.until(() => w.ends().length > before);
+  }
+  assert.deepEqual([asked, w.fake.calls, w.events.some(({ type }) => type === "phase")], [0, [], false]);
+  w.give({ task: "a", consent: { provider: "test", host: "api.example.com" } });
+  w.give({ task: "b" });
+  await w.until(() => w.ends().length === 8);
+  assert.deepEqual([w.ends().slice(6).map(({ result }) => result), asked], [["done", "done"], 2]);
+  assert.ok(w.consents.has({ provider: "test", host: "api.example.com" }));
+});
+
+test("ohne Rückfrage geht es mit --yes und mit einem Modell auf diesem Rechner", async (t) => {
+  for (const [host, yes] of [["api.example.com", true], [undefined, false]] as const) {
+    const w = await worker(t, async () => reply("fertig"), {}, true, host, yes);
+    w.give({ task: "a" });
+    assert.deepEqual([await w.code, w.events.filter(({ type }) => type === "consent")], [0, []]);
+  }
+});
+
 test("behält die Anbieter, bis sich die Schlüssel ändern", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "stoop-env-")), file = join(dir, ".env"), old = { ...process.env };
   t.after(() => (rmSync(dir, { recursive: true }), process.env = old));
@@ -175,21 +208,31 @@ test("als Programm: --worker bleibt bis zum Ende der Eingabe, --json erledigt ei
     let errors = "";
     child.stderr.on("data", (data) => (errors += data));
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-    return { child, exit: once(child, "exit"), errors: () => errors, ask: async () => (child.stdin.write('{"task":"a"}\n'), JSON.parse((await lines.next()).value!)) };
+    const next = async () => JSON.parse((await lines.next()).value!);
+    return { child, exit: once(child, "exit"), errors: () => errors, next, ask: () => (child.stdin.write('{"task":"a"}\n'), next()) };
   };
   const worker = begin("--worker");
   assert.match((await worker.ask()).text, /DEEPSEEK_API_KEY is missing/);
   mkdirSync(join(dir, "stoop"), { recursive: true });
   writeFileSync(join(dir, "stoop/.env"), "DEEPSEEK_API_KEY=x\n");
+  // Without a yes nothing is sent, not even a request for a session.
+  const refused = begin("--worker");
+  assert.deepEqual(await refused.ask(), { type: "consent", provider: "deepseek", host: "api.deepseek.com" });
+  refused.child.stdin.end();
+  await refused.exit;
+  new Consents(join(dir, "stoop/consent.json")).grant({ provider: "deepseek", host: "api.deepseek.com" });
+  const before = connections;
   for (const count of [1, 2]) {
-    assert.deepEqual(await worker.ask(), { type: "end", result: "killed", text: "locked" });
-    assert.equal(connections, count);
+    assert.deepEqual(await worker.ask(), { type: "phase", phase: "looking" });
+    assert.deepEqual(await worker.next(), { type: "end", result: "killed", text: "locked" });
+    assert.equal(connections, before + count);
   }
   worker.child.stdin.end();
   assert.deepEqual([(await worker.exit)[0], worker.errors()], [1, ""]);
 
   const single = begin("--json");
-  assert.equal((await single.ask()).result, "killed");
+  await single.ask();
+  assert.equal((await single.next()).result, "killed");
   assert.equal((await single.exit)[0], 1);
   const none = begin("--json");
   none.child.stdin.end();

@@ -23,7 +23,7 @@
     "stoop": "dist/main.js"
   },
   "files": [
-    "dist"
+    "dist/*.js"
   ],
   "os": [
     "linux"
@@ -35,7 +35,7 @@
     "agent": "node --env-file-if-exists=.env agent/src/main.ts",
     "bench": "node bench/render.ts && node --env-file=.env bench/fastpath.ts",
     "bench:agent": "node --env-file=.env bench/agent.ts",
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "rm -f dist/*.js && tsc -p tsconfig.build.json",
     "check": "tsc",
     "prepack": "npm run build",
     "test": "node --test 'agent/test/*.test.ts'"

@@ -10,7 +10,7 @@ const never = new AbortController().signal;
 const click = (critical = false): [string, object] => ["click", { target: "Knopf", x: 10, y: 20, critical }];
 const start = (from: Awaited<ReturnType<typeof daemon>>, model: ReturnType<typeof script>, more: Partial<Options> = {}) => {
   const log: StepLog[] = [];
-  return { log, outcome: run({ task: "Aufgabe", daemon: from.daemon, provider: model.provider, signal: never, report: (step) => log.push(step), ...more }) };
+  return { log, outcome: run({ task: "Aufgabe", daemon: from.daemon, provider: model.provider, signal: never, report: (step) => log.push(step), consent: () => {}, ...more }) };
 };
 const results = (turns: Request["turns"]) => turns.flatMap((turn) => (turn.role === "tool" ? [turn.text] : []));
 
@@ -290,7 +290,7 @@ test("ein Modell mit eigenem Raster bekommt es erklärt, der Daemon bekommt Pixe
     const fake = await daemon(t), requests: Request[] = [];
     const replies = [reply("a", ["click", { target: "Knopf", x: 500, y: 250, critical: false }]), reply("fertig")];
     const provider: Provider = { grid, next: async (request) => (requests.push(request), replies[requests.length - 1]) };
-    await run({ task: "Aufgabe", daemon: fake.daemon, provider, signal: never, report: () => {} });
+    await run({ task: "Aufgabe", daemon: fake.daemon, provider, signal: never, report: () => {}, consent: () => {} });
     const { x, y } = fake.calls.find(({ method }) => method === "input.pointer")!.params;
     return { at: [x, y], text: requests[0].system + JSON.stringify(requests[0].tools) };
   };
@@ -331,7 +331,7 @@ test("wartet auf einen freien Platz beim Anbieter vor dem Bild, nicht danach", a
   const waits = [0.02, 0], phases: Phase[] = [], fake = await daemon(t), model = script(reply("fertig"));
   const provider: Provider = { ...model.provider, wait: () => waits.shift() ?? 0 };
   assert.equal((await start(fake, { ...model, provider }, { phase: (phase) => phases.push(phase) }).outcome).done, true);
-  assert.deepEqual(phases, ["waiting", "looking", "thinking"]);
+  assert.deepEqual(phases, ["looking", "waiting", "looking", "thinking"]);
   assert.equal(fake.calls.filter(({ method }) => method === "capture.screenshot").length, 1);
   // Others may keep taking the slot. After three times the provider itself decides.
   const never_free: Provider = { wait: () => 0.01, next: () => Promise.reject(new Busy("Kurz warten.", 0.01)) };

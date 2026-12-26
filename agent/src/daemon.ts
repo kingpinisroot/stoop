@@ -81,18 +81,27 @@ export class Daemon {
   }
 }
 
+/** Where stoopd listens, only for the user of this desktop session. */
+export function socket(): string {
+  const { XDG_RUNTIME_DIR } = process.env;
+  if (!XDG_RUNTIME_DIR) throw new Error("XDG_RUNTIME_DIR is not set, so there is no desktop session here.");
+  return join(XDG_RUNTIME_DIR, "stoopd/daemon.sock");
+}
+
+/** When started from source, it uses its own build, otherwise the installed one. */
+const is_source = import.meta.filename.endsWith(".ts");
+export const BINARY = is_source ? join(import.meta.dirname, "../../target/release/stoopd") : "stoopd";
+export const INSTALL = is_source ? "cargo build --release -p stoopd" : "cargo install stoopd";
+
 /** Takes the running daemon. If none is running, it starts one that ends with the agent. */
 export async function openDaemon(log: string): Promise<{ daemon: Daemon; close: () => void }> {
-  const path = `${process.env.XDG_RUNTIME_DIR}/stoopd/daemon.sock`;
+  const path = socket();
   const running = await Daemon.connect(path).catch(() => null);
   if (running) return { daemon: running, close: () => running.close() };
 
-  // When started from source, it uses its own build, otherwise the installed one.
-  const source = import.meta.filename.endsWith(".ts");
-  const binary = source ? join(import.meta.dirname, "../../target/release/stoopd") : "stoopd";
   const out = openSync(log, "w", 0o600);
   // Not `detached`: this way Ctrl+C in the terminal reaches the daemon even when the agent hangs.
-  const child = spawn(binary, { stdio: ["ignore", "ignore", out] });
+  const child = spawn(BINARY, { stdio: ["ignore", "ignore", out] });
   closeSync(out);
   let missing = false;
   child.on("error", () => { missing = true; });
@@ -102,6 +111,6 @@ export async function openDaemon(log: string): Promise<{ daemon: Daemon; close: 
     await sleep(5);
   }
   child.kill();
-  if (missing) throw new Error(`stoopd is missing. Run this first: ${source ? "cargo build --release -p stoopd" : "cargo install stoopd"}`);
+  if (missing) throw new Error(`stoopd is missing. Run this first: ${INSTALL}`);
   throw new Error(`stoopd does not start, see ${log}`);
 }

@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
+import { type Consents, recipient } from "./consent.ts";
 import { Custom } from "./custom.ts";
 import { DeepSeek } from "./deepseek.ts";
 import { Gemini } from "./gemini.ts";
@@ -10,7 +11,10 @@ import { Pace } from "./pace.ts";
 import type { Provider } from "./provider.ts";
 
 /** This is where the keys are when stoop is installed. */
-export const SECRETS = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "stoop/.env");
+const CONFIG = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "stoop");
+export const SECRETS = join(CONFIG, ".env");
+/** Which providers may get screenshots. */
+export const CONSENTS = join(CONFIG, "consent.json");
 /** Logs and what stoop remembers between two runs. */
 export const STATE = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "stoop");
 
@@ -23,6 +27,9 @@ const PROVIDERS: Record<string, () => Provider> = {
   custom: () => new Custom(process.env.STOOP_CUSTOM_URL, process.env.STOOP_CUSTOM_MODEL, process.env.STOOP_CUSTOM_KEY),
 };
 
+/** Where each provider finds its key. */
+const KEYS: Record<string, string> = { deepseek: "DEEPSEEK_API_KEY", gemini: "GEMINI_API_KEY", custom: "STOOP_CUSTOM_KEY" };
+
 /** What the control center writes into the file. For a worker it counts more than the environment, otherwise a key
  * from there would silently win over the one you just saved. */
 const MANAGED = ["DEEPSEEK_API_KEY", "GEMINI_API_KEY", "STOOP_PROVIDER", "STOOP_CUSTOM_URL", "STOOP_CUSTOM_MODEL", "STOOP_CUSTOM_KEY"];
@@ -32,12 +39,30 @@ const PROFILES: Record<string, string> = { turbo: "gemini" };
 
 type Choice = { choice: string; provider: Provider };
 
-export function choose(profile = process.env.STOOP_PROFILE): Choice {
-  if (profile && !Object.hasOwn(PROFILES, profile)) throw new Error(`Unknown profile ${profile}. Available: ${Object.keys(PROFILES).join(", ")}`);
-  const choice = profile ? PROFILES[profile] : process.env.STOOP_PROVIDER || "deepseek";
+/** A `provider` counts more than any profile. Without either, the environment decides. */
+export function choose(profile?: string, provider?: string): Choice {
+  const choice = provider ?? active(profile);
   if (!Object.hasOwn(PROVIDERS, choice)) throw new Error(`Unknown provider ${choice}. Available: ${Object.keys(PROVIDERS).join(", ")}`);
   return { choice, provider: PROVIDERS[choice]() };
 }
+
+function active(profile = process.env.STOOP_PROFILE): string {
+  if (profile && !Object.hasOwn(PROFILES, profile)) throw new Error(`Unknown profile ${profile}. Available: ${Object.keys(PROFILES).join(", ")}`);
+  return profile ? PROFILES[profile] : process.env.STOOP_PROVIDER || "deepseek";
+}
+
+/** What `stoop providers` and `stoop doctor` say about a provider. Never a key, not even a part of one. */
+export type Described = {
+  name: string;
+  active: boolean;
+  key: "set" | "not set";
+  model: string | null;
+  /** Where screenshots go */
+  host: string | null;
+  consent: "given" | "not given" | "not needed";
+  /** What is missing before it can be used */
+  problem: string | null;
+};
 
 /** The providers of a program that does several tasks. They stay, and with them their open connections. */
 export class Providers {
@@ -46,7 +71,7 @@ export class Providers {
   /** What the environment had under the names that now come from the file. */
   #before: NodeJS.Dict<string> = {};
   #is_managed: boolean;
-  #open = new Map<string | undefined, Choice>();
+  #open = new Map<string, Choice>();
 
   /** With `is_managed`, the names in `MANAGED` come from the file first and only then from the environment. */
   constructor(file = SECRETS, is_managed = false) {
@@ -55,11 +80,29 @@ export class Providers {
   }
 
   /** Whoever changes a key or the provider in the file gets a new one with the next task. */
-  get(profile?: string): Choice {
+  get(profile?: string, provider?: string): Choice {
     this.#load();
-    const choice = this.#open.get(profile) ?? choose(profile);
-    this.#open.set(profile, choice);
+    const id = JSON.stringify([profile, provider]), choice = this.#open.get(id) ?? choose(profile, provider);
+    this.#open.set(id, choice);
     return choice;
+  }
+
+  /** All providers, without connecting to any of them. */
+  describe(consents: Consents): Described[] {
+    this.#load();
+    const now = active();
+    return Object.keys(PROVIDERS).map((name) => {
+      const found: Described = {
+        name, active: name === now, key: process.env[KEYS[name]] ? "set" : "not set", model: null, host: null, consent: "not needed", problem: null,
+      };
+      try {
+        const { provider } = choose(undefined, name), to = recipient(name, provider);
+        provider.close?.();
+        return { ...found, model: provider.model ?? null, host: provider.host ?? "this computer", consent: !to ? "not needed" : consents.has(to) ? "given" : "not given" };
+      } catch (error) {
+        return { ...found, problem: (error as Error).message };
+      }
+    });
   }
 
   close() {

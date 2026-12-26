@@ -7,7 +7,7 @@ use iced::{
 
 use crate::{
     agent::Access,
-    app::{App, Kind, Message, Offer, Tab},
+    app::{App, Disclosure, Kind, Message, Offer, Tab},
     orb::{Icon, tone},
     providers::{Field, Key, Provider, Typed},
     settings::Language,
@@ -43,9 +43,10 @@ fn control(app: &App) -> View<'_> {
         Space::new().height(12),
         voice(app),
         Space::new().height(12),
-        match &app.offer {
-            Some(offer) => download(offer),
-            None => ticker(app),
+        match (&app.disclosure, &app.offer) {
+            (Some(disclosure), _) => consent(disclosure, !app.is_locked()),
+            (None, Some(offer)) => download(offer),
+            (None, None) => ticker(app),
         },
         Space::new().height(12),
         command(app),
@@ -206,11 +207,30 @@ fn ticker(app: &App) -> View<'_> {
     .into()
 }
 
+fn action<'a>(label: &'a str, message: Message, normal: Color, color: Color) -> button::Button<'a, Message> {
+    button(text(label).size(SMALL).font(BOLD)).padding([7, 14]).style(theme::fill(normal, HOVER, color, 8.0)).on_press(message)
+}
+
+/// Once for every provider and server, before the first screenshot goes there.
+fn consent(Disclosure { to, .. }: &Disclosure, enabled: bool) -> View<'_> {
+    let answer = |label, yes, normal, color| {
+        let press = enabled.then_some(Message::Consent(yes));
+        action(label, Message::Consent(yes), normal, color).padding([6, 14]).on_press_maybe(press)
+    };
+    let answers = row![answer("Allow", true, ACCENT, BASE), answer("Not now", false, RAISED, TEXT)].spacing(8);
+    let content = column![text(question(&to.host)).size(12), answers].spacing(5);
+    container(content).padding([10, 12]).width(Length::Fill).height(TICKER).style(theme::card).into()
+}
+
+/// Of a long name only the end is shown, because that is what says who owns the server.
+fn question(host: &str) -> String {
+    let excess = host.chars().count().saturating_sub(40);
+    let host: String = if excess == 0 { host.into() } else { ['…'].into_iter().chain(host.chars().skip(excess)).collect() };
+    format!("Every step sends a screenshot to {host}. Close what it should not see. Allow this from now on?")
+}
+
 fn download(offer: &Offer) -> View<'_> {
     let size = |bytes: u64| bytes / 1_000_000;
-    let action = |label, message, normal, color| {
-        button(text(label).size(SMALL).font(BOLD)).padding([7, 14]).style(theme::fill(normal, HOVER, color, 8.0)).on_press(message)
-    };
     let content = match offer.done {
         None => column![
             text(format!(
@@ -284,7 +304,7 @@ fn providers(app: &App) -> View<'_> {
         });
         // The same height with and without the button
         let head = row![label, Space::new().width(Length::Fill), clear, state].spacing(6).height(24).align_y(Alignment::Center);
-        column![head, field(name, if is_saved { "Saved — type to replace" } else { "API key" })].spacing(6)
+        column![head, field(name, if is_saved { "Saved. Type to replace it" } else { "API key" })].spacing(6)
     };
     let small = |label| text(label).size(12).color(MUTED);
     let card = |content| container(content).padding(12).width(Length::Fill).style(theme::card);
@@ -342,7 +362,7 @@ mod tests {
     use super::*;
     use crate::app::{
         HEIGHT, WIDTH,
-        tests::{app_with, start},
+        tests::{app_with, ask_consent, start},
     };
 
     const KEYS: &str = "DEEPSEEK_API_KEY=sk-secret\nSTOOP_CUSTOM_KEY=k-secret\n";
@@ -388,6 +408,31 @@ mod tests {
     }
 
     #[test]
+    fn the_question_about_screenshots_names_the_server_and_fits() {
+        let (mut app, _daemon, _folder) = app_with(KEYS);
+        start(&mut app, "Open the calculator");
+        ask_consent(&mut app);
+        // It appears even if the other tab was open.
+        assert_eq!(app.tab, Tab::Control);
+        for host in ["api.deepseek.com", "generativelanguage.googleapis.com", &format!("api.deepseek.com.{}.evil.example", "w".repeat(60))]
+        {
+            app.disclosure.as_mut().unwrap().to.host = host.into();
+            assert!(question(host).contains(&host[host.len().saturating_sub(40)..]));
+            let (text, allow) = (place(&app, &question(host)), place(&app, "Allow"));
+            let field =
+                window(&app).find(|part: Candidate<'_>| matches!(part, Candidate::TextInput { .. }).then(|| part.bounds())).unwrap();
+            assert!(text.y + text.height <= allow.y, "{text:?} {allow:?}");
+            // The card ends 12 above the field, and the button stays inside of it.
+            assert!(allow.y + allow.height + 6.0 + 8.0 <= field.y - 12.0, "{host}: {allow:?} {field:?}");
+        }
+        for (label, yes) in [("Allow", true), ("Not now", false)] {
+            let mut window = window(&app);
+            window.click(label).unwrap();
+            assert!(window.into_messages().any(|message| matches!(message, Message::Consent(answer) if answer == yes)));
+        }
+    }
+
+    #[test]
     fn the_tab_does_nothing_while_an_agent_runs() {
         let clicks = |app: &App| {
             let mut window = window(app);
@@ -429,6 +474,9 @@ mod tests {
         shoot(&app, "invalid");
         let _ = app.update(Message::Tab(Tab::Control));
         shoot(&app, "control");
+        start(&mut app, "Open the calculator");
+        ask_consent(&mut app);
+        shoot(&app, "consent");
         start(&mut app, "Open the calculator");
         let _ = app.update(Message::Tab(Tab::Providers));
         shoot(&app, "locked");

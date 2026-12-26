@@ -20,7 +20,7 @@ use serde_json::json;
 use tokio::task::spawn_blocking;
 
 use crate::{
-    agent::{self, Access, Job, Outcome, Phase},
+    agent::{self, Access, Job, Outcome, Phase, Recipient},
     floating::{self, Answer, Look},
     models::{Model, VAD},
     orb::{Mood, Orb},
@@ -94,6 +94,8 @@ pub enum Message {
     Save,
     /// Remove a saved key.
     Clear(Field),
+    /// Your answer to whether the model provider may get screenshots.
+    Consent(bool),
     Download(bool),
     Progress(u64),
     Downloaded(Result<(), String>),
@@ -128,6 +130,8 @@ pub struct Run {
     pub phase: Phase,
     /// Whether the agent should rest right now
     resting: bool,
+    /// It has begun to work on the desktop.
+    is_acting: bool,
     handle: agent::Handle,
 }
 
@@ -135,6 +139,12 @@ pub struct Run {
 struct Next {
     id: u64,
     agent: agent::Waiting,
+}
+
+/// A task that waits until you agree that its model provider gets screenshots. Nothing was sent yet.
+pub struct Disclosure {
+    task: String,
+    pub to: Recipient,
 }
 
 /// Missing speech models: prompt and progress
@@ -176,6 +186,7 @@ pub struct App {
     pub draft: String,
     pub lines: Vec<Line>,
     pub offer: Option<Offer>,
+    pub disclosure: Option<Disclosure>,
     pub orb: Orb,
     floating: Option<floating::Handle>,
     /// Counts the floating orbs. What an old one still reports does not matter.
@@ -293,6 +304,7 @@ impl App {
             draft: String::new(),
             lines: Vec::new(),
             offer: None,
+            disclosure: None,
             orb: Orb::default(),
             floating: None,
             floats: 0,
@@ -504,6 +516,17 @@ impl App {
                 self.providers.reload(self.turbo);
             }
             Message::Tab(_) => {}
+            Message::Consent(yes) => {
+                // Not while another agent acts: it could press the button by itself.
+                if self.is_locked() {
+                    return Task::none();
+                }
+                let Some(Disclosure { task, to }) = self.disclosure.take() else { return Task::none() };
+                if yes {
+                    return self.start(task, Some(to));
+                }
+                self.note = Some("Nothing was sent, and the task did not start.".into());
+            }
             Message::Download(yes) => return self.download(yes),
             Message::Progress(done) => {
                 if let Some(offer) = &mut self.offer {
@@ -647,7 +670,7 @@ impl App {
             self.remember(run.task, "Stopped by the kill switch.");
             self.line(Kind::Stopped, "By the kill switch");
         }
-        (self.pending, self.answer) = (None, None);
+        (self.pending, self.answer, self.disclosure) = (None, None, None);
         self.voice.off();
         self.hush();
         (self.hands_free, self.pressed, self.recording, self.paused) = (false, false, false, false);
@@ -673,6 +696,15 @@ impl App {
     // Agent
 
     fn begin(&mut self, task: String) -> Task<Message> {
+        let line = task.clone();
+        let started = self.start(task, None);
+        if self.run.is_some() || self.pending.is_some() {
+            self.line(Kind::Task, &line);
+        }
+        started
+    }
+
+    fn start(&mut self, task: String, consent: Option<Recipient>) -> Task<Message> {
         self.note = None;
         if self.is_down() {
             self.note = Some("Unlock first. The kill switch is still active.".into());
@@ -684,10 +716,9 @@ impl App {
         let cancel = self.cancel();
         let previous =
             self.previous.as_ref().filter(|(.., at)| at.elapsed() < CONTEXT).map(|(task, outcome, _)| (task.clone(), outcome.clone()));
-        self.line(Kind::Task, &task);
         self.runs += 1;
         let id = self.runs;
-        let (agent, events) = self.worker.prepare(Job { task, access: self.access, previous, turbo: self.turbo });
+        let (agent, events) = self.worker.prepare(Job { task, access: self.access, previous, turbo: self.turbo, consent });
         let events = Task::run(events, move |event| Message::Agent(id, event));
         let next = Next { id, agent };
         if self.cancelling {
@@ -705,11 +736,16 @@ impl App {
         // Otherwise the old notification would be in the agent's screenshot.
         self.notify("", "");
         let task = agent.job.task.clone();
-        self.run = Some(Run { id, task, phase: Phase::Thinking, resting: false, handle: agent.begin() });
+        self.run = Some(Run { id, task, phase: Phase::Thinking, resting: false, is_acting: false, handle: agent.begin() });
+        Task::none()
+    }
+
+    /// The agent begins to work on the desktop. Then GNOME gives focus to the window below. That is where the agent
+    /// wants to type.
+    fn step_aside(&mut self) -> Task<Message> {
         if !self.focused {
             return Task::none();
         }
-        // Then GNOME gives focus to the window below. That is where the agent wants to type.
         self.hidden = true;
         window::latest().and_then(|id| window::minimize(id, true))
     }
@@ -729,7 +765,7 @@ impl App {
     /// Stops what is running right now: your own agent, a foreign one, or speech output.
     fn cancel(&mut self) -> Task<Message> {
         self.hush();
-        (self.pending, self.answer) = (None, None);
+        (self.pending, self.answer, self.disclosure) = (None, None, None);
         self.paused = false;
         if let Some(run) = self.run.take() {
             run.handle.cancel();
@@ -748,13 +784,26 @@ impl App {
     fn progressed(&mut self, event: agent::Event) -> Task<Message> {
         match event {
             agent::Event::Phase { phase } => {
-                if let Some(run) = &mut self.run
-                    && run.phase != phase
-                {
+                let Some(run) = &mut self.run else { return Task::none() };
+                if run.phase != phase {
                     run.phase = phase;
                     self.note = None;
                 }
+                if !std::mem::replace(&mut run.is_acting, true) {
+                    return self.step_aside();
+                }
             }
+            agent::Event::Consent(to) => {
+                let Some(run) = &self.run else { return Task::none() };
+                // A window cannot come to the front by itself under Wayland. A click on the notification does it.
+                let task = run.task.clone();
+                if !self.focused {
+                    self.notify("stoop needs your answer", &format!("May {} get screenshots of your screen?", to.host));
+                }
+                self.tab = Tab::Control;
+                self.disclosure = Some(Disclosure { task, to });
+            }
+            agent::Event::End { result: Outcome::Error, .. } if self.disclosure.is_some() => self.run = None,
             agent::Event::Step { actions, .. } => {
                 for action in actions {
                     let kind = if action.result == "Done." { Kind::Step } else { Kind::Failure };
@@ -1047,6 +1096,7 @@ impl App {
         let text = match &self.note {
             _ if mood == Mood::Listening => "Listening".into(),
             Some(note) => note.clone(),
+            None if self.disclosure.is_some() => "Your answer is needed first. Open the stoop window.".into(),
             None if self.offer.is_some() => "Speech recognition is not set up yet. Open the stoop window.".into(),
             None => String::new(),
         };
@@ -1117,6 +1167,7 @@ impl App {
         let cloud = self.backend.as_ref().filter(|backend| backend.place() == Place::Cloud);
         match self.mood() {
             Mood::Offline => "Starting stoopd".into(),
+            Mood::Idle if self.disclosure.is_some() => "Your answer is needed before the task starts".into(),
             Mood::Idle if self.hands_free => match (cloud, self.access) {
                 (Some(backend), _) => format!("Say “Stoop” and what to do. All you say goes to {backend}."),
                 (None, Access::Full) => "Say “Stoop” and what to do. It runs without asking.".into(),
@@ -1723,12 +1774,81 @@ pub mod tests {
             let (mut app, _daemon) = app();
             let _ = app.update(Message::Focus(focused));
             start(&mut app, "Open the calculator");
+            // As long as nothing happens on the desktop, it may still have to ask something here.
+            assert!(!app.hidden);
+            phase(&mut app, Phase::Looking);
             assert_eq!(app.hidden, focused);
             // Without a viewer, the orb does not spin either.
             let _ = app.update(Message::Focus(false));
             let _ = app.update(Message::Focus(true));
             assert!(!app.hidden);
+            // Whoever opens it again during the run keeps it.
+            phase(&mut app, Phase::Thinking);
+            assert!(!app.hidden);
         }
+    }
+
+    fn phase(app: &mut App, phase: Phase) {
+        let _ = app.update(Message::Agent(app.runs, agent::Event::Phase { phase }));
+    }
+
+    /// What the agent says when nobody agreed yet.
+    pub fn ask_consent(app: &mut App) {
+        let to = Recipient { provider: "deepseek".into(), host: "api.deepseek.com".into() };
+        let _ = app.update(Message::Agent(app.runs, agent::Event::Consent(to)));
+        let _ = app.update(Message::Agent(app.runs, agent::Event::End { result: Outcome::Error, text: "Nothing was sent".into() }));
+    }
+
+    #[test]
+    fn a_new_provider_gets_nothing_before_you_agree() {
+        let (mut app, _daemon) = app();
+        start(&mut app, "Open the calculator");
+        ask_consent(&mut app);
+        // It is a question, not a failure, and nothing runs in the meantime.
+        assert!(app.run.is_none() && !app.is_locked() && !app.hidden && app.previous.is_none());
+        assert!(app.lines.iter().all(|line| line.kind == Kind::Task));
+        let _ = app.update(Message::Consent(true));
+        assert!(app.disclosure.is_none() && app.run.as_ref().is_some_and(|run| run.task == "Open the calculator"));
+        assert_eq!(app.lines.len(), 1);
+        // An answer that comes twice starts nothing.
+        let _ = app.update(Message::Consent(true));
+        assert_eq!(app.runs, 2);
+    }
+
+    #[test]
+    fn without_a_yes_the_task_is_gone() {
+        type End = fn(&mut App);
+        let ends: [(&str, End); 5] = [
+            ("not now", |app| drop(app.update(Message::Consent(false)))),
+            ("cancel", |app| drop(app.update(Message::Cancel))),
+            ("kill", |app| drop(app.update(Message::Kill))),
+            ("killed elsewhere", |app| drop(app.update(Message::Changed(Ok(Status { state: "killed".into(), killed_by: None }))))),
+            ("another task", |app| say(app, "open the editor")),
+        ];
+        for (name, end) in ends {
+            let (mut app, _daemon) = app();
+            start(&mut app, "Open the calculator");
+            ask_consent(&mut app);
+            end(&mut app);
+            assert!(app.disclosure.is_none(), "{name}");
+            let _ = app.update(Message::Consent(true));
+            assert_eq!(app.run.as_ref().map(|run| run.task.as_str()), (name == "another task").then_some("open the editor"), "{name}");
+        }
+    }
+
+    #[test]
+    fn another_agent_cannot_agree_for_you() {
+        let (mut app, mut daemon) = app();
+        let _ = app.update(Message::Focus(true));
+        start(&mut app, "Open the calculator");
+        ask_consent(&mut app);
+        state(&mut app, &mut daemon, "active");
+        let _ = app.update(Message::Consent(true));
+        assert!(app.foreign && app.run.is_none() && app.disclosure.is_some());
+        // A spoken yes does not count either, only a click.
+        state(&mut app, &mut daemon, "idle");
+        voice(&mut app, voice::Event::Interrupt("ja".into()));
+        assert!(app.run.is_none());
     }
 
     #[test]

@@ -22,6 +22,7 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::PathBuf,
+    process::ExitCode,
     sync::LazyLock,
     time::Instant,
 };
@@ -52,9 +53,46 @@ macro_rules! log {
     }};
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> io::Result<()> {
+const HELP: &str = "stoopd: the local daemon of stoop. It captures the screen and operates mouse and keyboard.
+
+Usage: stoopd [option]
+
+Without an option it runs until SIGTERM and listens on $XDG_RUNTIME_DIR/stoopd/daemon.sock,
+only for the same user. You rarely have to start it, stoop and stoop-ui do that.
+
+Options:
+  -h, --help      show this help
+  -V, --version   show the version
+
+Signals:
+  SIGUSR1         kill switch: stop all input at once and lock the daemon
+
+Agent in the terminal: stoop --help. Control center: stoop-ui --help";
+
+fn main() -> ExitCode {
     LazyLock::force(&START);
+    let mut args = env::args_os().skip(1);
+    let failed = match args.next() {
+        None => serve().err().map(|e| e.to_string()),
+        Some(arg) if args.len() > 0 => Some(format!("Too many arguments after {}.\nRun \"stoopd --help\" for all options.", arg.display())),
+        Some(arg) if arg == "--version" || arg == "-V" => {
+            println!("stoopd {}", env!("CARGO_PKG_VERSION"));
+            None
+        }
+        Some(arg) if arg == "--help" || arg == "-h" => {
+            println!("{HELP}");
+            None
+        }
+        Some(arg) => Some(format!("Unknown option {}.\nRun \"stoopd --help\" for all options.", arg.display())),
+    };
+    failed.map_or(ExitCode::SUCCESS, |why| {
+        eprintln!("{why}");
+        ExitCode::FAILURE
+    })
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn serve() -> io::Result<()> {
     let (listener, path) = listen().await?;
     log!("stoopd {} is listening on {}", env!("CARGO_PKG_VERSION"), path.display());
 
