@@ -718,7 +718,8 @@ impl App {
             self.previous.as_ref().filter(|(.., at)| at.elapsed() < CONTEXT).map(|(task, outcome, _)| (task.clone(), outcome.clone()));
         self.runs += 1;
         let id = self.runs;
-        let (agent, events) = self.worker.prepare(Job { task, access: self.access, previous, turbo: self.turbo, consent });
+        let (agent, events) =
+            self.worker.prepare(Job { task, access: self.access, previous, turbo: self.turbo, consent, is_in_front: self.focused });
         let events = Task::run(events, move |event| Message::Agent(id, event));
         let next = Next { id, agent };
         if self.cancelling {
@@ -970,6 +971,10 @@ impl App {
             Event::Interrupt(text) => {
                 (self.decoding, self.hearing) = (false, false);
                 let runs = self.is_busy();
+                // Nothing runs, so this is no misheard "stop".
+                if !runs && words::is_shortcut(&text) {
+                    return self.begin(text);
+                }
                 let task = self.cancel();
                 self.note = Some(match words::is_stop(&text) {
                     _ if runs => format!("Stopped, because you said “{}”.", short(&text)),
@@ -1458,6 +1463,15 @@ pub mod tests {
             assert!(app.run.as_ref().is_none_or(|run| run.id > waiting && run.task == "open the editor"), "{name}");
             assert_eq!(app.run.is_some(), name == "another task");
         }
+    }
+
+    #[test]
+    fn a_single_word_that_is_a_shortcut_runs_only_when_nothing_else_does() {
+        let (mut app, mut daemon) = app();
+        voice(&mut app, voice::Event::Interrupt("Runter.".into()));
+        assert_eq!(app.run.as_ref().unwrap().task, "Runter.");
+        voice(&mut app, voice::Event::Interrupt("Runter.".into()));
+        assert!(app.run.is_none() && daemon.method() == "safety.cancel");
     }
 
     #[test]

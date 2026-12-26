@@ -24,6 +24,9 @@ use crate::settings;
 /// How long a cancelled agent may still clean up.
 const GRACE: Duration = Duration::from_millis(1500);
 
+/// GNOME needs this long until the minimized window is gone and the one below has the focus.
+const SETTLE_MS: u32 = 250;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Access {
     #[default]
@@ -41,6 +44,8 @@ pub struct Job {
     pub turbo: bool,
     /// You just agreed that this one may get screenshots.
     pub consent: Option<Recipient>,
+    /// The window has the focus. A command that needs no model waits until it has stepped aside.
+    pub is_in_front: bool,
 }
 
 /// A model provider and its server.
@@ -250,7 +255,7 @@ async fn run(process: &mut Process, job: Job, mut wishes: watch::Receiver<Wish>,
     let previous = job.previous.map(|(task, outcome)| json!({ "task": task, "outcome": outcome }));
     let access = if job.access == Access::Full { "full" } else { "safe" };
     // The task goes via stdin because anyone could read it in the process list.
-    let request = json!({ "task": job.task, "access": access, "previous": previous, "turbo": job.turbo, "consent": job.consent });
+    let request = json!({ "task": job.task, "access": access, "previous": previous, "turbo": job.turbo, "consent": job.consent, "settle_ms": if job.is_in_front { SETTLE_MS } else { 0 } });
     let _ = stdin.write_all(format!("{request}\n").as_bytes()).await;
 
     let (mut deadline, mut connected) = (None, true);
@@ -354,7 +359,7 @@ mod tests {
     /// One test for everything, because `STOOP_AGENT` applies to the whole process.
     #[tokio::test]
     async fn runs_cancels_and_kills_a_process() {
-        let job = || Job { task: "Test".into(), access: Access::Full, previous: None, turbo: true, consent: None };
+        let job = || Job { task: "Test".into(), access: Access::Full, previous: None, turbo: true, consent: None, is_in_front: false };
         let folder = env::temp_dir().join(format!("stoop-ui-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let run = async |script: &str, stop: fn(&Handle)| {

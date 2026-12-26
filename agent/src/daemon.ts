@@ -13,6 +13,8 @@ export const CANCELLED = -32008;
 export const BLOCKED = -32009;
 
 export type Status = { state: "idle" | "busy" | "active" | "killed"; killed_by: string | null };
+/** The size of the shared screen. A session without a picture may not know it. */
+export type Session = { width: number | null; height: number | null };
 export type Shot = {
   mime: string;
   data: string;

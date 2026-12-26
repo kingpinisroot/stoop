@@ -70,6 +70,7 @@ async function perform({ task, turbo, provider: wanted, access, yes }: Command):
     write({ at: new Date().toISOString(), task, provider: choice, access });
     const outcome = await run({
       task, access, daemon, provider, signal: stop.signal, report: (step) => (write(step), print(step)),
+      instant: is_interactive() ? "scroll" : "all",
       consent: () => check(consents, recipient(choice, provider), "Run stoop in a terminal to answer, or add --yes.", async ({ host }) => {
         if (yes || !is_interactive()) return yes;
         console.log(`Every step sends a screenshot of your screen to the model provider: ${choice} at ${host}. Close what it should not see.`);

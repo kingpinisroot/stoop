@@ -1,7 +1,8 @@
 // The flow: get a picture, ask the model, carry out the inputs, start again.
 import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BLOCKED, BUSY, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError, type Daemon, type Shot } from "./daemon.ts";
+import { BLOCKED, BUSY, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError, type Daemon, type Session, type Shot } from "./daemon.ts";
+import { instant, type Instant } from "./instant.ts";
 import { Busy, type Call, type Image, type Listen, type Provider, type Reply, type Turn } from "./provider.ts";
 import { pixels, planner, short, toolbox, unpack, unpacker, type Access, type Step } from "./tools.ts";
 
@@ -58,6 +59,12 @@ export type Options = {
   pause?: Pause;
   report: (step: StepLog) => void;
   phase?: (phase: Phase) => void;
+  /** Which commands run at once, without the model. "scroll" is for a terminal: it has the focus, so keys would end up
+   * there. */
+  instant?: "all" | "scroll";
+  /** So long after the first phase, no key of such a command is pressed. The window that gave the task steps aside in
+   * that time, and the one below gets the focus. */
+  settle_ms?: number;
   /** Runs before anything opens or connects, and throws if the provider may not get screenshots. */
   consent: (provider: Provider) => void | Promise<void>;
   /** With this, the run does not wait at its end until the session is closed, which takes up to 300 ms. The
@@ -125,7 +132,7 @@ const DONE = "Done.";
 const FAILED = "Not executed because an earlier action in this reply failed.";
 const PAUSED = "Not executed because the user paused you here. Now you may go on, but the user may have changed something. Look at the new screenshot first.";
 
-export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase: tell = () => {}, consent, closing, max_steps = 50 }: Options): Promise<Outcome> {
+export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase: tell = () => {}, instant: at_once = "all", settle_ms = 0, consent, closing, max_steps = 50 }: Options): Promise<Outcome> {
   const { begin: replan, plan } = planner(access);
   const { grid, picture } = provider, tools = toolbox(grid);
   const before = previous
@@ -141,6 +148,9 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   const phase = (next: Phase) => {
     if (next !== now) tell(now = next);
   };
+
+  const command = instant(task);
+  if (command && (at_once === "all" || command.action.action === "scroll")) return perform(command);
 
   await consent(provider);
   // From here on it works on the desktop. The control center steps aside now, while GNOME sets up the session.
@@ -174,6 +184,42 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     if (error instanceof RpcError && error.code === BLOCKED) return { done: false, text: error.message };
     throw error;
   } finally {
+    await close();
+  }
+
+  /** One command without the model. No picture is taken, so nobody has to agree to anything and nothing leaves this
+   * computer. The rules, the approval and the guard are the same as for a model. */
+  async function perform({ action, said }: Instant): Promise<Outcome> {
+    const start = performance.now();
+    phase("looking");
+    const { width, height } = await open();
+    try {
+      await sleep(Math.max(settle_ms - since(start), 0), undefined, { signal });
+      while (pause.on) {
+        await rest();
+        await open();
+      }
+      if (action.action === "scroll" && !(width && height)) throw new Error("stoopd did not say how big the screen is.");
+      const { action: name, ...args } = action.action === "scroll" ? { ...action, x: Math.floor(width! / 2), y: Math.floor(height! / 2) } : { ...action, critical: false };
+      const step = plan({ id: "", name, args });
+      const asked = performance.now(), refused = step.error ?? await ask([step], "");
+      const confirm_ms = since(asked), acted = performance.now();
+      phase("acting");
+      const result = refused || await execute(step, () => false) || DONE;
+      report({
+        step: 1, text: "This needs no model.", actions: [{ label: step.label, result }], capture_ms: 0, encode_ms: 0, ttft_ms: 0, model_ms: 0,
+        input_ms: since(acted), confirm_ms, total_ms: since(start), tokens: { input: 0, cached: 0, output: 0 },
+      });
+      return result === DONE ? { done: true, text: said } : { done: false, text: refused === DECLINED ? "Not done, because you declined." : result };
+    } catch (error) {
+      if (error instanceof RpcError && error.code === BLOCKED) return { done: false, text: error.message };
+      throw error;
+    } finally {
+      await close();
+    }
+  }
+
+  async function close() {
     const closed = daemon.call("session.stop").catch(() => {});
     if (closing) closing(closed);
     else await closed;
@@ -183,7 +229,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     for (let tries = 1; ; tries++) {
       signal.throwIfAborted();
       try {
-        return await daemon.call("session.start");
+        return await daemon.call<Session>("session.start");
       } catch (error) {
         if (!(error instanceof RpcError) || error.code !== BUSY || tries === TRIES) throw error;
         await sleep(25, undefined, { signal });

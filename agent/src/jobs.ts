@@ -28,6 +28,8 @@ type Job = {
   turbo?: boolean;
   /** The user just agreed that this one may get screenshots. */
   consent?: Recipient;
+  /** The window that sent this has the focus and steps aside first, see `settle_ms` in `run`. */
+  settle_ms?: number;
 };
 type Control = { stop: AbortController; pause: Pause };
 
@@ -73,19 +75,20 @@ export function serve({ input, signal, ...setup }: Setup, once = false): Promise
 }
 
 function parse(line: string): Job {
-  const { task, access, previous, turbo, consent } = JSON.parse(line);
+  const { task, access, previous, turbo, consent, settle_ms } = JSON.parse(line);
   if (typeof task !== "string" || !task.trim()) throw new Error("The task is empty.");
   // Anything other than a clear "full" means: ask.
   return {
     task: task.trim(), access: access === "full" ? "full" : "safe", previous: previous ?? undefined,
     turbo: typeof turbo === "boolean" ? turbo : undefined, consent: consent ?? undefined,
+    settle_ms: Math.min(Math.max(Number(settle_ms) || 0, 0), 2000),
   };
 }
 
 const UNASKED = "Agree in the control center, run stoop once in a terminal, or add --yes.";
 
 /** Reports every step. Stopping is up to the caller through the daemon, nothing is locked here. */
-async function perform({ task, access, previous, turbo, consent }: Job, { stop, pause }: Control, { send, prepare, open, consents, yes }: Omit<Setup, "input" | "signal">): Promise<number> {
+async function perform({ task, access, previous, turbo, consent, settle_ms }: Job, { stop, pause }: Control, { send, prepare, open, consents, yes }: Omit<Setup, "input" | "signal">): Promise<number> {
   const end = (result: string, text: string) => (send({ type: "end", result, text }), result === "done" ? 0 : 1);
   let close = () => {}, closed: Promise<unknown> | undefined;
   try {
@@ -96,7 +99,7 @@ async function perform({ task, access, previous, turbo, consent }: Job, { stop, 
     write({ at: new Date().toISOString(), task, access, previous, provider: choice });
     try {
       const outcome = await run({
-        task, access, previous, provider, daemon: opened.daemon, signal: stop.signal, pause,
+        task, access, previous, provider, daemon: opened.daemon, signal: stop.signal, pause, settle_ms,
         // An answer only counts for the one it was about. The provider may have changed since the question.
         consent: () => check(consents, recipient(choice, provider), UNASKED, (to) => yes || to.provider === consent?.provider && to.host === consent.host),
         phase: (phase) => send({ type: "phase", phase }),
