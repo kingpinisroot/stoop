@@ -10,17 +10,36 @@
     return element;
   };
 
-  // The falcon dives as you scroll.
-  const bird = $("bird"), nav = $("nav");
-  let queued = false;
+  // The falcon dives from the top into the demo. Where it is depends only on how far you have scrolled, so it also flies back.
+  const nav = $("nav"), hero = $("top"), flight = $("flight"), falcon = $("falcon");
+  const ease = (x) => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
+  let queued = false, way = 1, fall = 0, tilt = 0, bend = 0;
   const dive = () => {
     queued = false;
-    const y = scrollY;
-    nav.classList.toggle("solid", y > 24);
-    if (!calm.matches && y < innerHeight * 1.2) bird.style.transform = `translate3d(${y * 0.16}px, ${y * 0.34}px, 0)`;
+    nav.classList.toggle("solid", scrollY > 24);
+    if (calm.matches) return;
+    const p = Math.max(0, scrollY / way);
+    flight.style.visibility = p < 1 ? "" : "hidden";
+    if (p >= 1) return;
+    // It leans in first, then falls faster and faster. The path bends the way the falcon points.
+    const lean = ease(p / 0.7), y = fall * (0.1 * p + 0.9 * p ** 2.8), x = y * (0.47 - bend * lean);
+    falcon.style.transform = p ? `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) rotate(${(tilt * lean).toFixed(2)}deg) scale(${(1 + 0.5 * ease(p)).toFixed(4)})` : "";
+  };
+  const measure = () => {
+    flight.classList.toggle("live", !calm.matches);
+    if (calm.matches) flight.style.visibility = falcon.style.transform = "";
+    // It is gone shortly before a jump to the demo comes to rest.
+    way = 0.92 * ($("demo").offsetTop - parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop));
+    fall = flight.clientHeight - falcon.offsetTop + falcon.offsetHeight * 0.35;
+    // A phone is too narrow for the slope of the picture, so there it dives steeper.
+    [tilt, bend] = flight.clientWidth > 860 ? [9, 0.13] : [15, 0.31];
+    dive();
   };
   addEventListener("scroll", () => { if (!queued) { queued = true; requestAnimationFrame(dive); } }, { passive: true });
-  dive();
+  addEventListener("resize", measure);
+  calm.addEventListener("change", measure);
+  new ResizeObserver(measure).observe(hero);
+  measure();
 
   $("watch").addEventListener("click", () => setTimeout(StoopDemo.start, calm.matches ? 100 : 700));
 

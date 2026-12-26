@@ -1,5 +1,5 @@
 /* The page is one descent: from the night blue at the top of the falcon picture, through the clouds, into daylight.
-   Colors of the sky are sampled from stoop-falcon.jpg, everything inside the control center from ui/src/theme.rs. */
+   Colors of the sky are sampled from sky.jpg, everything inside the control center from ui/src/theme.rs. */
 
 @font-face { font-family: "Cantarell"; src: url("fonts/cantarell.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
 @font-face { font-family: "Adwaita Sans"; src: url("fonts/adwaita-sans.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
@@ -75,12 +75,17 @@ button:disabled { cursor: default; }
 .button.small { padding: 9px 16px; background: var(--ink); color: #fff; font-size: 0.94rem; min-width: 178px; }
 .button.small:hover { background: var(--link); }
 
-/* The top. The falcon looks at the command. */
-.hero { --bird: clamp(760px, 68vw, 1080px); position: relative; min-height: max(780px, min(100vh, 960px)); overflow: hidden; color: #fff;
+/* The top. The falcon looks at the command, then dives into the demo as you scroll (page.js). The picture is in two parts:
+   sky.jpg stays with the hero, falcon.webp is a cutout that flies in front of the page and behind the words. */
+.hero { --bird: clamp(760px, 68vw, 1080px); --bird-left: max(-150px, 50vw - var(--bird) * 0.86); --bird-top: 0px; position: relative; min-height: max(780px, min(100vh, 960px)); overflow: hidden; color: #fff;
   background: linear-gradient(#0a274f 0, #0c2d54 calc(var(--bird) * 0.2), #14396a calc(var(--bird) * 0.42), #174878 calc(var(--bird) * 0.62), #1c548c calc(var(--bird) * 0.8)); }
-.bird { position: absolute; left: max(-150px, calc(50vw - var(--bird) * 0.86)); top: 0; width: var(--bird); will-change: transform; }
-.bird img { display: block; width: 100%; height: auto; mask-image: linear-gradient(#000 74%, transparent 82%), linear-gradient(90deg, transparent 3%, #000 24%, #000 62%, transparent 82%); mask-composite: intersect; }
-.hero-text { position: relative; width: min(1220px, 100% - 48px); margin-inline: auto; padding: clamp(170px, 27vh, 260px) 0 90px; display: grid; justify-items: start; }
+.sky, .falcon { position: absolute; left: var(--bird-left); top: var(--bird-top); width: var(--bird); height: auto; }
+.sky { mask-image: linear-gradient(#000 90%, transparent 99%), linear-gradient(90deg, transparent 3%, #000 24%, #000 62%, transparent 82%); mask-composite: intersect; }
+.flight { position: absolute; inset: 0 0 auto; z-index: 1; height: 100vh; overflow: hidden; pointer-events: none; }
+.flight.live { position: fixed; }
+.falcon { transform-origin: 47% 62%; }
+.live .falcon { will-change: transform; }
+.hero-text { position: relative; z-index: 2; width: min(1220px, 100% - 48px); margin-inline: auto; padding: clamp(170px, 27vh, 260px) 0 90px; display: grid; justify-items: start; }
 .hero-text > * { margin-left: calc(max(50%, 520px)); }
 h1 { font-size: clamp(3.4rem, 6.6vw, 5.7rem); line-height: 0.98; letter-spacing: -0.035em; }
 h1 span { display: block; color: var(--ice); }
@@ -95,7 +100,7 @@ h1 span { display: block; color: var(--ice); }
 .facts { margin-top: 24px; font-size: 0.94rem; color: var(--on-sky); }
 
 /* The demo */
-.demo { padding: 90px 0 60px; color: #fff; background: linear-gradient(#1c548c, var(--sky-low)); }
+.demo { isolation: isolate; padding: 90px 0 60px; color: #fff; background: linear-gradient(#1c548c, var(--sky-low)); }
 .intro { max-width: 43rem; margin-top: 18px; font-size: 1.12rem; }
 .demo .intro { color: #e6f0f9; }
 .tasks { display: flex; flex-wrap: wrap; gap: 8px; margin: 30px 0 16px; }
@@ -423,10 +428,11 @@ footer nav { display: flex; flex-wrap: wrap; gap: 24px; }
   .nav nav a { flex: 1 0 auto; padding: 5px 7px; font-size: 0.86rem; text-align: center; }
   .github { margin-left: auto; }
   html { scroll-padding-top: 100px; }
-  .hero { --bird: max(490px, 100vw); min-height: 0; }
-  .bird { left: calc(50% - var(--bird) * 0.46); top: 56px; }
+  .hero { --bird: max(490px, 100vw); --bird-left: calc(50vw - var(--bird) * 0.46); --bird-top: 56px; min-height: 0; }
   .hero-text { padding: calc(var(--bird) * 0.8 + 56px) 0 56px; }
   .hero-text > * { margin-left: 0; }
+  /* Haze in the color of the sky. You only see it when the falcon passes behind the words. */
+  .hero-text::before { content: ""; position: absolute; z-index: -1; inset: calc(var(--bird) * 0.8 + 28px) -18px 0; background: rgb(28 84 140 / 0.76); mask-image: linear-gradient(transparent, #000 48px calc(100% - 64px), transparent); }
   .cc-body { padding: 0 14px; }
   .voice { padding: 12px 8px; }
   .voice > div { gap: 6px; }
@@ -475,3 +481,4 @@ footer nav { display: flex; flex-wrap: wrap; gap: 24px; }
   html { scroll-behavior: auto; }
   .pointer, .toast, .nav { transition: none; }
 }
+@media print { .flight.live { position: absolute; } }
