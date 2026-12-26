@@ -42,6 +42,15 @@ const CALM_PIXELS: usize = 600;
 /// Even a picture that has been calm for long enough waits this long, unless an input came before: a little more
 /// than one frame, so that what just started to move, like a window that minimizes, is still noticed.
 const GRACE: Duration = Duration::from_millis(40);
+/// Color of the marker (`COLOR` in ui/src/marker.rs), how far a channel may be off after scaling, how many such pixels
+/// are not chance, and how far from its center they can be on a dense screen
+const MARKER: [u8; 3] = [0xB0, 0x5C, 0xF0];
+const OFF: u8 = 6;
+const MARKED: usize = 20;
+const MARKER_REACH: u32 = 60;
+/// The marker is gone from the screen before anybody asks, only the stream lags behind. After this time it is
+/// something else in the same color.
+const LAG: Duration = Duration::from_millis(700);
 
 /// The newest pictures of all streams, side by side from left to right.
 #[derive(Clone)]
@@ -92,6 +101,14 @@ impl View {
 
     fn calm_since(&self) -> Instant {
         self.0.iter().map(|frame| frame.calm_since).max().expect("there is at least one stream")
+    }
+
+    /// Whether the control center still shows its marker around one of these pixels.
+    fn is_marked(&self, spots: &[(f64, f64)]) -> bool {
+        spots.iter().any(|&(x, y)| {
+            let found = self.areas().zip(&self.0).find(|((left, width, _), _)| (f64::from(*left)..f64::from(left + width)).contains(&x));
+            found.is_some_and(|((left, ..), frame)| frame.is_marked(x as u32 - left, y as u32))
+        })
     }
 
     fn is_same(&self, other: &Self) -> bool {
@@ -169,6 +186,17 @@ impl Frame {
         let mut out = Vec::with_capacity(data.len() / 12);
         Encoder::new(&mut out, quality).encode(data, width as u16, height as u16, self.color).map_err(|e| e.to_string())?;
         Ok((out, width, height))
+    }
+
+    fn is_marked(&self, x: u32, y: u32) -> bool {
+        let rows = y.saturating_sub(MARKER_REACH)..(y + MARKER_REACH).min(self.height);
+        let (from, to) = (x.saturating_sub(MARKER_REACH).min(self.width), (x + MARKER_REACH).min(self.width));
+        let [r, g, b] = MARKER;
+        let marker = if self.color == ColorType::Bgra { [b, g, r] } else { MARKER };
+        let is_marker = |pixel: &&[u8; 4]| pixel.iter().zip(marker).all(|(a, b)| a.abs_diff(b) <= OFF);
+        let pixels = self.data.as_chunks::<4>().0;
+        let row = |row| &pixels[(row * self.width + from) as usize..(row * self.width + to) as usize];
+        rows.flat_map(row).filter(is_marker).take(MARKED).count() == MARKED
     }
 
     /// The 120x60 pixels around a point, less at the edge of the picture.
@@ -268,6 +296,8 @@ pub struct Wait {
     pub calm: Duration,
     pub react: Duration,
     pub max: Duration,
+    /// There was a marker around these pixels. It must not be in the picture.
+    pub marks: Vec<(f64, f64)>,
 }
 
 type Frames = watch::Sender<Option<Arc<Frame>>>;
@@ -402,22 +432,27 @@ impl Capture {
             };
             let react_at = input.filter(|at| calm_since < *at).map(|at| at + wait.react);
             let ready_at = react_at.map_or(calm_at, |at| at.max(calm_at));
+            // The picture itself says it best. How long GNOME takes until it is in the stream depends on the computer.
+            let clean_at = view.is_marked(&wait.marks).then_some(start + LAG);
+            let ready_at = clean_at.map_or(ready_at, |at| at.max(ready_at));
+            let end = clean_at.map_or(start + wait.max, |at| at.max(start + wait.max));
             let now = Instant::now();
             if now >= ready_at {
                 return Ok((view, true));
             }
-            if now >= start + wait.max {
+            if now >= end {
                 return Ok((view, false));
             }
             // Without a reaction to the input yet, this is hardly the final picture.
             let likely_at = calm_at - wait.calm / 2;
+            let likely_at = clean_at.map_or(likely_at, |at| at.max(likely_at));
             let is_due = react_at.is_none() && now >= likely_at;
             if let Some(likely) = likely.take_if(|_| is_due) {
                 likely(&view);
             }
             let next = if likely.is_some() && react_at.is_none() { likely_at } else { ready_at };
             let changed = select_all(streams.iter_mut().map(|frames| Box::pin(frames.changed())));
-            if let Ok((Err(_), ..)) = timeout(next.min(start + wait.max) - now, changed).await {
+            if let Ok((Err(_), ..)) = timeout(next.min(end).saturating_duration_since(now), changed).await {
                 return Err("the video stream has ended".into());
             }
         }
@@ -706,7 +741,7 @@ mod tests {
     #[tokio::test]
     async fn waits_until_picture_is_calm() {
         let ms = Duration::from_millis;
-        let wait = Wait { calm: ms(80), react: ms(250), max: ms(500) };
+        let wait = Wait { calm: ms(80), react: ms(250), max: ms(500), marks: Vec::new() };
         let (tx, frames) = watch::channel(picture());
         let capture = still(vec![frames]);
         let within = |start: Instant, from, to| (ms(from)..ms(to)).contains(&start.elapsed());
@@ -741,7 +776,7 @@ mod tests {
     #[tokio::test]
     async fn a_calm_screen_only_waits_for_the_next_frame() {
         let ms = Duration::from_millis;
-        let wait = Wait { calm: ms(200), react: ms(600), max: ms(3000) };
+        let wait = Wait { calm: ms(200), react: ms(600), max: ms(3000), marks: Vec::new() };
         let since = |calm_since| Some(Arc::new(Frame { calm_since, ..Arc::into_inner(picture().unwrap()).unwrap() }));
         let (tx, frames) = watch::channel(since(Instant::now() - ms(300)));
         let capture = still(vec![frames]);
@@ -776,9 +811,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_marker_is_never_in_the_picture() {
+        let ms = Duration::from_millis;
+        let wait = |marks| Wait { calm: ms(100), react: ms(120), max: ms(200), marks };
+        // A ring as it is drawn, upper left corner included
+        let ringed = |color, at: Option<(u32, u32)>, off: u8| {
+            let mut data = vec![90; 200 * 100 * 4];
+            for (n, pixel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let away = at.map(|(x, y)| (n as f64 % 200.0 - f64::from(x)).hypot((n / 200) as f64 - f64::from(y)));
+                if away.is_some_and(|away| (15.0..17.0).contains(&away)) {
+                    let [r, g, b] = MARKER.map(|part| part - off);
+                    *pixel = if color == ColorType::Bgra { [b, g, r, 255] } else { [r, g, b, 255] };
+                }
+            }
+            Some(Arc::new(Frame { calm_since: Instant::now() - ms(900), width: 200, height: 100, color, data, window: None }))
+        };
+        for color in [ColorType::Bgra, ColorType::Rgba] {
+            for (at, off, is_marked) in
+                [((60, 50), 0, true), ((60, 50), 4, true), ((0, 0), 0, true), ((199, 99), 0, true), ((60, 50), 20, false)]
+            {
+                let view = View(vec![ringed(color, None, 0).unwrap(), ringed(color, Some(at), off).unwrap()]);
+                assert_eq!(view.is_marked(&[(1.0, 1.0), (f64::from(at.0) + 200.0, f64::from(at.1))]), is_marked, "{at:?} {off}");
+                assert!(!view.is_marked(&[]) && !view.is_marked(&[(f64::from(at.0.min(100)), 50.0), (900.0, 900.0), (-5.0, 3.0)]));
+            }
+        }
+        let (tx, frames) = watch::channel(ringed(ColorType::Bgra, Some((60, 50)), 0));
+        let capture = still(vec![frames]);
+        // The stream lags behind: longer than the usual limit, and the first picture is not even encoded.
+        let later = tokio::spawn({
+            let (tx, clean) = (tx.clone(), ringed(ColorType::Bgra, None, 0));
+            async move {
+                tokio::time::sleep(ms(300)).await;
+                tx.send_replace(clean);
+            }
+        });
+        let (start, mut early) = (Instant::now(), Vec::new());
+        let (view, _) = capture.settle(None, &wait(vec![(60.0, 50.0)]), |view| early.push(view.clone())).await.unwrap();
+        later.await.unwrap();
+        assert!(!view.is_marked(&[(60.0, 50.0)]) && early.iter().all(|early| early.is_same(&view)));
+        assert!((ms(300)..ms(500)).contains(&start.elapsed()), "{:?}", start.elapsed());
+        // Without a marker before, nobody looks for one. And what never goes away is no marker.
+        tx.send_replace(ringed(ColorType::Bgra, Some((60, 50)), 0));
+        let start = Instant::now();
+        capture.frame(None, &wait(Vec::new())).await.unwrap();
+        assert!(start.elapsed() < ms(200));
+        capture.frame(None, &wait(vec![(60.0, 50.0)])).await.unwrap();
+        assert!((LAG..LAG + ms(400)).contains(&start.elapsed()));
+    }
+
+    #[tokio::test]
     async fn encodes_ahead_and_again_if_something_moves() {
         let ms = Duration::from_millis;
-        let wait = Wait { calm: ms(400), react: ms(600), max: ms(3000) };
+        let wait = Wait { calm: ms(400), react: ms(600), max: ms(3000), marks: Vec::new() };
         let size = Size { max_pixels: 32 * 32, quality: 80 };
         let picture = |color: u8| {
             let data = (0..64 * 64 * 4).map(|i| color.wrapping_add((i / 7) as u8)).collect();
@@ -860,7 +944,7 @@ mod tests {
     #[tokio::test]
     async fn all_screens_have_to_be_calm_and_one_reacts_for_all() {
         let ms = Duration::from_millis;
-        let wait = Wait { calm: ms(100), react: ms(600), max: ms(2000) };
+        let wait = Wait { calm: ms(100), react: ms(600), max: ms(2000), marks: Vec::new() };
         let ((left, left_frames), (right, right_frames)) = (watch::channel(picture()), watch::channel(picture()));
         let capture = still(vec![left_frames, right_frames]);
         let start = Instant::now();

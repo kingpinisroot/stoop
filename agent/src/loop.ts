@@ -3,6 +3,7 @@ import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BLOCKED, BUSY, CANCELLED, INVALID, KILLED, NO_SESSION, RpcError, type Daemon, type Session, type Shot } from "./daemon.ts";
 import { instant, type Instant } from "./instant.ts";
+import type { Marker } from "./marker.ts";
 import { Busy, type Call, type Image, type Listen, type Provider, type Reply, type Turn } from "./provider.ts";
 import { pixels, planner, short, toolbox, unpack, unpacker, type Access, type Step } from "./tools.ts";
 
@@ -76,6 +77,8 @@ export type Options = {
    * daemon already has the request then. The connection must stay open until the promise resolves. */
   closing?: (closed: Promise<unknown>) => void;
   max_steps?: number;
+  /** Shows where it clicks. Without the control center there is nobody who could draw that. */
+  marker?: Marker;
 };
 
 export type Outcome = { done: boolean; text: string };
@@ -143,7 +146,7 @@ const DONE = "Done.";
 const FAILED = "Not executed because an earlier action in this reply failed.";
 const PAUSED = "Not executed because the user paused you here. Now you may go on, but the user may have changed something. Look at the new screenshot first.";
 
-export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase: tell = () => {}, instant: at_once = "all", settle_ms = 0, monitor, window = false, consent, closing, max_steps = 50 }: Options): Promise<Outcome> {
+export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase: tell = () => {}, instant: at_once = "all", settle_ms = 0, monitor, window = false, consent, closing, max_steps = 50, marker }: Options): Promise<Outcome> {
   const { begin: replan, plan, sync, held } = planner(access);
   const wanted = { ...(monitor === undefined ? {} : { monitor }), ...(window ? { window } : {}) };
   const { grid, picture } = provider, tools = toolbox(grid);
@@ -156,7 +159,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   const tried = new Map<string, number>();
   const declined: [number, number][] = [];
   const kept = pictures();
-  let last = "", failures = 0, eager = true, screens = 1, now: Phase | undefined;
+  let last = "", failures = 0, eager = true, monitors: Session["monitors"], now: Phase | undefined;
   const phase = (next: Phase) => {
     if (next !== now) tell(now = next);
   };
@@ -246,7 +249,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       signal.throwIfAborted();
       try {
         const session = await daemon.call<Session>("session.start", wanted);
-        screens = session.monitors?.length || 1;
+        monitors = session.monitors;
         sync();
         return session;
       } catch (error) {
@@ -275,7 +278,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       phase("thinking");
       const batch = begin(shot, pauses);
       try {
-        const reply = await provider.next({ system: system(shot, scope(screens, window), grid), tools, turns }, batch.signal, eager ? batch.listen : undefined);
+        const reply = await provider.next({ system: system(shot, scope(monitors?.length ?? 1, window), grid), tools, turns }, batch.signal, eager ? batch.listen : undefined);
         await batch.settled();
         if (batch.paused() && !batch.answers.length) {
           waited--;
@@ -374,6 +377,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
 
   /** During a pause no capture runs either. The next picture opens the session again. */
   async function rest() {
+    await marker?.gone(signal);
     phase("paused");
     await daemon.call("session.stop");
     await pause.over(signal);
@@ -381,8 +385,9 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
 
   async function look(): Promise<Shot> {
     signal.throwIfAborted();
+    const wanted = { ...picture, ...await marker?.clean(signal) };
     try {
-      return await daemon.call<Shot>("capture.screenshot", picture);
+      return await daemon.call<Shot>("capture.screenshot", wanted);
     } catch (error) {
       if (error instanceof RpcError && error.code === INVALID) throw new Error(`stoopd does not fit to this version of stoop. Update both. (${error.message})`);
       // After two minutes without a request the daemon closes the session, for example when the model
@@ -438,6 +443,8 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     if (others.length) lines.push(`Also: ${short(others.map((step) => step.label).join(", "), 200)}`);
     if (said) lines.push(`The model says: ${short(said, 200)}`);
     phase("asking");
+    // The daemon compares the place before and after the question.
+    await marker?.gone(signal);
     const question = { title: "Allow the agent to do this?", text: lines.join("\n"), at: steps[0].at, ...(steps[0].to && steps[0].at ? { to: steps[0].to } : {}) };
     const answer = await attempt<{ allowed: boolean; changed: boolean; held?: string[] }>("safety.confirm", question);
     if (typeof answer === "string") return `Not executed, asking the user failed: ${answer}`;
@@ -451,6 +458,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     for (const [method, params] of run) {
       // Someone can say "Pause" between the click into the field and the text, too.
       if (paused()) return PAUSED;
+      marker?.show(method, params, monitors);
       const result = await attempt<{ delivered?: boolean }>(method, params);
       if (typeof result === "string") return `Failed: ${result}`;
       if (result.delivered === false) return "Failed: there is no text field at this point that took the text.";

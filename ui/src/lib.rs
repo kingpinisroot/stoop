@@ -8,6 +8,7 @@ pub mod app;
 pub mod env;
 pub mod floating;
 pub mod launcher;
+pub mod marker;
 pub mod models;
 pub mod orb;
 pub mod providers;

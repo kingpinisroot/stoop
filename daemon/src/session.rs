@@ -120,11 +120,13 @@ struct Screenshot {
     max_pixels: u32,
     /// JPEG quality from 1 to 100.
     quality: u8,
+    /// The control center just showed a marker around these pixels. It must not be in the picture.
+    marks: Vec<(f64, f64)>,
 }
 
 impl Default for Screenshot {
     fn default() -> Self {
-        Self { calm_ms: 120, react_ms: 400, timeout_ms: 2000, max_pixels: u32::MAX, quality: 85 }
+        Self { calm_ms: 120, react_ms: 400, timeout_ms: 2000, max_pixels: u32::MAX, quality: 85, marks: Vec::new() }
     }
 }
 
@@ -585,7 +587,7 @@ impl Daemon {
         let capture = active.parts.capture.as_ref().ok_or_else(|| Error::new(Error::CAPTURE, "This session runs without capture"))?;
         let start = Instant::now();
         let millis = Duration::from_millis;
-        let wait = Wait { calm: millis(p.calm_ms), react: millis(p.react_ms), max: millis(p.timeout_ms) };
+        let wait = Wait { calm: millis(p.calm_ms), react: millis(p.react_ms), max: millis(p.timeout_ms), marks: p.marks };
         let acted = active.acted.lock().unwrap().take();
         let shot = tokio::select! {
             biased;
@@ -605,7 +607,7 @@ impl Daemon {
 
     #[cfg(not(feature = "capture"))]
     async fn screenshot(&self, client: u64, p: Screenshot) -> Result<Value, Error> {
-        let _ = (client, p.calm_ms, p.react_ms, p.timeout_ms, p.max_pixels, p.quality);
+        let _ = (client, p.calm_ms, p.react_ms, p.timeout_ms, p.max_pixels, p.quality, p.marks);
         Err(disabled())
     }
 
@@ -736,7 +738,8 @@ impl Daemon {
         let _turn = active.turn.lock().await;
         // You answer with your own mouse and keyboard. If the agent still held Ctrl, your click would be another one.
         let lifted = input.lift().map_err(|e| Error::new(Error::INPUT, e))?;
-        let wait = Wait { calm: Duration::from_millis(120), react: Duration::from_millis(400), max: Duration::from_secs(2) };
+        let wait =
+            Wait { calm: Duration::from_millis(120), react: Duration::from_millis(400), max: Duration::from_secs(2), marks: Vec::new() };
         let calm = async || capture.frame(Some(Instant::now()), &wait).await.map_err(|e| Error::new(Error::CAPTURE, e));
         let look = async || -> Result<[Vec<[u8; 4]>; 2], Error> {
             let Some((x, y)) = at else { return Ok(Default::default()) };

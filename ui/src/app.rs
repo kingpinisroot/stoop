@@ -22,6 +22,7 @@ use tokio::task::spawn_blocking;
 use crate::{
     agent::{self, Access, Job, Outcome, Phase, Recipient},
     floating::{self, Answer, Look},
+    marker::{self, Target},
     models::{Model, VAD},
     orb::{Mood, Orb},
     providers::{Field, Provider, Providers, Typed},
@@ -100,6 +101,8 @@ pub enum Message {
     Progress(u64),
     Downloaded(Result<(), String>),
     Tick(Instant),
+    /// Show where the agent clicks, or not.
+    Marker(bool),
     /// Show or hide the floating orb.
     Float(bool),
     Floating(u64, floating::Event),
@@ -540,6 +543,10 @@ impl App {
                 }
                 self.note = result.err();
             }
+            Message::Marker(on) => {
+                self.settings.marker_hidden = !on;
+                self.settings.save();
+            }
             Message::Float(on) => {
                 self.settings.orb_hidden = !on;
                 self.settings.save();
@@ -718,8 +725,10 @@ impl App {
             self.previous.as_ref().filter(|(.., at)| at.elapsed() < CONTEXT).map(|(task, outcome, _)| (task.clone(), outcome.clone()));
         self.runs += 1;
         let id = self.runs;
-        let (agent, events) =
-            self.worker.prepare(Job { task, access: self.access, previous, turbo: self.turbo, consent, is_in_front: self.focused });
+        let (access, turbo, is_in_front) = (self.access, self.turbo, self.focused);
+        let marker =
+            self.floating.is_some() && marker::is_wanted(self.settings.marker_hidden, settings::secret("STOOP_TARGET_MARKER").as_deref());
+        let (agent, events) = self.worker.prepare(Job { task, access, previous, turbo, consent, marker, is_in_front });
         let events = Task::run(events, move |event| Message::Agent(id, event));
         let next = Next { id, agent };
         if self.cancelling {
@@ -794,6 +803,12 @@ impl App {
                     return self.step_aside();
                 }
             }
+            agent::Event::Target(target) => match (&self.floating, &self.run) {
+                (Some(floating), _) => floating.mark(Target { pulse: !self.orb.calm, ..target }),
+                // The orb was hidden in the meantime, so nothing is visible.
+                (None, Some(run)) => run.handle.unmarked(target.id),
+                (None, None) => {}
+            },
             agent::Event::Consent(to) => {
                 let Some(run) = &self.run else { return Task::none() };
                 // A window cannot come to the front by itself under Wayland. A click on the notification does it.
@@ -1081,6 +1096,11 @@ impl App {
                 self.release();
                 self.voice.forget();
                 (self.recording, self.decoding) = (false, false);
+            }
+            Event::Unmarked(id) => {
+                if let Some(run) = &self.run {
+                    run.handle.unmarked(id);
+                }
             }
             Event::Moved(x, y) => {
                 self.settings.orb_at = Some((x, y));
@@ -1718,6 +1738,55 @@ pub mod tests {
         let (task, outcome) = previous(&app);
         assert_eq!(task, "And how much of it is free?");
         assert!(outcome.chars().count() <= REMEMBERED + 1 && outcome.ends_with("Größe…"));
+    }
+
+    #[test]
+    fn the_orb_marks_the_target_and_the_agent_hears_when_it_is_gone() {
+        let target = |id| {
+            let desktop = marker::Area { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+            agent::Event::Target(Target { id, at: (0.5, 0.5), to: None, desktop, until: 9, pulse: false })
+        };
+        let (mut app, _daemon) = app();
+        // Without the orb nobody asks for markers. One that still comes gets its answer at once.
+        start(&mut app, "Open the calculator");
+        let (handle, mut seen) = agent::Handle::fake();
+        app.run.as_mut().unwrap().handle = handle;
+        let _ = app.update(Message::Agent(app.runs, target(1)));
+        assert_eq!(seen.try_recv(), Ok(1));
+
+        let (floating, mut marks) = floating::Handle::fake();
+        app.floating = Some(floating);
+        for calm in [false, true] {
+            app.orb.calm = calm;
+            let _ = app.update(Message::Agent(app.runs, target(2)));
+            let mark = marks.try_recv().unwrap();
+            // Without animations in GNOME the ring stands still.
+            assert!(mark.id == 2 && mark.pulse != calm && seen.try_recv().is_err());
+        }
+        touch(&mut app, floating::Event::Unmarked(2));
+        assert_eq!(seen.try_recv(), Ok(2));
+        // What an earlier run still sends is not shown.
+        let _ = app.update(Message::Agent(app.runs - 1, target(3)));
+        assert!(marks.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_visible_orb_that_may_show_markers_gets_them() {
+        let (mut app, _daemon) = app();
+        let marker = |app: &mut App| {
+            // Nothing is running, so this one waits for its start.
+            let _ = app.cancel();
+            app.cancelling = true;
+            let _ = app.start("Open the calculator".into(), None);
+            app.pending.take().unwrap().agent.job.marker
+        };
+        assert!(!marker(&mut app));
+        app.floating = Some(floating::Handle::fake().0);
+        assert!(marker(&mut app));
+        let _ = app.update(Message::Marker(false));
+        assert!(!marker(&mut app) && app.settings.marker_hidden);
+        let _ = app.update(Message::Marker(true));
+        assert!(marker(&mut app));
     }
 
     #[test]

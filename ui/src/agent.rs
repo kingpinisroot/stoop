@@ -14,12 +14,12 @@ use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Mutex, oneshot, watch},
+    sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep_until},
 };
 
-use crate::settings;
+use crate::{marker::Target, settings};
 
 /// How long a cancelled agent may still clean up.
 const GRACE: Duration = Duration::from_millis(1500);
@@ -44,6 +44,8 @@ pub struct Job {
     pub turbo: bool,
     /// You just agreed that this one may get screenshots.
     pub consent: Option<Recipient>,
+    /// The floating orb shows where it clicks. The agent then waits before every picture until that is gone again.
+    pub marker: bool,
     /// The window has the focus. A command that needs no model waits until it has stepped aside.
     pub is_in_front: bool,
 }
@@ -93,6 +95,8 @@ pub enum Event {
         text: String,
         actions: Vec<Action>,
     },
+    /// Where it clicks right now. [`Handle::unmarked`] is the answer.
+    Target(Target),
     /// Nobody agreed yet that this one may get screenshots. Nothing was sent, and the task ends.
     Consent(Recipient),
     End {
@@ -112,12 +116,15 @@ enum Wish {
 
 /// Stops the task. If the handle is dropped, the task ends too.
 #[derive(Debug)]
-pub struct Handle(watch::Sender<Wish>);
+pub struct Handle {
+    wish: watch::Sender<Wish>,
+    unmarked: mpsc::UnboundedSender<u64>,
+}
 
 impl Handle {
     /// There is no way back after a cancel.
     fn wish(&self, wish: Wish) {
-        self.0.send_if_modified(|now| !matches!(now, Wish::Cancel | Wish::Kill) && std::mem::replace(now, wish) != wish);
+        self.wish.send_if_modified(|now| !matches!(now, Wish::Cancel | Wish::Kill) && std::mem::replace(now, wish) != wish);
     }
 
     pub fn rest(&self, on: bool) {
@@ -130,7 +137,19 @@ impl Handle {
 
     /// Ends the process without giving it time.
     pub fn kill(&self) {
-        self.0.send_replace(Wish::Kill);
+        self.wish.send_replace(Wish::Kill);
+    }
+
+    /// Without a process, but with what it would hear about markers
+    #[cfg(test)]
+    pub fn fake() -> (Self, mpsc::UnboundedReceiver<u64>) {
+        let (unmarked, seen) = mpsc::unbounded_channel();
+        (Self { wish: watch::channel(Wish::Run).0, unmarked }, seen)
+    }
+
+    /// This marker is no longer visible.
+    pub fn unmarked(&self, id: u64) {
+        let _ = self.unmarked.send(id);
     }
 }
 
@@ -181,6 +200,7 @@ impl Worker {
     /// ends with exactly one [`Event::End`]. Without a task it ends without any event.
     pub fn prepare(&self, job: Job) -> (Waiting, impl Stream<Item = Event> + Send + 'static) {
         let (wish, wishes) = watch::channel(Wish::Run);
+        let (unmarked, mut seen) = mpsc::unbounded_channel();
         let (give, task) = oneshot::channel();
         let process = self.0.clone();
         let stream = iced::stream::channel(64, async move |mut out: Sender<Event>| {
@@ -193,7 +213,7 @@ impl Worker {
             };
             let end = match process {
                 Ok(mut process) => {
-                    let end = run(&mut process, job, wishes, &mut out).await;
+                    let end = run(&mut process, job, wishes, &mut seen, &mut out).await;
                     // After an error the next task gets a new process, which also reads changed keys again.
                     if matches!(&end, Ok(Event::End { result, .. }) if *result != Outcome::Error) {
                         *slot = Some(process);
@@ -205,7 +225,7 @@ impl Worker {
             drop(slot);
             let _ = out.send(end.unwrap_or_else(|text| Event::End { result: Outcome::Error, text })).await;
         });
-        (Waiting { job, give, handle: Handle(wish) }, stream)
+        (Waiting { job, give, handle: Handle { wish, unmarked } }, stream)
     }
 }
 
@@ -247,7 +267,13 @@ fn load(old: Option<Process>) -> Result<Process, String> {
     Ok(Process { child, stdin, lines, error })
 }
 
-async fn run(process: &mut Process, job: Job, mut wishes: watch::Receiver<Wish>, out: &mut Sender<Event>) -> Result<Event, String> {
+async fn run(
+    process: &mut Process,
+    job: Job,
+    mut wishes: watch::Receiver<Wish>,
+    unmarked: &mut mpsc::UnboundedReceiver<u64>,
+    out: &mut Sender<Event>,
+) -> Result<Event, String> {
     let Process { child, stdin, lines, error } = process;
     if matches!(*wishes.borrow(), Wish::Cancel | Wish::Kill) {
         return Ok(cancelled()); // It ended while the task before it did.
@@ -255,7 +281,10 @@ async fn run(process: &mut Process, job: Job, mut wishes: watch::Receiver<Wish>,
     let previous = job.previous.map(|(task, outcome)| json!({ "task": task, "outcome": outcome }));
     let access = if job.access == Access::Full { "full" } else { "safe" };
     // The task goes via stdin because anyone could read it in the process list.
-    let request = json!({ "task": job.task, "access": access, "previous": previous, "turbo": job.turbo, "consent": job.consent, "settle_ms": if job.is_in_front { SETTLE_MS } else { 0 } });
+    let request = json!({
+        "task": job.task, "access": access, "previous": previous, "turbo": job.turbo, "consent": job.consent,
+        "settle_ms": if job.is_in_front { SETTLE_MS } else { 0 }, "marker": job.marker,
+    });
     let _ = stdin.write_all(format!("{request}\n").as_bytes()).await;
 
     let (mut deadline, mut connected) = (None, true);
@@ -289,6 +318,7 @@ async fn run(process: &mut Process, job: Job, mut wishes: watch::Receiver<Wish>,
                     let _ = stdin.write_all(line).await;
                 }
             }
+            Some(id) = unmarked.recv() => drop(stdin.write_all(format!("unmarked {id}\n").as_bytes()).await),
             _ = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {
                 let _ = child.kill().await;
                 return Ok(cancelled());
@@ -353,13 +383,23 @@ mod tests {
         assert_eq!(step, Event::Step { text: "a".into(), actions: vec![Action { label: "Click".into(), result: "Done.".into() }] });
         let to = Recipient { provider: "deepseek".into(), host: "api.deepseek.com".into() };
         assert_eq!(read(r#"{"type":"consent","provider":"deepseek","host":"api.deepseek.com"}"#), Event::Consent(to));
+        let target = r#"{"type":"target","id":3,"at":[0.5,0.25],"desktop":{"x":0,"y":0,"width":1920,"height":1080},"until":5}"#;
+        assert!(matches!(read(target), Event::Target(Target { id: 3, at: (0.5, 0.25), to: None, .. })));
         assert_eq!(read(r#"{"type":"end","result":"done","text":"b"}"#), Event::End { result: Outcome::Done, text: "b".into() });
     }
 
     /// One test for everything, because `STOOP_AGENT` applies to the whole process.
     #[tokio::test]
     async fn runs_cancels_and_kills_a_process() {
-        let job = || Job { task: "Test".into(), access: Access::Full, previous: None, turbo: true, consent: None, is_in_front: false };
+        let job = || Job {
+            task: "Test".into(),
+            access: Access::Full,
+            previous: None,
+            turbo: true,
+            consent: None,
+            marker: false,
+            is_in_front: false,
+        };
         let folder = env::temp_dir().join(format!("stoop-ui-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let run = async |script: &str, stop: fn(&Handle)| {
@@ -402,7 +442,7 @@ mod tests {
             "read -r job; {phase}; read -r a; read -r b; read -r c; echo \"{{\\\"type\\\":\\\"end\\\",\\\"result\\\":\\\"cancelled\\\",\\\"text\\\":\\\"$a $b $c\\\"}}\""
         );
         let (seen, _) = run(&resting, |handle| {
-            let handle = Handle(handle.0.clone());
+            let handle = Handle { wish: handle.wish.clone(), unmarked: handle.unmarked.clone() };
             std::thread::spawn(move || {
                 for step in [|h: &Handle| h.rest(true), |h: &Handle| h.rest(false), Handle::cancel, |h: &Handle| h.rest(true)] {
                     step(&handle);

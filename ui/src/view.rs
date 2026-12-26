@@ -105,11 +105,13 @@ fn mode(app: &App) -> View<'_> {
     .padding(4)
     .style(theme::card);
     let about = match app.access {
-        Access::Safe => text("Asks you before anything risky").color(MUTED),
-        Access::Full => text("At your own risk: clicks run without asking").color(AMBER),
+        Access::Safe => text("Asks before anything risky").color(MUTED),
+        Access::Full => text("At your own risk: rarely asks").color(AMBER),
     };
     let turbo = toggle("Turbo", app.turbo, Message::Turbo, !app.is_locked());
-    let below = row![about.size(12).width(Length::Fill), turbo].spacing(8).padding([0, 12]).align_y(Alignment::Center);
+    // The floating orb draws it.
+    let marker = toggle("Marker", !app.settings.marker_hidden && app.is_floating(), Message::Marker, app.is_floating());
+    let below = row![about.size(12).width(Length::Fill), marker, turbo].spacing(8).padding([0, 12]).align_y(Alignment::Center);
     column![switch, below].spacing(8).into()
 }
 

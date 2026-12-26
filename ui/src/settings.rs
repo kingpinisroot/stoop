@@ -39,6 +39,8 @@ pub struct Settings {
     pub orb_hidden: bool,
     /// Where you put the floating orb
     pub orb_at: Option<(i32, i32)>,
+    /// Do not show where the agent clicks.
+    pub marker_hidden: bool,
     /// You did not want the shortcut, so GNOME does not ask at every start.
     pub no_shortcut: bool,
 }
