@@ -14,6 +14,9 @@ export type Command = {
   turbo: boolean;
   provider?: string;
   access: Access;
+  /** Counted from 1, from left to right */
+  monitor?: number | "all";
+  window: boolean;
   /** Agrees that screenshots go to the provider. It never answers an approval prompt. */
   yes: boolean;
 };
@@ -36,6 +39,10 @@ Options for a task:
   --provider <name>     deepseek, gemini or custom, for this task only
   --access <mode>       safe (default) asks before anything critical,
                         full only before deleting, paying and risky commands
+  --monitor <n|all>     share monitor 1, 2 ... from left to right, or all of them.
+                        Without it, the one you pick in GNOME's dialog
+  --window              share one window only. If GNOME gives anything else,
+                        nothing starts. Keys still go to the focused window
   --yes                 agree that screenshots go to the model provider
                         (asked once per provider). Never answers an approval prompt
   --                    everything after it is the task
@@ -63,7 +70,7 @@ export class Usage extends Error {
 }
 
 export function parse(argv: string[]): Command {
-  const found: Command = { name: "run", json: false, task: "", turbo: false, access: "safe", yes: false };
+  const found: Command = { name: "run", json: false, task: "", turbo: false, access: "safe", window: false, yes: false };
   const words: string[] = [], given = new Set<string>();
   let command: string | undefined, is_literal = false;
   for (let i = 0; i < argv.length; i++) {
@@ -85,12 +92,17 @@ export function parse(argv: string[]): Command {
     given.add(name);
     if (name === "--provider") found.provider = value(PROVIDERS);
     else if (name === "--access") found.access = value(["safe", "full"]) as Access;
-    else if (attached !== undefined) throw new Usage(`Unknown option ${word}.`);
+    else if (name === "--monitor") {
+      const text = attached ?? argv[++i] ?? "";
+      if (!/^([1-9]\d?|all)$/.test(text)) throw new Usage("--monitor needs a number from 1, or all.");
+      found.monitor = text === "all" ? text : Number(text);
+    } else if (attached !== undefined) throw new Usage(`Unknown option ${word}.`);
     else if (name === "--help" || name === "-h") return { ...found, name: "help" };
     else if (name === "--version" || name === "-V") return { ...found, name: "version" };
     else if (name === "--demo") command = "demo";
     else if (name === "--json") found.json = true;
     else if (name === "--turbo") found.turbo = true;
+    else if (name === "--window") found.window = true;
     else if (name === "--yes") found.yes = true;
     else throw new Usage(`Unknown option ${word}. If it belongs to the task, write -- in front of the task.`);
   }
@@ -109,6 +121,7 @@ export function parse(argv: string[]): Command {
   if (!found.task) throw new Usage("Tell stoop what to do, for example: stoop \"Open the calculator\"");
   if (found.json) throw new Usage("--json must come first and alone. Then the task arrives on stdin, see the README.");
   if (found.turbo && found.provider) throw new Usage("--turbo is Gemini already. Use either --turbo or --provider.");
+  if (found.window && found.monitor !== undefined) throw new Usage("Use either --window or --monitor.");
   return found;
 }
 

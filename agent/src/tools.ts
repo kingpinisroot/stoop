@@ -13,8 +13,12 @@ export type Step = {
   error?: string;
   /** Why it asks first. Without a reason the step runs right away. */
   ask?: string;
-  /** Spot of a click, so the pointer can show it in the approval prompt. */
+  /** Spot of a click or where a drag begins, so the pointer can show it in the approval prompt. */
   at?: [number, number];
+  /** Where a drag ends. */
+  to?: [number, number];
+  /** Runs only once the whole reply is there. What is held must not stay down because the rest of it got lost. */
+  waits?: boolean;
   /** Calls to the daemon, in order. */
   run?: [method: string, params: object][];
   seconds?: number;
@@ -23,9 +27,9 @@ export type Step = {
 };
 
 /** Pixels, or with `grid` parts of the picture width and height. */
-const point = (grid?: number) => ({
-  x: { type: "integer", description: grid ? `From 0 at the left edge of the screenshot to ${grid} at the right edge` : "Pixels from the left edge of the screenshot" },
-  y: { type: "integer", description: grid ? `From 0 at the top edge of the screenshot to ${grid} at the bottom edge` : "Pixels from the top edge of the screenshot" },
+const point = (grid?: number, before = "") => ({
+  [`${before}x`]: { type: "integer", description: grid ? `From 0 at the left edge of the screenshot to ${grid} at the right edge` : "Pixels from the left edge of the screenshot" },
+  [`${before}y`]: { type: "integer", description: grid ? `From 0 at the top edge of the screenshot to ${grid} at the bottom edge` : "Pixels from the top edge of the screenshot" },
 });
 const CRITICAL = {
   type: "boolean",
@@ -33,9 +37,14 @@ const CRITICAL = {
     + "changes settings or permissions, or cannot easily be undone. The user is then asked first. If you are not sure: true.",
 };
 
-const action = (name: string, description: string, properties: object) => ({
+const MODIFIERS = {
+  type: "array", items: { type: "string", enum: ["ctrl", "shift", "alt", "super"] },
+  description: "Keys that are down meanwhile, for example ctrl to add to a selection or shift to extend it. Leave it out if there are none.",
+};
+
+const action = (name: string, description: string, properties: object, optional: object = {}) => ({
   type: "object", description, additionalProperties: false, required: ["action", ...Object.keys(properties)],
-  properties: { action: { type: "string", enum: [name] }, ...properties },
+  properties: { action: { type: "string", enum: [name] }, ...properties, ...optional },
 });
 
 const actions = (grid?: number) => [
@@ -44,7 +53,14 @@ const actions = (grid?: number) => [
     ...point(grid),
     kind: { type: "string", enum: ["left", "double", "triple", "right", "middle"] },
     critical: CRITICAL,
-  }),
+  }, { modifiers: MODIFIERS }),
+  action("drag", "Press the left mouse button at one point, move to another one and let go there. For files, sliders, windows, tabs and selecting text or an area.", {
+    target: { type: "string", description: "What is dragged, with its visible label, for example: file bericht.pdf" },
+    ...point(grid),
+    to_target: { type: "string", description: "What is at the point where it is dropped, for example: folder Archiv" },
+    ...point(grid, "to_"),
+    critical: CRITICAL,
+  }, { modifiers: MODIFIERS }),
   action("scroll", "Turn the mouse wheel over one point.", {
     ...point(grid),
     direction: { type: "string", enum: ["up", "down", "left", "right"] },
@@ -60,6 +76,13 @@ const actions = (grid?: number) => [
     text: { type: "string" },
     terminal: { type: "boolean", description: "true if the text goes into a terminal window" },
     critical: CRITICAL,
+  }),
+  action("hold", "Rarely needed: keep modifiers, arrow keys, space or a mouse button down until `release`, for at most 30 seconds. "
+    + "`click` with modifiers and `drag` do that by themselves. No text can be entered meanwhile.", {
+    keys: { type: "string", description: "For example ctrl, shift+alt, Down, mouse left, mouse right" }, critical: CRITICAL,
+  }, { target: { type: "string", description: "Only for a mouse button: what is there" }, ...point(grid) }),
+  action("release", "Let go of everything that `hold` keeps down.", { critical: CRITICAL }, {
+    target: { type: "string", description: "Only for a mouse button that should first move somewhere else: what is there" }, ...point(grid),
   }),
   action("wait", "Wait, for example while a page loads.", { seconds: { type: "integer", minimum: 1, maximum: 10 } }),
 ];
@@ -133,6 +156,18 @@ const TARGETS = any(
  * counts. */
 const VAGUE = /^\W*(button|knopf|schaltfläche)?\W*(ok|okay|yes|ja|confirm|bestätigen|continue|weiter|fortfahren|proceed|apply|anwenden|allow|erlauben)\W*$/i;
 
+/** Text that is dropped or middle-clicked into a terminal never went through the checks for typed text. */
+const TERMINAL = /terminal|konsole|console|\bshell\b|kommandozeile|eingabeaufforderung|command (line|prompt)/i;
+
+/** Dropping something there moves or copies it. The model does not reliably rate that as critical. */
+const PLACES = /ordner|verzeichnis|laufwerk|schreibtisch|\b(folder|directory|drive|usb|desktop|datei|file|cloud|upload)/i;
+
+/** The names under which the model and the daemon know the same key. */
+const ALIASES: Record<string, string> = { control: "ctrl", strg: "ctrl", option: "alt", win: "super", windows: "super", meta: "super", cmd: "super" };
+/** The daemon also knows names like `Control_L`. */
+const split = (keys: string) => keys.toLowerCase().split("+").map((key) => key.trim().replace(/_[lr]$/, "")).map((key) => (Object.hasOwn(ALIASES, key) ? ALIASES[key] : key));
+const HELD_BUTTON = /^(left|right|middle) button$/;
+
 /** Commands that are always asked about, even if the model did not report a terminal. */
 const COMMANDS = any(
   /\b(sudo|doas|pkexec|mkfs|wipefs|shred|shutdown|reboot|poweroff|systemctl|killall|pkill|userdel|usermod|crontab)\b/,
@@ -149,7 +184,8 @@ const COMMANDS = any(
 export function pixels(call: Call, grid: number | undefined, shot: Pick<Shot, "width" | "height" | "image_width" | "image_height">): Call {
   if (typeof call.args !== "object" || call.args === null) return call;
   const args = { ...call.args } as Record<string, unknown>;
-  for (const [axis, size, shown] of [["x", shot.width, shot.image_width], ["y", shot.height, shot.image_height]] as const) {
+  const across = [shot.width, shot.image_width] as const, down = [shot.height, shot.image_height] as const;
+  for (const [axis, [size, shown]] of [["x", across], ["y", down], ["to_x", across], ["to_y", down]] as const) {
     const value = args[axis];
     if (typeof value !== "number") continue;
     if (value < 0 || (grid ? value > grid : value >= shown)) args[axis] = NaN;
@@ -174,19 +210,32 @@ export function planner(access: Access = "safe") {
   /** The focus is there after everything planned so far, and it was there after the last step that really ran. */
   let focus: Step["at"], clicked: Step["at"];
   let planned = 0, ran = 0;
+  /** What the daemon keeps down right now, and what it will be after everything planned so far. */
+  let held: string[] = [], holding: string[] = [];
 
   return {
+    /** The daemon said what is held after the last step. After an error that is nothing. */
+    sync(now: string[] = []) {
+      held = now;
+    },
+    held: () => held,
     /** A new answer of the model begins. If the last one did not run to the end, nobody knows where the focus
      * is. */
     begin() {
       if (planned !== ran) [clicked, inside] = [undefined, false];
       focus = clicked;
+      holding = [...held];
       planned = ran = 0;
     },
     plan({ name, args }: Call): Step {
       const step = describe(name, args), { done } = step;
+      // To answer, you need the mouse. The daemon would let go of the button for that, and thereby drop what hangs on it.
+      if (step.ask && held.some((name) => HELD_BUTTON.test(name))) {
+        planned++;
+        return { label: step.label, error: "The user would have to approve this, but that is not possible while a mouse button is held. Call `release` alone first, then use `drag`." };
+      }
       // If someone had to approve the spot, it is not clicked again just because the model leaves it out.
-      const at = focus = step.ask ? undefined : step.at;
+      const at = focus = step.ask || !["click", "type"].includes(name) ? undefined : step.at;
       planned++;
       return {
         ...step,
@@ -205,10 +254,17 @@ export function planner(access: Access = "safe") {
     const a = { ...args } as Record<string, any>;
     // After a click into a field, the model likes to leave out the spot when typing.
     if (name === "type" && a.x === undefined && a.y === undefined && focus) [a.x, a.y] = focus;
-    if (["click", "scroll", "type"].includes(name)) {
-      if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { label: name, error: "x and y must both be numbers inside the screenshot. Say where on it this is." };
-      a.x = Math.round(a.x), a.y = Math.round(a.y);
+    const axes = name === "drag" ? ["x", "y", "to_x", "to_y"] : ["click", "scroll", "type"].includes(name) ? ["x", "y"] : [];
+    if (!axes.every((axis) => Number.isFinite(a[axis]))) {
+      return { label: name, error: `${name === "drag" ? "x, y, to_x and to_y must all" : "x and y must both"} be numbers inside the screenshot. Say where on it this is.` };
     }
+    for (const axis of axes) a[axis] = Math.round(a[axis]);
+    const button_held = holding.find((name) => HELD_BUTTON.test(name));
+    if (button_held && ["click", "drag", "type"].includes(name)) return { label: name, error: `The ${button_held} is still held. Call \`release\` first.` };
+    if (name === "type" && holding.length) return { label: name, error: `Text cannot be entered while something is held (${holding.join(", ")}). Call \`release\` first.` };
+    const modifiers: string[] = [a.modifiers ?? []].flat().map((key) => split(String(key))[0]);
+    if (modifiers.some((key) => !["ctrl", "shift", "alt", "super"].includes(key))) return { label: name, error: "modifiers can only be ctrl, shift, alt and super." };
+    const down = [...new Set([...holding, ...modifiers])], down_with = down.length ? ` with ${down.join("+")}` : "";
     // If the entry is missing, the step counts as critical.
     const flagged = a.critical === false ? undefined : "The model marks this as critical.";
     // Without a label the fixed rules do not apply, then you decide. Rejecting the call does not help:
@@ -221,12 +277,51 @@ export function planner(access: Access = "safe") {
         const { x, y } = a;
         const [verb, button, count] = CLICKS[a.kind] ?? CLICKS.left;
         const target = String(a.target ?? "");
-        const rule = (full ? DESTRUCTIVE : TARGETS).test(target) ? "This may be hard to undo." : undefined;
+        let rule = (full ? DESTRUCTIVE : TARGETS).test(target) ? "This may be hard to undo." : undefined;
+        // The middle button pastes the text that was selected last.
+        if (button === "middle" && TERMINAL.test(target)) rule = pasted("The middle button pastes text there that nobody has checked.");
+        else if (!full && down.includes("alt")) rule ??= "With alt, a click can download something.";
         const unclear = full ? (!target || VAGUE.test(target)) && flagged || undefined : unnamed ?? flagged;
         return {
-          label: `${verb} on ${place} at ${x},${y}`, at: [x, y], ask: rule ?? unclear,
-          run: [["input.pointer", { action: "click", x, y, button, count }]],
+          label: `${verb}${down_with} on ${place} at ${x},${y}`, at: [x, y], ask: rule ?? unclear,
+          run: [["input.pointer", { action: "click", x, y, button, count, ...(modifiers.length ? { modifiers } : {}) }]],
         };
+      }
+      case "drag": {
+        const { x, y, to_x, to_y } = a;
+        return {
+          label: `Drag${down_with} ${place} at ${x},${y} to ${a.to_target ? short(String(a.to_target), 60) : "an unnamed spot"} at ${to_x},${to_y}`,
+          at: [x, y], to: [to_x, to_y], ask: dropped(a.target, a.to_target, flagged),
+          run: [["input.pointer", { action: "drag", x, y, to_x, to_y, ...(modifiers.length ? { modifiers } : {}) }]],
+        };
+      }
+      case "hold": {
+        const [, button] = String(a.keys).trim().match(/^mouse (left|right|middle)$/i) ?? [];
+        if (!button) {
+          const keys = split(String(a.keys));
+          holding.push(...keys.filter((key) => !holding.includes(key)));
+          return { label: `Hold ${a.keys}`, ask: full ? undefined : flagged, run: [["input.key", { keys: a.keys, action: "hold" }]], waits: true };
+        }
+        if (button_held) return { label: name, error: `The ${button_held} is held already.` };
+        if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { label: name, error: "A mouse button also needs x and y inside the screenshot." };
+        const [x, y] = [Math.round(a.x), Math.round(a.y)];
+        holding.push(`${button.toLowerCase()} button`);
+        return {
+          label: `Hold the ${button.toLowerCase()} mouse button${down_with} on ${place} at ${x},${y}`, at: [x, y], waits: true,
+          // Where it goes from there is not known yet, and later it is too late for a question.
+          ask: full ? dropped(a.target, a.target, flagged) : "The mouse button stays down, so this can become a drag to anywhere.",
+          run: [["input.pointer", { action: "hold", x, y, button: button.toLowerCase() }]],
+        };
+      }
+      case "release": {
+        const run: Step["run"] = [["input.release", {}]], label = holding.length ? `Release ${holding.join(", ")}` : "Release everything";
+        holding = [];
+        const is_somewhere = a.x !== undefined || a.y !== undefined;
+        if (!button_held || !is_somewhere) return { label, run };
+        if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { label: name, error: "x and y must both be numbers inside the screenshot. Say where on it this is." };
+        const [x, y] = [Math.round(a.x), Math.round(a.y)];
+        run.unshift(["input.pointer", { action: "release", button: button_held.split(" ")[0], at: [x, y] }]);
+        return { label: `${label} on ${place} at ${x},${y}`, to: [x, y], ask: dropped(undefined, a.target, flagged, false), run };
       }
       case "scroll": {
         const { x, y, direction, amount } = a;
@@ -235,10 +330,10 @@ export function planner(access: Access = "safe") {
         return { label: `Scroll ${direction} ${amount}x`, run: [["input.pointer", { action: "scroll", x, y, dx: dx * amount, dy: dy * amount }]] };
       }
       case "key": {
-        // The daemon also knows names like `Control_L`.
-        const keys = String(a.keys).toLowerCase().split("+").map((key) => key.trim().replace(/_[lr]$/, ""));
+        // With a held ctrl, a plain q closes the program too.
+        const keys = [...split(String(a.keys)), ...holding];
         const has = (...names: string[]) => names.some((key) => keys.includes(key));
-        const enter = has("enter", "return", "kp_enter", "iso_enter", "linefeed"), ctrl = has("ctrl", "control", "strg"), alt = has("alt", "option");
+        const enter = has("enter", "return", "kp_enter", "iso_enter", "linefeed"), ctrl = has("ctrl"), alt = has("alt");
         // These three also submit the line in a shell.
         const runs = enter || ctrl && has("j", "m", "o");
         const lines = [...typed], command = lines.map(({ text }) => text).join(" ");
@@ -255,7 +350,7 @@ export function planner(access: Access = "safe") {
         // what was typed before: the text after it is already planned, but then still sits in the terminal. An
         // Enter in another window did not run it either.
         const done = enter ? () => { if (inside) typed = typed.filter((line) => !lines.includes(line)); } : undefined;
-        return { label: `Press ${a.keys}`, ask: rule ?? (full ? undefined : flagged), run: [["input.key", { keys: a.keys }]], done };
+        return { label: `Press ${a.keys}${holding.length ? ` while holding ${holding.join("+")}` : ""}`, ask: rule ?? (full ? undefined : flagged), run: [["input.key", { keys: a.keys }]], done };
       }
       case "type": {
         const { x, y } = a, text = String(a.text);
@@ -274,6 +369,22 @@ export function planner(access: Access = "safe") {
       }
       default:
         return { label: name, error: `There is no action named ${name}.` };
+    }
+
+    /** Text that nobody has seen may now be in the terminal, so an Enter after it asks as well. */
+    function pasted(why: string): string {
+      typed.push({ text: "text that was dropped or pasted there" });
+      return why;
+    }
+
+    /** Why it asks before something is dropped. Both ends count: a file onto the trash, or the trash onto a file. */
+    function dropped(what: unknown, where: unknown, flagged: string | undefined, is_whole = true): string | undefined {
+      const names = [what, where].map((name) => String(name ?? "")), [, to] = names;
+      if (TERMINAL.test(to)) return pasted("What is dropped into a terminal is not checked like typed text.");
+      if (names.some((name) => (full ? DESTRUCTIVE : TARGETS).test(name))) return "This may be hard to undo.";
+      if (!full && PLACES.test(to)) return "This may move or copy files.";
+      if (!to || is_whole && !names[0]) return full ? flagged : "The model does not say what is dragged where.";
+      return full ? undefined : flagged;
     }
   }
 }

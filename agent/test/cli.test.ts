@@ -21,7 +21,8 @@ test("trennt Optionen, Befehle und Aufgabe", () => {
 });
 
 test("liest die Optionen einer Aufgabe, an jeder Stelle und mit Gleichheitszeichen", () => {
-  assert.deepEqual(parse(["--provider", "gemini", "x", "--access=full", "--yes"]), { name: "run", json: false, task: "x", turbo: false, provider: "gemini", access: "full", yes: true });
+  assert.deepEqual(parse(["--provider", "gemini", "x", "--access=full", "--yes"]), { name: "run", json: false, task: "x", turbo: false, provider: "gemini", access: "full", window: false, yes: true });
+  assert.deepEqual([parse(["--monitor", "2", "x"]).monitor, parse(["x", "--monitor=all"]).monitor, parse(["x"]).monitor, parse(["--window", "x"]).window], [2, "all", undefined, true]);
   assert.deepEqual([parse(["x"]).access, parse(["x"]).yes, parse(["--turbo", "x"]).turbo], ["safe", false, true]);
 });
 
@@ -33,6 +34,10 @@ test("weist zurück, was nicht eindeutig ist", () => {
   refused(["--provider", "openai", "x"], /needs one of/);
   refused(["--access=root", "x"], /safe, full/);
   refused(["--yes=1", "x"], /Unknown option/);
+  for (const wrong of ["0", "-1", "1.5", "both", ""]) refused([`--monitor=${wrong}`, "x"], /number from 1, or all/);
+  refused(["x", "--monitor"], /number from 1, or all/);
+  refused(["--monitor", "1", "--window", "x"], /either/);
+  refused(["--window=Files", "x"], /Unknown option/);
   refused(["--turbo", "--provider", "deepseek", "x"], /either/);
   refused(["x", "--json"], /first and alone/);
   refused(["status", "bar"], /in quotes: stoop "status bar"/);

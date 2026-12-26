@@ -38,6 +38,11 @@ impl Error {
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         Self { code, message: message.into() }
     }
+
+    pub fn and(self, more: &str) -> Self {
+        let message = self.message.trim_end_matches('.');
+        Self { message: format!("{message}. {more}"), ..self }
+    }
 }
 
 #[derive(Deserialize)]
@@ -125,9 +130,13 @@ pub async fn serve(stream: UnixStream, daemon: Arc<Daemon>) {
             let _ = queue.send(request);
         }
     }
-    client.leave();
+    let was_user = client.leave();
     drop((queue, out, connected));
     let _ = worker.await;
+    // One of the last actions could have held something again.
+    if was_user {
+        client.let_go();
+    }
     let _ = writer.await;
 }
 

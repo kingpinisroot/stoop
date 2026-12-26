@@ -14,6 +14,7 @@ mod input;
 mod kill;
 mod rpc;
 mod session;
+mod source;
 mod token;
 
 use std::{

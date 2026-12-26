@@ -13,8 +13,11 @@ export const CANCELLED = -32008;
 export const BLOCKED = -32009;
 
 export type Status = { state: "idle" | "busy" | "active" | "killed"; killed_by: string | null };
-/** The size of the shared screen. A session without a picture may not know it. */
-export type Session = { width: number | null; height: number | null };
+/** One of the shared screens: its area in the screenshot, and the one on the desktop in logical pixels. */
+export type Monitor = { x: number; width: number; height: number; desktop: { x: number; y: number; width: number; height: number } | null };
+/** The size of everything that is shared. A session without a picture may not know it. An old daemon does not name the
+ * monitors. */
+export type Session = { width: number | null; height: number | null; monitors?: Monitor[] };
 export type Shot = {
   mime: string;
   data: string;

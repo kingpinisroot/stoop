@@ -116,6 +116,46 @@ test("kommt der Text nirgends an, wird danach kein Enter gedrückt", async (t) =
   assert.match(results(model.seen[1])[0], /no text field/);
 });
 
+test("sagt dem Modell, was noch gehalten wird, und vergisst es nach einem Fehler", async (t) => {
+  let n = 0;
+  const held = () => (++n === 3 ? fail(-32005, "kaputt") : { held: ["ctrl"] });
+  const fake = await daemon(t, { "input.key": held, "input.pointer": held });
+  const hold: [string, object] = ["hold", { keys: "ctrl", critical: false }], type: [string, object] = ["type", { target: "F", x: 1, y: 1, text: "a", terminal: false, critical: false }];
+  const model = script(reply("a", hold), reply("b", type), reply("c", click()), reply("d", click()), reply("e", type), reply("fertig"));
+  await start(fake, model).outcome;
+  const told = results(model.seen[5]);
+  assert.match(told[0], /Done\.\nStill held: ctrl\. Call `release`/);
+  assert.match(told[1], /Text cannot be entered while something is held \(ctrl\)/);
+  assert.match(told[2], /Still held/);
+  assert.match(told[3], /^Failed: kaputt$/);
+  assert.doesNotMatch(told[4], /held/);
+  assert.deepEqual(fake.inputs(), ["input.key", "input.pointer", "input.pointer", "input.pointer", "input.text"]);
+});
+
+test("beim Ziehen zeigt die Rückfrage beide Enden, und nach einem Nein sind beide tabu", async (t) => {
+  const fake = await daemon(t, { "safety.confirm": () => ({ allowed: false, changed: false }) });
+  const model = script(reply("a", ["drag", { target: "x.pdf", x: 10, y: 20, to_target: "Papierkorb", to_x: 300, to_y: 400, critical: false }]), reply("b", ["click", { target: "Knopf", x: 305, y: 400, critical: false }]), reply("fertig"));
+  await start(fake, model).outcome;
+  const asked = fake.calls.filter(({ method }) => method === "safety.confirm").map(({ params }) => params);
+  assert.deepEqual(asked.map(({ at, to }) => [at, to]), [[[10, 20], [300, 400]], [[305, 400], undefined]]);
+  assert.match(asked[1].text, /declined something at this spot/);
+  assert.deepEqual(fake.inputs(), []);
+});
+
+test("die Wahl des Bildschirms geht an den Daemon, und das Modell erfährt, was es sieht", async (t) => {
+  const session = (monitors: number) => ({ width: 200, height: 100, monitors: Array(monitors).fill({ x: 0, width: 100, height: 100, desktop: null }) });
+  for (const [more, params, monitors, shows] of [
+    [{}, {}, 1, /screenshot of the whole screen,/], [{ monitor: 2 }, { monitor: 2 }, 1, /the whole screen/],
+    [{ monitor: "all" }, { monitor: "all" }, 2, /all 2 monitors side by side/], [{ window: true }, { window: true }, 1, /one window only/],
+  ] as [Partial<Options>, object, number, RegExp][]) {
+    let system = "";
+    const fake = await daemon(t, { "session.start": () => session(monitors) });
+    await start(fake, { seen: [], provider: { next: async (request) => (system = request.system, reply("fertig")) } }, more).outcome;
+    assert.deepEqual(fake.calls[0].params, params);
+    assert.match(system, shows);
+  }
+});
+
 test("ein unbrauchbarer Aufruf verhindert die ganze Antwort", async (t) => {
   const fake = await daemon(t);
   const model = script(reply("a", click(), ["quatsch", {}]), reply("fertig"));

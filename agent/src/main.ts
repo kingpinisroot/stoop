@@ -50,7 +50,7 @@ function say({ text, code }: Said): number {
   return code;
 }
 
-async function perform({ task, turbo, provider: wanted, access, yes }: Command): Promise<number> {
+async function perform({ task, turbo, provider: wanted, access, monitor, window, yes }: Command): Promise<number> {
   const stop = new AbortController();
   const { choice, provider, log, write } = prepare(turbo || undefined, wanted);
   const { daemon, close } = await open();
@@ -69,7 +69,7 @@ async function perform({ task, turbo, provider: wanted, access, yes }: Command):
 
     write({ at: new Date().toISOString(), task, provider: choice, access });
     const outcome = await run({
-      task, access, daemon, provider, signal: stop.signal, report: (step) => (write(step), print(step)),
+      task, access, monitor, window, daemon, provider, signal: stop.signal, report: (step) => (write(step), print(step)),
       instant: is_interactive() ? "scroll" : "all",
       consent: () => check(consents, recipient(choice, provider), "Run stoop in a terminal to answer, or add --yes.", async ({ host }) => {
         if (yes || !is_interactive()) return yes;

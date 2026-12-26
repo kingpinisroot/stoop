@@ -59,6 +59,11 @@ export type Options = {
   pause?: Pause;
   report: (step: StepLog) => void;
   phase?: (phase: Phase) => void;
+  /** A certain monitor, counted from 1 from left to right, or all of them. Without it, the one you picked in GNOME's
+   * dialog. */
+  monitor?: number | "all";
+  /** Share one window instead of a screen. */
+  window?: boolean;
   /** Which commands run at once, without the model. "scroll" is for a terminal: it has the focus, so keys would end up
    * there. */
   instant?: "all" | "scroll";
@@ -97,7 +102,12 @@ const WAITS = 3;
 /** The session of the task before this one may still be closing. Then it tries again this often, every 25 ms. */
 const TRIES = 20;
 
-const system = ({ image_width: width, image_height: height }: Shot, grid?: number) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of the whole screen, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. ${grid
+/** What the pictures show. For the usual single screen it says nothing more. */
+const scope = (screens: number, window: boolean) => window
+  ? "one window only, all other windows are hidden from you"
+  : screens > 1 ? `all ${screens} monitors side by side` : "the whole screen";
+
+const system = ({ image_width: width, image_height: height }: Shot, shows: string, grid?: number) => `You operate the user's Ubuntu desktop (GNOME) to carry out one task. You see a screenshot of ${shows}, ${width}x${height} pixels, and get a new one after every reply. Act on the newest one. ${grid
   ? `Coordinates are not pixels: x runs from 0 at the left edge to ${grid} at the right edge, y from 0 at the top edge to ${grid} at the bottom edge.`
   : "Coordinates are pixels in that screenshot."}
 
@@ -105,6 +115,7 @@ How to work:
 - Start every reply with one short sentence in the language of the task: what you see and what you do next. Older screenshots are removed, so note there what you need to remember.
 - Then call \`act\` once. Every reply takes seconds, so put all actions into it that you can already foresee on this screenshot, in order: for example click, type and press Enter, or all fields of a form and the button below them. They run one after another without a new screenshot in between. End the list where the next action depends on what the screen shows by then.
 - Aim at the center of an element.
+- Use \`drag\` to move things, for sliders and to select text or an area. To select several things, click them with \`modifiers\`.
 - Input goes to the window that has the focus, and that may be another one than you think. So always click into the target window or field first. \`type\` does this by itself and needs no click before it. Before \`key\`, put a click into the target in front of it, unless your last action already clicked or typed there.
 - Stay where the user is. If the task fits the window, tab, chat or document that is open now, or says "here", work there. Do not open or switch to another one unless the task needs it.
 - Check in the newest screenshot whether your last step worked. If it did not, try another way instead of repeating it.
@@ -132,8 +143,9 @@ const DONE = "Done.";
 const FAILED = "Not executed because an earlier action in this reply failed.";
 const PAUSED = "Not executed because the user paused you here. Now you may go on, but the user may have changed something. Look at the new screenshot first.";
 
-export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase: tell = () => {}, instant: at_once = "all", settle_ms = 0, consent, closing, max_steps = 50 }: Options): Promise<Outcome> {
-  const { begin: replan, plan } = planner(access);
+export async function run({ task, access = "safe", previous, daemon, provider, signal, pause = new Pause(), report, phase: tell = () => {}, instant: at_once = "all", settle_ms = 0, monitor, window = false, consent, closing, max_steps = 50 }: Options): Promise<Outcome> {
+  const { begin: replan, plan, sync, held } = planner(access);
+  const wanted = { ...(monitor === undefined ? {} : { monitor }), ...(window ? { window } : {}) };
   const { grid, picture } = provider, tools = toolbox(grid);
   const before = previous
     ? `For context, the previous task was ${JSON.stringify(previous.task)}. It ended like this: ${JSON.stringify(previous.outcome)}. `
@@ -144,7 +156,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   const tried = new Map<string, number>();
   const declined: [number, number][] = [];
   const kept = pictures();
-  let last = "", failures = 0, eager = true, now: Phase | undefined;
+  let last = "", failures = 0, eager = true, screens = 1, now: Phase | undefined;
   const phase = (next: Phase) => {
     if (next !== now) tell(now = next);
   };
@@ -170,6 +182,8 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       if (!reply.calls.length) return reply.text ? { done: true, text: reply.text } : { done: false, text: "The model gave no answer." };
       const failure = acted.actions.find(({ result }) => result !== DONE && result !== PAUSED);
       failures = failure ? failures + 1 : 0;
+      // It may have forgotten that, and with a held key everything else means something different.
+      if (held().length && results.length) results.at(-1)!.text += `\nStill held: ${held().join(", ")}. Call \`release\` as soon as you do not need it anymore.`;
       if (failure && failures === FAILURES) return { done: false, text: `Gave up after ${FAILURES} failed attempts. The last one: ${failure.label}: ${failure.result}` };
       // Without thinking, the model tends to go in circles, since it no longer sees the old pictures.
       const same = JSON.stringify(reply.calls.map(({ name, args }) => [name, args]));
@@ -192,13 +206,15 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   async function perform({ action, said }: Instant): Promise<Outcome> {
     const start = performance.now();
     phase("looking");
-    const { width, height } = await open();
+    let session = await open();
     try {
       await sleep(Math.max(settle_ms - since(start), 0), undefined, { signal });
       while (pause.on) {
         await rest();
-        await open();
+        session = await open();
       }
+      // In the middle of the first screen. The middle of two would be between them.
+      const { width, height } = session.monitors?.[0] ?? session;
       if (action.action === "scroll" && !(width && height)) throw new Error("stoopd did not say how big the screen is.");
       const { action: name, ...args } = action.action === "scroll" ? { ...action, x: Math.floor(width! / 2), y: Math.floor(height! / 2) } : { ...action, critical: false };
       const step = plan({ id: "", name, args });
@@ -229,7 +245,10 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     for (let tries = 1; ; tries++) {
       signal.throwIfAborted();
       try {
-        return await daemon.call<Session>("session.start");
+        const session = await daemon.call<Session>("session.start", wanted);
+        screens = session.monitors?.length || 1;
+        sync();
+        return session;
       } catch (error) {
         if (!(error instanceof RpcError) || error.code !== BUSY || tries === TRIES) throw error;
         await sleep(25, undefined, { signal });
@@ -256,7 +275,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       phase("thinking");
       const batch = begin(shot, pauses);
       try {
-        const reply = await provider.next({ system: system(shot, grid), tools, turns }, batch.signal, eager ? batch.listen : undefined);
+        const reply = await provider.next({ system: system(shot, scope(screens, window), grid), tools, turns }, batch.signal, eager ? batch.listen : undefined);
         await batch.settled();
         if (batch.paused() && !batch.answers.length) {
           waited--;
@@ -327,7 +346,8 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
       const step = plan(pixels(call, grid, shot));
       // After the user says no, the model likes to click the same spot again and name it differently, for
       // example "Cancel".
-      if (step.at && declined.some(([x, y]) => Math.hypot(x - step.at![0], y - step.at![1]) < NEAR)) step.ask ??= "You declined something at this spot before.";
+      const spots = [step.at, step.to].filter((spot) => spot !== undefined);
+      if (!step.error && spots.some(([a, b]) => declined.some(([x, y]) => Math.hypot(x - a, y - b) < NEAR))) step.ask ??= "You declined something at this spot before.";
       calls.push(call);
       steps.push(step);
       return step;
@@ -335,7 +355,7 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
 
     function add(call: Call) {
       const step = take(call);
-      if (step.error || step.ask) return void (waiting = true);
+      if (step.error || step.ask || step.waits) return void (waiting = true);
       running = running.then(async () => {
         // Once set here, it always skips: neither an error nor a pause goes away again.
         if (thrown || batch.paused() || answers.length && answers.at(-1) !== DONE) return;
@@ -418,10 +438,10 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
     if (others.length) lines.push(`Also: ${short(others.map((step) => step.label).join(", "), 200)}`);
     if (said) lines.push(`The model says: ${short(said, 200)}`);
     phase("asking");
-    const question = { title: "Allow the agent to do this?", text: lines.join("\n"), at: steps[0].at };
-    const answer = await attempt<{ allowed: boolean; changed: boolean }>("safety.confirm", question);
+    const question = { title: "Allow the agent to do this?", text: lines.join("\n"), at: steps[0].at, ...(steps[0].to && steps[0].at ? { to: steps[0].to } : {}) };
+    const answer = await attempt<{ allowed: boolean; changed: boolean; held?: string[] }>("safety.confirm", question);
     if (typeof answer === "string") return `Not executed, asking the user failed: ${answer}`;
-    if (!answer.allowed) declined.push(...critical.flatMap(({ at }) => (at ? [at] : [])));
+    if (!answer.allowed) declined.push(...critical.flatMap(({ at, to }) => [at, to].filter((spot) => spot !== undefined)));
     return !answer.allowed ? DECLINED : answer.changed ? CHANGED : "";
   }
 
@@ -443,8 +463,11 @@ export async function run({ task, access = "safe", previous, daemon, provider, s
   async function attempt<T>(method: string, params?: object): Promise<T | string> {
     signal.throwIfAborted();
     try {
-      return await daemon.call<T>(method, params);
+      const result = await daemon.call<T & { held?: string[] }>(method, params);
+      sync(result.held);
+      return result;
     } catch (error) {
+      sync(); // After an error the daemon lets go of everything.
       if (error instanceof RpcError && ![KILLED, CANCELLED, BLOCKED].includes(error.code)) return error.message;
       throw error;
     }

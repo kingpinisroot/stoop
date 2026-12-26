@@ -11,17 +11,21 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::future::select_all;
 use jpeg_encoder::{ColorType, Encoder};
 use pipewire as pw;
 use pw::spa::{
-    buffer::ChunkFlags,
+    buffer::{
+        ChunkFlags,
+        meta::{MetaVideoCrop, Metadata},
+    },
     param::{
         ParamType,
         format::{FormatProperties, MediaSubtype, MediaType},
         video::{VideoFormat, VideoInfoRaw},
     },
-    pod::{Pod, Value, object, property, serialize::PodSerializer},
-    utils::{Direction, Fraction, Rectangle, SpaTypes},
+    pod::{Pod, Property, Value, object, property, serialize::PodSerializer},
+    utils::{Direction, Fraction, Id, Rectangle, SpaTypes},
 };
 use tokio::{
     sync::watch,
@@ -39,6 +43,80 @@ const CALM_PIXELS: usize = 600;
 /// than one frame, so that what just started to move, like a window that minimizes, is still noticed.
 const GRACE: Duration = Duration::from_millis(40);
 
+/// The newest pictures of all streams, side by side from left to right.
+#[derive(Clone)]
+pub struct View(Vec<Arc<Frame>>);
+
+impl View {
+    pub fn size(&self) -> (u32, u32) {
+        (self.0.iter().map(|frame| frame.width).sum(), self.0.iter().map(|frame| frame.height).max().unwrap_or(0))
+    }
+
+    /// Where the picture of each stream is, in pixels: left edge, width and height.
+    pub fn areas(&self) -> impl Iterator<Item = (u32, u32, u32)> {
+        self.0.iter().scan(0, |right, frame| {
+            let left = *right;
+            *right += frame.width;
+            Some((left, frame.width, frame.height))
+        })
+    }
+
+    /// The number of the stream under a pixel, and the place in its own picture. Below a smaller one there is nothing.
+    #[cfg(feature = "input")]
+    pub fn find(&self, x: f64, y: f64) -> Option<(usize, f64, f64)> {
+        self.areas().enumerate().find_map(|(stream, (left, width, height))| {
+            let x = x - f64::from(left);
+            ((0.0..f64::from(width)).contains(&x) && (0.0..f64::from(height)).contains(&y)).then_some((stream, x, y))
+        })
+    }
+
+    /// The number of the stream and the fractions of its area on the desktop, for the center of a pixel.
+    #[cfg(feature = "input")]
+    pub fn spot(&self, x: f64, y: f64) -> Option<(usize, f64, f64)> {
+        let (stream, x, y) = self.find(x, y)?;
+        let frame = &self.0[stream];
+        let at = |at: f64, start: u32, size: u32| (at + f64::from(start) + 0.5) / f64::from(size);
+        Some(match &frame.window {
+            None => (stream, at(x, 0, frame.width), at(y, 0, frame.height)),
+            // Its shadow and its round corners belong to the picture, but behind them is another window.
+            Some(_) if frame.data[(y as usize * frame.width as usize + x as usize) * 4 + 3] < 128 => return None,
+            Some(window) => (stream, at(x, window.x, window.of.0), at(y, window.y, window.of.1)),
+        })
+    }
+
+    /// The 120x60 pixels around a point, less at the edge of its picture.
+    #[cfg(feature = "input")]
+    pub fn around(&self, x: f64, y: f64) -> Vec<[u8; 4]> {
+        self.find(x, y).map(|(stream, x, y)| self.0[stream].around(x as u32, y as u32)).unwrap_or_default()
+    }
+
+    fn calm_since(&self) -> Instant {
+        self.0.iter().map(|frame| frame.calm_since).max().expect("there is at least one stream")
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// One picture of everything. With a single stream that is its own, without a copy.
+    fn whole(&self) -> Arc<Frame> {
+        let [first, _, ..] = &self.0[..] else { return self.0[0].clone() };
+        let (width, height) = self.size();
+        let mut data = vec![0; width as usize * height as usize * 4];
+        for (frame, (left, ..)) in self.0.iter().zip(self.areas()) {
+            let (row, left) = (frame.width as usize * 4, left as usize * 4);
+            for (to, from) in data.chunks_exact_mut(width as usize * 4).zip(frame.data.chunks_exact(row)) {
+                let to = &mut to[left..left + row];
+                to.copy_from_slice(from);
+                if frame.color != first.color {
+                    to.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel.swap(0, 2));
+                }
+            }
+        }
+        Arc::new(Frame { calm_since: self.calm_since(), width, height, color: first.color, data, window: None })
+    }
+}
+
 pub struct Frame {
     /// Since when nothing notable has moved.
     calm_since: Instant,
@@ -46,6 +124,35 @@ pub struct Frame {
     pub height: u32,
     color: ColorType,
     data: Vec<u8>,
+    /// Only for a window: which part of the stream it is.
+    #[cfg_attr(not(feature = "input"), expect(dead_code))]
+    window: Option<Cut>,
+}
+
+/// GNOME streams a window in a corner of an area as big as the screen. What lies next to it is not the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cut {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    /// Size of the whole area
+    of: (u32, u32),
+}
+
+impl Cut {
+    fn new(crop: Option<&MetaVideoCrop>, of: (u32, u32)) -> Option<Self> {
+        let region = crop?.meta_region();
+        let (at, size) = (region.position(), region.size());
+        let (x, y) = (u32::try_from(at.x).ok()?, u32::try_from(at.y).ok()?);
+        Self::within(x, y, size.width, size.height, of)
+    }
+
+    fn within(x: u32, y: u32, width: u32, height: u32, of: (u32, u32)) -> Option<Self> {
+        // While a window grows, its stream may still be too small for it.
+        let (width, height) = (width.min(of.0.checked_sub(x)?), height.min(of.1.checked_sub(y)?));
+        (width > 0 && height > 0).then_some(Self { x, y, width, height, of })
+    }
 }
 
 impl Frame {
@@ -141,16 +248,16 @@ pub struct Size {
 /// JPEG as Base64, its width and height.
 type Encoded = Result<(String, u32, u32), String>;
 
-fn encode(frame: Arc<Frame>, size: Size) -> Work<Encoded> {
+fn encode(view: View, size: Size) -> Work<Encoded> {
     spawn_blocking(move || {
-        let (jpeg, width, height) = frame.jpeg(size.quality, size.max_pixels)?;
+        let (jpeg, width, height) = view.whole().jpeg(size.quality, size.max_pixels)?;
         Ok((STANDARD.encode(jpeg), width, height))
     })
 }
 
 /// A screenshot whose picture may still be encoding.
 pub struct Shot {
-    pub frame: Arc<Frame>,
+    pub view: View,
     /// Whether nothing moved anymore.
     pub settled: bool,
     pub encoded: Work<Encoded>,
@@ -165,62 +272,96 @@ pub struct Wait {
 
 type Frames = watch::Sender<Option<Arc<Frame>>>;
 
-pub struct Capture {
+/// The streams of a session. All of them live and end together.
+pub struct Capture(Vec<Stream>);
+
+struct Stream {
     frames: watch::Receiver<Option<Arc<Frame>>>,
     quit: pw::channel::Sender<()>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl Capture {
-    /// Starts the stream and waits for the first picture.
-    pub async fn start(fd: OwnedFd, node: u32, kill: Kill) -> Result<Self, String> {
+impl Stream {
+    fn start(fd: OwnedFd, node: u32, is_window: bool) -> Result<Self, String> {
         let (tx, frames) = watch::channel(None);
         let (quit, quit_rx) = pw::channel::channel();
         let thread = std::thread::Builder::new()
             .name("stoopd-pipewire".into())
             .spawn(move || {
-                if let Err(e) = run(fd, node, tx, quit_rx) {
+                if let Err(e) = run(fd, node, is_window, tx, quit_rx) {
                     log!("PipeWire: {e}");
                 }
             })
             .map_err(|e| e.to_string())?;
-        let capture = Self { frames, quit, thread: Mutex::new(Some(thread)) };
+        Ok(Self { frames, quit, thread: Mutex::new(Some(thread)) })
+    }
+}
+
+impl Capture {
+    /// Starts all streams, each with its own connection and node, and waits for the first picture of each.
+    /// For a window, no picture counts without its exact place in the stream.
+    pub async fn start(nodes: Vec<(OwnedFd, u32)>, is_window: bool, kill: Kill) -> Result<Self, String> {
+        // If one of them does not start, the ones before it end with this.
+        let mut capture = Self(Vec::new());
+        for (fd, node) in nodes {
+            capture.0.push(Stream::start(fd, node, is_window)?);
+        }
         tokio::spawn({
-            let (quit, ended) = (capture.quit.clone(), capture.ended());
+            let (quits, ended) = (capture.0.iter().map(|stream| stream.quit.clone()).collect::<Vec<_>>(), capture.ended());
             async move {
-                tokio::select! {
-                    _ = kill.wait() => { let _ = quit.send(()); }
-                    _ = ended => {}
+                tokio::select! { _ = kill.wait() => {}, _ = ended => {} }
+                // Also when only one of them broke: the others must not go on alone.
+                for quit in quits {
+                    let _ = quit.send(());
                 }
             }
         });
-        let mut frames = capture.frames.clone();
-        let first = timeout(Duration::from_secs(5), frames.wait_for(Option::is_some)).await.map(|r| r.is_ok());
-        match first {
-            Ok(true) => Ok(capture),
-            Ok(false) => Err("the PipeWire stream ended before the first frame".into()),
-            Err(_) => {
-                capture.stop().await;
-                Err("no frame within 5 s".into())
+        let first = async {
+            for stream in &capture.0 {
+                let mut frames = stream.frames.clone();
+                frames.wait_for(Option::is_some).await.map_err(|_| "the PipeWire stream ended before the first frame")?;
             }
+            Ok(())
+        };
+        let ready = timeout(Duration::from_secs(5), first).await.unwrap_or(Err("no frame within 5 s"));
+        if let Err(why) = ready {
+            capture.stop().await;
+            return Err(why.into());
         }
+        Ok(capture)
     }
 
     /// A stream without PipeWire. `work` is what its thread does until it ends.
     #[cfg(all(test, feature = "input"))]
     pub fn fake(work: impl FnOnce() + Send + 'static) -> Self {
         let thread = Mutex::new(Some(std::thread::spawn(work)));
-        Self { frames: watch::channel(None).1, quit: pw::channel::channel().0, thread }
+        Self(vec![Stream { frames: watch::channel(None).1, quit: pw::channel::channel().0, thread }])
     }
 
-    /// Returns as soon as the picture stream ends.
+    /// Two gray screens of 100x100 pixels side by side. They live as long as the second value.
+    #[cfg(all(test, feature = "input"))]
+    pub fn still() -> (Self, impl Send + Sync + 'static) {
+        let frame =
+            || Frame { calm_since: Instant::now(), width: 100, height: 100, color: ColorType::Bgra, data: vec![90; 40_000], window: None };
+        let screens = [(); 2].map(|_| watch::channel(Some(Arc::new(frame()))));
+        let stream =
+            |frames: &watch::Receiver<_>| Stream { frames: frames.clone(), quit: pw::channel::channel().0, thread: Mutex::default() };
+        (Self(screens.iter().map(|(_, frames)| stream(frames)).collect()), screens)
+    }
+
+    /// Returns as soon as one of the picture streams ends.
     pub fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut frames = self.frames.clone();
-        async move { while frames.changed().await.is_ok() {} }
+        let ends = self.0.iter().map(|stream| {
+            let mut frames = stream.frames.clone();
+            Box::pin(async move { while frames.changed().await.is_ok() {} })
+        });
+        let ends = select_all(ends.collect::<Vec<_>>());
+        async move { drop(ends.await) }
     }
 
-    pub fn size(&self) -> Option<(u32, u32)> {
-        self.frames.borrow().as_ref().map(|f| (f.width, f.height))
+    /// What is on the screen right now, calm or not.
+    pub fn view(&self) -> Option<View> {
+        self.0.iter().map(|stream| stream.frames.borrow().clone()).collect::<Option<_>>().map(View)
     }
 
     /// Newest picture, once nothing has moved for `calm`. The second value says whether that happened
@@ -228,7 +369,7 @@ impl Capture {
     /// before, something must have changed since then or `react` must have passed. Otherwise the picture
     /// sometimes still showed the state before the click.
     #[cfg(any(feature = "input", test))]
-    pub async fn frame(&self, input: Option<Instant>, wait: &Wait) -> Result<(Arc<Frame>, bool), String> {
+    pub async fn frame(&self, input: Option<Instant>, wait: &Wait) -> Result<(View, bool), String> {
         self.settle(input, wait, |_| {}).await
     }
 
@@ -236,64 +377,72 @@ impl Capture {
     /// after all, that work is lost and the new picture is encoded.
     pub async fn shot(&self, input: Option<Instant>, wait: &Wait, size: Size) -> Result<Shot, String> {
         let mut early = None;
-        let (frame, settled) = self.settle(input, wait, |frame| early = Some((frame.clone(), encode(frame.clone(), size)))).await?;
+        let (view, settled) = self.settle(input, wait, |view| early = Some((view.clone(), encode(view.clone(), size)))).await?;
         let encoded = match early {
-            Some((same, encoded)) if Arc::ptr_eq(&same, &frame) => encoded,
-            _ => encode(frame.clone(), size),
+            Some((same, encoded)) if same.is_same(&view) => encoded,
+            _ => encode(view.clone(), size),
         };
-        Ok(Shot { frame, settled, encoded })
+        Ok(Shot { view, settled, encoded })
     }
 
     /// Calls `likely` at most once, with the picture that will probably be the result. That is after half of the
     /// calm time: right after a click the first change is rarely the last one, and half is enough to encode.
-    async fn settle(&self, input: Option<Instant>, wait: &Wait, likely: impl FnOnce(&Arc<Frame>)) -> Result<(Arc<Frame>, bool), String> {
-        let mut frames = self.frames.clone();
+    async fn settle(&self, input: Option<Instant>, wait: &Wait, likely: impl FnOnce(&View)) -> Result<(View, bool), String> {
+        let mut streams: Vec<_> = self.0.iter().map(|stream| stream.frames.clone()).collect();
         let start = Instant::now();
         let mut likely = Some(likely);
         loop {
-            let frame = frames.borrow_and_update().clone().ok_or("no frame yet")?;
+            let now = streams.iter_mut().map(|frames| frames.borrow_and_update().clone());
+            let view = View(now.collect::<Option<_>>().ok_or("no frame yet")?);
+            // All of them have to be calm, but one is enough for a reaction.
+            let calm_since = view.calm_since();
             let calm_at = match input {
-                Some(_) => frame.calm_since.max(start) + wait.calm,
-                None => (frame.calm_since + wait.calm).max(start + GRACE.min(wait.calm)),
+                Some(_) => calm_since.max(start) + wait.calm,
+                None => (calm_since + wait.calm).max(start + GRACE.min(wait.calm)),
             };
-            let react_at = input.filter(|at| frame.calm_since < *at).map(|at| at + wait.react);
+            let react_at = input.filter(|at| calm_since < *at).map(|at| at + wait.react);
             let ready_at = react_at.map_or(calm_at, |at| at.max(calm_at));
             let now = Instant::now();
             if now >= ready_at {
-                return Ok((frame, true));
+                return Ok((view, true));
             }
             if now >= start + wait.max {
-                return Ok((frame, false));
+                return Ok((view, false));
             }
             // Without a reaction to the input yet, this is hardly the final picture.
             let likely_at = calm_at - wait.calm / 2;
             let is_due = react_at.is_none() && now >= likely_at;
             if let Some(likely) = likely.take_if(|_| is_due) {
-                likely(&frame);
+                likely(&view);
             }
             let next = if likely.is_some() && react_at.is_none() { likely_at } else { ready_at };
-            if let Ok(Err(_)) = timeout(next.min(start + wait.max) - now, frames.changed()).await {
+            let changed = select_all(streams.iter_mut().map(|frames| Box::pin(frames.changed())));
+            if let Ok((Err(_), ..)) = timeout(next.min(start + wait.max) - now, changed).await {
                 return Err("the video stream has ended".into());
             }
         }
     }
 
     pub async fn stop(&self) {
-        let _ = self.quit.send(());
-        let thread = self.thread.lock().unwrap().take();
-        if let Some(thread) = thread {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        for stream in &self.0 {
+            let _ = stream.quit.send(());
+        }
+        for stream in &self.0 {
+            let thread = stream.thread.lock().unwrap().take();
+            if let Some(thread) = thread {
+                let _ = spawn_blocking(move || thread.join()).await;
+            }
         }
     }
 }
 
-impl Drop for Capture {
+impl Drop for Stream {
     fn drop(&mut self) {
         let _ = self.quit.send(());
     }
 }
 
-fn run(fd: OwnedFd, node: u32, frames: Frames, quit: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
+fn run(fd: OwnedFd, node: u32, is_window: bool, frames: Frames, quit: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -325,12 +474,16 @@ fn run(fd: OwnedFd, node: u32, frames: Frames, quit: pw::channel::Receiver<()>) 
                 }
             }
         })
-        .param_changed(|_, format, id, param| {
+        .param_changed(move |stream, format, id, param| {
             if let Some(param) = param.filter(|_| id == ParamType::Format.as_raw())
                 && format.parse(param).is_ok()
             {
                 let (size, max) = (format.size(), format.max_framerate());
                 log!("PipeWire: {:?} {}x{}, at most {}/{} fps", format.format(), size.width, size.height, max.num, max.denom);
+                let crop = wanted_crop();
+                if is_window && let Err(e) = stream.update_params(&mut [Pod::from_bytes(&crop).expect("our own request is valid")]) {
+                    log!("PipeWire: {e}");
+                }
             }
         })
         .process(move |stream, format| {
@@ -339,10 +492,15 @@ fn run(fd: OwnedFd, node: u32, frames: Frames, quit: pw::channel::Receiver<()>) 
             while let Some(buffer) = stream.dequeue_buffer() {
                 newest = Some(buffer);
             }
-            if let Some(mut buffer) = newest
-                && let Some(data) = buffer.datas_mut().first_mut()
-            {
-                store(data, format, &frames, &mut spare);
+            let Some(mut buffer) = newest else { return };
+            let size = format.size();
+            let window = Cut::new(buffer.find_meta(), (size.width, size.height));
+            if is_window && window.is_none() {
+                log!("PipeWire: no picture, because GNOME did not say where the window is in it");
+                return;
+            }
+            if let Some(data) = buffer.datas_mut().first_mut() {
+                store(data, format, window.filter(|_| is_window), &frames, &mut spare);
             }
         })
         .register()?;
@@ -365,7 +523,7 @@ fn run(fd: OwnedFd, node: u32, frames: Frames, quit: pw::channel::Receiver<()>) 
 }
 
 /// `spare` is the memory of the second-to-last picture, so not every picture requests 6 MB anew.
-fn store(data: &mut pw::spa::buffer::Data, format: &VideoInfoRaw, frames: &Frames, spare: &mut Vec<u8>) {
+fn store(data: &mut pw::spa::buffer::Data, format: &VideoInfoRaw, window: Option<Cut>, frames: &Frames, spare: &mut Vec<u8>) {
     let kind = data.type_();
     let chunk = data.chunk();
     let (offset, stride) = (chunk.offset() as usize, chunk.stride() as usize);
@@ -385,16 +543,18 @@ fn store(data: &mut pw::spa::buffer::Data, format: &VideoInfoRaw, frames: &Frame
     }
     let mut pixels = std::mem::take(spare);
     pixels.clear();
-    pixels.reserve_exact(row * rows);
-    for line in bytes[offset..].chunks(stride).take(rows) {
-        pixels.extend_from_slice(&line[..row]);
+    let Cut { x, y, width, height, .. } = window.unwrap_or(Cut { x: 0, y: 0, width, height, of: (width, height) });
+    let (left, row) = (x as usize * 4, width as usize * 4);
+    pixels.reserve_exact(row * height as usize);
+    for line in bytes[offset..].chunks(stride).take(rows).skip(y as usize).take(height as usize) {
+        pixels.extend_from_slice(&line[left..left + row]);
     }
     let now = Instant::now();
     let calm_since = match &*frames.borrow() {
         Some(last) if is_calm(&last.data, &pixels, row) => last.calm_since,
         _ => now,
     };
-    let old = frames.send_replace(Some(Arc::new(Frame { calm_since, width, height, color, data: pixels })));
+    let old = frames.send_replace(Some(Arc::new(Frame { calm_since, width, height, color, data: pixels, window })));
     match old {
         // If someone is still reading the old picture, the next frame allocates new memory.
         Some(old) => *spare = Arc::try_unwrap(old).map(|f| f.data).unwrap_or_default(),
@@ -414,6 +574,17 @@ fn is_calm(before: &[u8], now: &[u8], row: usize) -> bool {
         }
     }
     true
+}
+
+/// Asks for the place of the window in the stream together with every picture.
+fn wanted_crop() -> Vec<u8> {
+    let crop = object!(
+        SpaTypes::ObjectParamMeta,
+        ParamType::Meta,
+        Property::new(pw::spa::sys::SPA_PARAM_META_type, Value::Id(Id(MetaVideoCrop::META_TYPE))),
+        Property::new(pw::spa::sys::SPA_PARAM_META_size, Value::Int(size_of::<MetaVideoCrop>() as i32)),
+    );
+    PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(crop)).expect("the request can be serialized").0.into_inner()
 }
 
 fn offered_format() -> Vec<u8> {
@@ -469,7 +640,11 @@ mod tests {
     use super::*;
 
     fn picture() -> Option<Arc<Frame>> {
-        Some(Arc::new(Frame { calm_since: Instant::now(), width: 2, height: 2, color: ColorType::Bgra, data: vec![200; 16] }))
+        Some(Arc::new(Frame { calm_since: Instant::now(), width: 2, height: 2, color: ColorType::Bgra, data: vec![200; 16], window: None }))
+    }
+
+    fn still(streams: Vec<watch::Receiver<Option<Arc<Frame>>>>) -> Capture {
+        Capture(streams.into_iter().map(|frames| Stream { frames, quit: pw::channel::channel().0, thread: Mutex::default() }).collect())
     }
 
     #[test]
@@ -516,7 +691,7 @@ mod tests {
                     data[(y * width + x) * 4] = 40;
                 }
             }
-            Frame { calm_since: Instant::now(), width: width as u32, height: height as u32, color: ColorType::Bgra, data }
+            Frame { calm_since: Instant::now(), width: width as u32, height: height as u32, color: ColorType::Bgra, data, window: None }
         };
         let (open, closed) = (page(true), page(false));
         assert_eq!(open.around(130, 100).len(), 120 * 60);
@@ -533,13 +708,13 @@ mod tests {
         let ms = Duration::from_millis;
         let wait = Wait { calm: ms(80), react: ms(250), max: ms(500) };
         let (tx, frames) = watch::channel(picture());
-        let capture = Capture { frames, quit: pw::channel::channel().0, thread: Mutex::default() };
+        let capture = still(vec![frames]);
         let within = |start: Instant, from, to| (ms(from)..ms(to)).contains(&start.elapsed());
 
         let start = Instant::now();
         let (frame, settled) = capture.frame(None, &wait).await.unwrap();
         assert!(settled && within(start, 80, 230));
-        assert_eq!(&frame.jpeg(85, u32::MAX).unwrap().0[..2], [0xff, 0xd8]);
+        assert_eq!(&frame.whole().jpeg(85, u32::MAX).unwrap().0[..2], [0xff, 0xd8]);
 
         // After input without effect it waits longer, after a reaction it does not.
         let start = Instant::now();
@@ -569,7 +744,7 @@ mod tests {
         let wait = Wait { calm: ms(200), react: ms(600), max: ms(3000) };
         let since = |calm_since| Some(Arc::new(Frame { calm_since, ..Arc::into_inner(picture().unwrap()).unwrap() }));
         let (tx, frames) = watch::channel(since(Instant::now() - ms(300)));
-        let capture = Capture { frames, quit: pw::channel::channel().0, thread: Mutex::default() };
+        let capture = still(vec![frames]);
         let within = |start: Instant, from, to| (ms(from)..ms(to)).contains(&start.elapsed());
 
         let start = Instant::now();
@@ -597,7 +772,7 @@ mod tests {
         });
         let (frame, settled) = capture.frame(None, &wait).await.unwrap();
         let (last, _tx) = animation.await.unwrap();
-        assert!(settled && Arc::ptr_eq(&frame, &last) && within(start, 520, 800));
+        assert!(settled && Arc::ptr_eq(&frame.0[0], &last) && within(start, 520, 800));
     }
 
     #[tokio::test]
@@ -607,7 +782,7 @@ mod tests {
         let size = Size { max_pixels: 32 * 32, quality: 80 };
         let picture = |color: u8| {
             let data = (0..64 * 64 * 4).map(|i| color.wrapping_add((i / 7) as u8)).collect();
-            Arc::new(Frame { calm_since: Instant::now(), width: 64, height: 64, color: ColorType::Bgra, data })
+            Arc::new(Frame { calm_since: Instant::now(), width: 64, height: 64, color: ColorType::Bgra, data, window: None })
         };
         let expected = |frame: &Frame| {
             let (jpeg, width, height) = frame.jpeg(size.quality, size.max_pixels).unwrap();
@@ -615,14 +790,14 @@ mod tests {
         };
         let first = picture(0);
         let (tx, frames) = watch::channel(Some(first.clone()));
-        let capture = Capture { frames, quit: pw::channel::channel().0, thread: Mutex::default() };
+        let capture = still(vec![frames]);
 
         // Nothing moves: the likely picture is the result, known well before the calm time is over.
         let (start, mut early) = (first.calm_since, Vec::new());
         let (frame, _) = capture.settle(None, &wait, |frame| early.push((frame.clone(), start.elapsed()))).await.unwrap();
-        assert!(early.len() == 1 && Arc::ptr_eq(&early[0].0, &frame) && (ms(200)..ms(400)).contains(&early[0].1));
+        assert!(early.len() == 1 && early[0].0.is_same(&frame) && (ms(200)..ms(400)).contains(&early[0].1));
         let shot = capture.shot(None, &wait, size).await.unwrap();
-        assert!(shot.settled && Arc::ptr_eq(&shot.frame, &first));
+        assert!(shot.settled && Arc::ptr_eq(&shot.view.0[0], &first));
         assert_eq!(shot.encoded.await.unwrap().unwrap(), expected(&first));
 
         // Something moves after the likely picture: the new one counts, and there is no second attempt.
@@ -640,11 +815,11 @@ mod tests {
         tx.send_replace(Some(first.clone()));
         move_later(&second);
         let (frame, _) = capture.settle(None, &wait, |frame| early.push(frame.clone())).await.unwrap();
-        assert!(early.len() == 1 && Arc::ptr_eq(&early[0], &first) && frame.data == second.data);
+        assert!(early.len() == 1 && Arc::ptr_eq(&early[0].0[0], &first) && frame.0[0].data == second.data);
         tx.send_replace(Some(picture(90)));
         move_later(&first);
         let shot = capture.shot(None, &wait, size).await.unwrap();
-        assert!(shot.settled && shot.frame.data == first.data);
+        assert!(shot.settled && shot.view.0[0].data == first.data);
         assert_eq!(shot.encoded.await.unwrap().unwrap(), expected(&first));
         assert_ne!(expected(&first), expected(&second));
 
@@ -652,5 +827,72 @@ mod tests {
         let mut early = 0;
         capture.settle(Some(Instant::now()), &wait, |_| early += 1).await.unwrap();
         assert_eq!(early, 0);
+    }
+    #[test]
+    fn several_screens_become_one_picture_and_every_pixel_finds_back() {
+        let frame = |width: u32, height: u32, color, value: u8| {
+            let data = [value, 0, 0, 255].repeat((width * height) as usize);
+            Arc::new(Frame { calm_since: Instant::now(), width, height, color, data, window: None })
+        };
+        let view = View(vec![frame(4, 3, ColorType::Bgra, 10), frame(2, 5, ColorType::Rgba, 20)]);
+        assert_eq!((view.size(), view.areas().collect::<Vec<_>>()), ((6, 5), vec![(0, 4, 3), (4, 2, 5)]));
+        let whole = view.whole();
+        let pixel = |x: usize, y: usize| whole.data[(y * 6 + x) * 4..][..4].to_vec();
+        assert_eq!(
+            (pixel(0, 0), pixel(3, 2), pixel(4, 0), pixel(5, 4)),
+            (vec![10, 0, 0, 255], vec![10, 0, 0, 255], vec![0, 0, 20, 255], vec![0, 0, 20, 255])
+        );
+        // Below the smaller screen there is nothing to click on.
+        assert_eq!(pixel(0, 3), [0; 4]);
+        #[cfg(feature = "input")]
+        {
+            assert_eq!(
+                [view.find(3.9, 2.0), view.find(4.0, 4.0), view.find(1.0, 3.0), view.find(6.0, 0.0), view.find(-1.0, 0.0)],
+                [Some((0, 3.9, 2.0)), Some((1, 0.0, 4.0)), None, None, None]
+            );
+            assert!(view.around(1.0, 4.0).is_empty() && view.around(5.0, 4.0).len() == 10);
+        }
+        // A single one is used as it is.
+        let single = View(vec![frame(4, 3, ColorType::Bgra, 10)]);
+        assert!(Arc::ptr_eq(&single.whole(), &single.0[0]));
+    }
+
+    #[tokio::test]
+    async fn all_screens_have_to_be_calm_and_one_reacts_for_all() {
+        let ms = Duration::from_millis;
+        let wait = Wait { calm: ms(100), react: ms(600), max: ms(2000) };
+        let ((left, left_frames), (right, right_frames)) = (watch::channel(picture()), watch::channel(picture()));
+        let capture = still(vec![left_frames, right_frames]);
+        let start = Instant::now();
+        let moving = tokio::spawn(async move {
+            for _ in 0..15 {
+                right.send_replace(picture());
+                tokio::time::sleep(ms(20)).await;
+            }
+            right
+        });
+        let (view, settled) = capture.frame(Some(start), &wait).await.unwrap();
+        assert!(settled && view.0.len() == 2 && (ms(350)..ms(590)).contains(&start.elapsed()), "{:?}", start.elapsed());
+        // If one of them ends, the whole session does.
+        drop((left, moving.await.unwrap()));
+        timeout(ms(100), capture.ended()).await.unwrap();
+        assert!(capture.frame(None, &wait).await.is_err());
+    }
+    #[test]
+    #[cfg(feature = "input")]
+    fn only_the_window_itself_can_be_clicked() {
+        let of = (1000, 500);
+        assert_eq!(Cut::within(900, 0, 200, 100, of), Some(Cut { x: 900, y: 0, width: 100, height: 100, of }));
+        assert_eq!(
+            [Cut::within(1000, 0, 5, 5, of), Cut::within(0, 501, 5, 5, of), Cut::within(0, 0, 0, 5, of), Cut::new(None, of)],
+            [None; 4]
+        );
+        // A window of 4x4 pixels, its first column is only a shadow.
+        let data = [[0, 0, 0, 60], [9, 9, 9, 255], [9, 9, 9, 255], [9, 9, 9, 200]].concat().repeat(4);
+        let window = Cut::within(10, 20, 4, 4, of);
+        let view = View(vec![Arc::new(Frame { calm_since: Instant::now(), width: 4, height: 4, color: ColorType::Bgra, data, window })]);
+        assert_eq!(view.spot(1.0, 0.0), Some((0, 11.5 / 1000.0, 20.5 / 500.0)));
+        assert_eq!(view.spot(3.0, 3.0), Some((0, 13.5 / 1000.0, 23.5 / 500.0)));
+        assert_eq!([view.spot(0.0, 2.0), view.spot(4.0, 0.0), view.spot(0.0, 4.0)], [None; 3]);
     }
 }
