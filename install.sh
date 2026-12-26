@@ -10,7 +10,7 @@
 set -eu
 umask 022
 
-VERSION=0.3.1
+VERSION=0.4.0
 RELEASES=https://github.com/kingpinisroot/stoop/releases/download
 ID=io.github.kingpinisroot.stoop
 : "${HOME:?HOME is not set}"

@@ -244,7 +244,7 @@ fn is_firm(clause: &[String]) -> bool {
 }
 
 fn clauses(text: &str) -> impl DoubleEndedIterator<Item = Vec<String>> {
-    text.split([',', '.', '!', '?', '…', ';', '–', '—']).map(words).filter(|clause| !clause.is_empty())
+    text.split([',', '.', '!', '?', '…', ';', '–', '\u{2014}']).map(words).filter(|clause| !clause.is_empty())
 }
 
 /// Whether nothing but stopping is meant, also with weak words like "nein" or "genug".
