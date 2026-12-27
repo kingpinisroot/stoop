@@ -5,6 +5,7 @@
 //! second and reports a "stop" immediately, even without the name before it.
 
 pub mod mic;
+pub mod piper;
 pub mod segment;
 pub mod speak;
 pub mod stt;

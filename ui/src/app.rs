@@ -1,6 +1,7 @@
 //! State and flow of the control center.
 
 use std::{
+    path::PathBuf,
     process::Command,
     sync::{
         Arc,
@@ -23,19 +24,21 @@ use crate::{
     agent::{self, Access, Job, Outcome, Phase, Recipient},
     floating::{self, Answer, Look},
     marker::{self, Target},
-    models::{Model, VAD},
+    models::{Model, Part, VAD},
     orb::{Mood, Orb},
     providers::{Field, Provider, Providers, Typed},
-    settings::{self, Language},
+    settings::{self, Engine, Language},
     shortcut,
     stoopd::{Status, Stoopd},
     theme,
     view::view,
     voice::{
-        self, Busy, Voice, speak,
+        self, Busy, Voice, piper,
+        speak::{Plan, Speaker, Speech},
         stt::{Backend, Place},
         words,
     },
+    voices::{Sample, Voices},
 };
 
 pub const WIDTH: f32 = 400.0;
@@ -54,6 +57,7 @@ const LINES: usize = 12;
 pub enum Tab {
     #[default]
     Control,
+    Voice,
     Providers,
 }
 
@@ -69,7 +73,8 @@ pub enum Message {
     Cancelled,
     KillDone(Duration),
     Answered(Result<(), String>),
-    Spoken,
+    /// This text is over, and what went wrong with it.
+    Spoken(u64, Option<String>),
     Talk(bool),
     /// Mouse button or focus released, anywhere
     Release,
@@ -98,8 +103,25 @@ pub enum Message {
     /// Your answer to whether the model provider may get screenshots.
     Consent(bool),
     Download(bool),
-    Progress(u64),
-    Downloaded(Result<(), String>),
+    /// Of this download, so many bytes are there.
+    Progress(u64, u64),
+    Downloaded(u64, Result<(), String>),
+    Engine(Engine),
+    /// Language of the results that are read aloud
+    SpokenLanguage(Language),
+    /// Read results in this voice.
+    Choose(&'static piper::Voice),
+    /// Play a sample, or stop it.
+    Preview(Option<Sample>),
+    /// Download a voice, or stop that.
+    Fetch(Option<&'static piper::Voice>),
+    /// Of this download, so many bytes are there.
+    Fetching(u64, u64),
+    Fetched(u64, Result<(), String>),
+    /// The Piper you installed yourself, if there is one
+    Found(Option<PathBuf>),
+    /// Delete a voice from this computer.
+    Remove(&'static piper::Voice),
     Tick(Instant),
     /// Show where the agent clicks, or not.
     Marker(bool),
@@ -152,6 +174,8 @@ pub struct Disclosure {
 
 /// Missing speech models: prompt and progress
 pub struct Offer {
+    /// What an earlier attempt still reports does not count.
+    id: u64,
     pub models: Vec<&'static Model>,
     /// Bytes, as soon as the download runs
     pub done: Option<u64>,
@@ -171,9 +195,19 @@ impl Drop for Offer {
     }
 }
 
+/// A text that is being read aloud
+struct Speaking {
+    id: u64,
+    speech: Speech,
+    task: task::Handle,
+    /// If it is only a preview
+    sample: Option<Sample>,
+}
+
 pub struct App {
     pub tab: Tab,
     pub providers: Providers,
+    pub voices: Voices,
     pub settings: settings::Settings,
     /// Whether Gemini does the tasks, no matter if because of the switch or as the configured provider
     pub turbo: bool,
@@ -189,6 +223,8 @@ pub struct App {
     pub draft: String,
     pub lines: Vec<Line>,
     pub offer: Option<Offer>,
+    /// Counts the offers.
+    offers: u64,
     pub disclosure: Option<Disclosure>,
     pub orb: Orb,
     floating: Option<floating::Handle>,
@@ -233,7 +269,9 @@ pub struct App {
     loading: bool,
     /// The recording has ended, the text is not there yet.
     decoding: bool,
-    speaking: Option<task::Handle>,
+    speaking: Option<Speaking>,
+    /// Counts the texts that were read aloud.
+    texts: u64,
     runs: u64,
     last_tick: Option<Instant>,
 }
@@ -271,6 +309,11 @@ fn ask_calm() -> Task<Message> {
     Task::perform(async move { spawn_blocking(ask).await.unwrap_or(false) }, Message::Calm)
 }
 
+/// A program has to say itself whether it is Piper, and in Python that takes seconds. The window does not wait for it.
+fn find_piper() -> Task<Message> {
+    Task::perform(async { spawn_blocking(piper::in_path).await.ok().flatten() }, Message::Found)
+}
+
 fn connect(delay: Duration) -> Task<Message> {
     let open = async move {
         tokio::time::sleep(delay).await;
@@ -284,29 +327,33 @@ impl App {
         let (mut app, voice) = Self::new(settings::Settings::load(), Backend::all(), Providers::new(settings::env_file()));
         let floating = if app.settings.orb_hidden { Task::none() } else { app.float() };
         let shortcut = if app.settings.no_shortcut { Task::none() } else { app.listen() };
-        (app, Task::batch([voice, connect(Duration::ZERO), ask_calm(), floating, shortcut]))
+        let own = if app.voices.speaker.piper.has_own() { Task::none() } else { find_piper() };
+        (app, Task::batch([voice, connect(Duration::ZERO), ask_calm(), floating, shortcut, own]))
     }
 
     fn new(settings: settings::Settings, backends: Vec<Backend>, providers: Providers) -> (Self, Task<Message>) {
         let (voice, events) = Voice::new();
         let backend = backends.iter().find(|backend| backend.id == settings.speech_model).or(backends.first()).cloned();
         voice.select(backend.clone(), settings.language);
+        let voices = Voices::new(Speaker::known());
         let app = Self {
             tab: Tab::default(),
             turbo: settings.is_turbo() || providers.configured == Provider::Gemini,
             providers,
+            can_speak: voices.speaker.can_speak(&settings),
+            voices,
             settings,
             backends,
             backend,
             access: Access::Safe,
             hands_free: false,
-            can_speak: speak::is_available(),
             worker: agent::Worker::default(),
             is_expecting: false,
             run: None,
             draft: String::new(),
             lines: Vec::new(),
             offer: None,
+            offers: 0,
             disclosure: None,
             orb: Orb::default(),
             floating: None,
@@ -336,6 +383,7 @@ impl App {
             loading: false,
             decoding: false,
             speaking: None,
+            texts: 0,
             runs: 0,
             last_tick: None,
         };
@@ -364,6 +412,14 @@ impl App {
         // Nothing new appears on the screen while an agent looks at it or while you speak.
         if self.floating.is_none() || self.is_locked() || self.is_heard() {
             self.answer = None;
+        }
+        // The kill switch stops everything, so this too.
+        if self.is_down() {
+            self.stop_downloads();
+        }
+        self.settle();
+        if let Some(fetch) = &self.voices.fetch {
+            fetch.is_seen.store(self.tab == Tab::Voice && !self.is_locked(), Ordering::Relaxed);
         }
         let (mood, still) = self.face();
         self.orb.show(mood, still);
@@ -432,7 +488,13 @@ impl App {
             }
             Message::Answered(Ok(())) | Message::Unlockable => {}
             Message::Answered(Err(why)) => self.note = Some(why),
-            Message::Spoken => self.speaking = None,
+            Message::Spoken(id, problem) if self.speaking.as_ref().is_some_and(|speaking| speaking.id == id) => {
+                self.speaking = None;
+                if let Some(problem) = problem {
+                    self.voices.feedback = Some(Err(problem));
+                }
+            }
+            Message::Spoken(..) => {}
             Message::Talk(true) => return self.press(),
             Message::Talk(false) | Message::Release => self.release(),
             Message::Focus(on) => {
@@ -492,6 +554,28 @@ impl App {
                 self.selected();
                 self.is_voice_ready();
             }
+            Message::Engine(engine) if !self.is_locked() => {
+                self.settings.speech_engine = engine;
+                self.voice_changed();
+            }
+            Message::SpokenLanguage(language) if !self.is_locked() => {
+                self.settings.speech_language = language;
+                self.voice_changed();
+            }
+            Message::Choose(voice) if !self.is_locked() => {
+                self.settings.choose(voice);
+                self.voice_changed();
+            }
+            // Silence is always allowed.
+            Message::Preview(None) if self.sample().is_some() => self.hush(),
+            Message::Preview(Some(sample)) if !self.is_locked() => return self.preview(sample),
+            Message::Fetch(Some(voice)) if !self.is_locked() && self.voices.fetch.is_none() => return self.fetch(voice),
+            Message::Fetch(None) if !self.is_locked() => self.voices.cancel(),
+            Message::Remove(voice) if !self.is_locked() => {
+                self.hush();
+                self.voices.remove(voice);
+                self.can_speak = self.voices.speaker.can_speak(&self.settings);
+            }
             Message::Draft(draft) if !self.is_locked() => self.draft = draft,
             // Without a daemon, the text stays in the field.
             Message::Submit if !self.is_locked() && self.stoopd.is_some() => {
@@ -512,11 +596,20 @@ impl App {
             | Message::Provider(_)
             | Message::Field(..)
             | Message::Clear(_)
-            | Message::Save => {}
+            | Message::Save
+            | Message::Engine(_)
+            | Message::SpokenLanguage(_)
+            | Message::Choose(_)
+            | Message::Preview(_)
+            | Message::Fetch(_)
+            | Message::Remove(_) => {}
             // Looking is always allowed. A key that was typed and not saved does not stay behind.
             Message::Tab(tab) if tab != self.tab => {
                 self.tab = tab;
                 self.providers.reload(self.turbo);
+                // You may have installed something by hand.
+                self.voices.is_stale = true;
+                self.voices.feedback = None;
             }
             Message::Tab(_) => {}
             Message::Consent(yes) => {
@@ -531,18 +624,22 @@ impl App {
                 self.note = Some("Nothing was sent, and the task did not start.".into());
             }
             Message::Download(yes) => return self.download(yes),
-            Message::Progress(done) => {
-                if let Some(offer) = &mut self.offer {
+            Message::Progress(id, done) => {
+                if let Some(offer) = self.offer.as_mut().filter(|offer| offer.id == id) {
                     offer.done = Some(done);
                 }
             }
-            Message::Downloaded(result) => {
+            Message::Downloaded(id, _) if self.offer.as_ref().is_none_or(|offer| offer.id != id) => {}
+            Message::Downloaded(_, result) => {
                 self.offer = None;
                 if result.is_ok() {
                     self.voice.prepare();
                 }
                 self.note = result.err();
             }
+            Message::Fetching(id, done) => self.voices.progress(id, done),
+            Message::Fetched(id, result) => self.voices.end(id, result),
+            Message::Found(program) => self.voices.found = program,
             Message::Marker(on) => {
                 self.settings.marker_hidden = !on;
                 self.settings.save();
@@ -658,9 +755,11 @@ impl App {
         self.run.is_some() || self.foreign || self.pending.is_some() || self.cancelling || self.is_down()
     }
 
-    /// Kill switch. First the message goes to the daemon, everything else is cleanup.
+    /// Kill switch. First the message goes to the daemon, everything else is cleanup. What runs in here also stops
+    /// without a daemon.
     fn kill(&mut self) -> Task<Message> {
         let killed = self.stoopd.as_ref().map(Stoopd::kill);
+        self.stop_downloads();
         self.stop_everything();
         let Some(killed) = killed else {
             self.note = Some("stoopd is not running, so nothing can act on the desktop.".into());
@@ -669,6 +768,12 @@ impl App {
         self.killing = true;
         self.note = None;
         Task::batch([Task::perform(killed, Message::KillDone), self.hold()])
+    }
+
+    /// What is already there stays for next time.
+    fn stop_downloads(&mut self) {
+        self.voices.cancel();
+        self.offer = None;
     }
 
     fn stop_everything(&mut self) {
@@ -839,13 +944,14 @@ impl App {
                     }
                     self.remember(run.task, &text);
                 }
+                // A voice that arrived during the run already reads its result.
+                self.settle();
                 if result != Outcome::Killed {
                     self.line(if result == Outcome::Error { Kind::Failure } else { Kind::Answer }, &text);
                 }
                 if self.settings.speak_results && self.can_speak && matches!(result, Outcome::Done | Outcome::Stopped) {
-                    let (task, handle) = Task::perform(speak::say(text, self.settings.language), |()| Message::Spoken).abortable();
-                    self.speaking = Some(handle);
-                    return task;
+                    let plan = self.voices.speaker.plan(&self.settings, &text);
+                    return self.speak(text, plan, None);
                 }
             }
         }
@@ -887,7 +993,10 @@ impl App {
             self.offer = None;
             return true;
         }
-        self.offer.get_or_insert(Offer { models: missing, done: None, go_on: Arc::default() });
+        if self.offer.is_none() {
+            self.offers += 1;
+            self.offer = Some(Offer { id: self.offers, models: missing, done: None, go_on: Arc::default() });
+        }
         false
     }
 
@@ -934,11 +1043,75 @@ impl App {
         self.settings.save();
     }
 
+    fn speak(&mut self, text: String, plan: Plan, sample: Option<Sample>) -> Task<Message> {
+        self.hush();
+        self.texts += 1;
+        let (id, speech) = (self.texts, Speech::default());
+        let said = self.voices.speaker.clone().say(speech.clone(), text, plan);
+        let (said, task) = Task::perform(said, move |problem| Message::Spoken(id, problem)).abortable();
+        self.speaking = Some(Speaking { id, speech, task, sample });
+        said
+    }
+
     fn hush(&mut self) {
         if let Some(speaking) = self.speaking.take() {
-            speaking.abort();
-            speak::hush();
+            // The processes end here and now. The task only follows as soon as someone polls it, on `Close` never.
+            speaking.speech.hush();
+            speaking.task.abort();
         }
+    }
+
+    /// The preview that is playing
+    pub fn sample(&self) -> Option<Sample> {
+        self.speaking.as_ref()?.sample
+    }
+
+    fn preview(&mut self, sample: Sample) -> Task<Message> {
+        self.voices.feedback = None;
+        let voice = if let Sample::Voice(voice) = sample { Some(voice) } else { None };
+        if let Some(voice) = voice
+            && self.voices.missing(voice) > 0
+        {
+            self.voices.feedback = Some(Err(format!("{} is not on this computer yet. Download the voice first.", voice.name)));
+            return Task::none();
+        }
+        self.speak(sample.text(), Plan { language: sample.language(), voice }, Some(sample))
+    }
+
+    fn voice_changed(&mut self) {
+        self.voices.feedback = None;
+        self.can_speak = self.voices.speaker.can_speak(&self.settings);
+        self.settings.save();
+    }
+
+    /// New voices only appear when no agent looks at the screen.
+    fn settle(&mut self) {
+        if !self.is_locked() && self.voices.settle() {
+            self.can_speak = self.voices.speaker.can_speak(&self.settings);
+        }
+    }
+
+    /// Only starts with a click on the button that says how much it is.
+    fn fetch(&mut self, voice: &'static piper::Voice) -> Task<Message> {
+        if !self.voices.has_program && !piper::IS_AVAILABLE {
+            self.voices.feedback = Some(Err("There is no Piper to download for this processor. Install piper-tts yourself.".into()));
+            return Task::none();
+        }
+        // Whoever gets a voice wants to hear it, unless another one is already doing the work.
+        if self.voices.missing(self.settings.voice(voice.language)) > 0 {
+            self.settings.choose(voice);
+            self.settings.save();
+        }
+        let parts = self.voices.begin(voice);
+        self.receive(parts)
+    }
+
+    /// Gets these parts for the download that has just begun.
+    fn receive(&self, parts: Vec<Part>) -> Task<Message> {
+        let Some(fetch) = &self.voices.fetch else { return Task::none() };
+        let (id, is_seen) = (fetch.id, fetch.is_seen.clone());
+        let progress = move |done| is_seen.load(Ordering::Relaxed).then_some(Message::Fetching(id, done));
+        fetch_all(parts, fetch.go_on.clone(), progress, move |result| Message::Fetched(id, result))
     }
 
     fn heard(&mut self, event: voice::Event) -> Task<Message> {
@@ -1021,31 +1194,9 @@ impl App {
         }
         offer.done = Some(0);
         offer.go_on.store(true, Ordering::Relaxed);
-        let (models, go_on) = (offer.models.clone(), offer.go_on.clone());
-        let wanted = go_on.clone();
-        Task::stream(iced::stream::channel(8, async move |mut out: Sender<Message>| {
-            let mut progress = out.clone();
-            let work = move || {
-                let mut before = 0;
-                for model in models {
-                    let mut shown = 0;
-                    model.download(|done| {
-                        // One step per megabyte is enough for the bar.
-                        if done >= shown + 1_000_000 {
-                            shown = done;
-                            let _ = progress.try_send(Message::Progress(before + done));
-                        }
-                        go_on.load(Ordering::Relaxed)
-                    })?;
-                    before += model.bytes;
-                }
-                Ok(())
-            };
-            let result = spawn_blocking(work).await.unwrap_or_else(|e| Err(e.to_string()));
-            if wanted.load(Ordering::Relaxed) {
-                let _ = out.send(Message::Downloaded(result)).await;
-            }
-        }))
+        let (id, parts) = (offer.id, offer.models.iter().map(|model| model.part()).collect());
+        let progress = move |done| Some(Message::Progress(id, done));
+        fetch_all(parts, offer.go_on.clone(), progress, move |result| Message::Downloaded(id, result))
     }
 
     // Floating orb
@@ -1227,6 +1378,39 @@ unsafe extern "C" {
     safe fn _exit(status: std::ffi::c_int) -> !;
 }
 
+/// Downloads one part after the other. As soon as `go_on` is off, it stops and no longer reports an end.
+fn fetch_all(
+    parts: Vec<Part>,
+    go_on: Arc<AtomicBool>,
+    progress: impl Fn(u64) -> Option<Message> + Send + 'static,
+    end: impl FnOnce(Result<(), String>) -> Message + Send + 'static,
+) -> Task<Message> {
+    Task::stream(iced::stream::channel(8, async move |mut out: Sender<Message>| {
+        let (mut shown_in, wanted) = (out.clone(), go_on.clone());
+        let work = move || {
+            let mut before = 0;
+            for part in parts {
+                let mut shown = 0;
+                part.download(&go_on, |done| {
+                    // One step per megabyte is enough for the bar.
+                    if done >= shown + 1_000_000 {
+                        shown = done;
+                        if let Some(message) = progress(before + done) {
+                            let _ = shown_in.try_send(message);
+                        }
+                    }
+                })?;
+                before += part.bytes;
+            }
+            Ok(())
+        };
+        let result = spawn_blocking(work).await.unwrap_or_else(|e| Err(e.to_string()));
+        if wanted.load(Ordering::Relaxed) {
+            let _ = out.send(end(result)).await;
+        }
+    }))
+}
+
 /// The last owner waits for the daemon during cleanup, which should not stall the UI.
 fn spawn_or_drop(stoopd: Arc<Stoopd>) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().spawn(move || drop(stoopd))
@@ -1270,10 +1454,21 @@ pub mod tests {
         os::unix::net::UnixStream,
     };
 
+    use iced_test::runtime::{Action, task::into_stream};
     use serde_json::Value;
 
     use super::*;
-    use crate::env::tests::Folder;
+    use crate::{
+        env::tests::Folder,
+        models::tests::{Server, archive},
+        voice::{
+            piper::VOICES,
+            speak::{
+                self,
+                tests::{ENDLESS, PIPER, PLAYER, Stage},
+            },
+        },
+    };
 
     /// The other side of the socket. Nobody starts tasks here, because nobody runs the `Task`s.
     pub struct Daemon(Lines<BufReader<UnixStream>>);
@@ -2050,5 +2245,414 @@ pub mod tests {
         let _ = app.update(Message::Agent(1, agent::Event::End { result: Outcome::Done, text: "ok".into() }));
         assert!(!app.is_locked());
         assert_eq!(app.mood(), Mood::Idle);
+    }
+
+    /// An app that can speak with programs that make no sound, with the voice tab open
+    pub fn app_with_voices(piper: &str, player: &str) -> (App, Daemon, Stage) {
+        let (mut app, daemon) = app();
+        let stage = Stage::new(piper, player);
+        app.voices = Voices::new(stage.speaker.clone());
+        let _ = app.update(Message::Tab(Tab::Voice));
+        (app, daemon, stage)
+    }
+
+    /// Runs a task to its end, the way iced does it, and returns how many messages came.
+    async fn finish(app: &mut App, task: Task<Message>) -> usize {
+        let Some(mut actions) = into_stream(task) else { return 0 };
+        let mut count = 0;
+        while let Some(action) = actions.next().await {
+            if let Action::Output(message) = action {
+                count += 1;
+                let _ = app.update(message);
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn a_preview_plays_the_voice_and_ends() {
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        for voice in [&VOICES[1], &VOICES[4]] {
+            let task = app.update(Message::Preview(Some(Sample::Voice(voice))));
+            assert!(app.sample() == Some(Sample::Voice(voice)) && app.mood() == Mood::Speaking && app.busy == Busy::Speaking);
+            assert_eq!(finish(&mut app, task).await, 1);
+            assert!(app.speaking.is_none() && app.voices.feedback.is_none());
+            // It plays this voice, not the chosen one, and choosing it is another click.
+            assert!(stage.read("own-piper.args").unwrap().contains(voice.id) && stage.read("own-piper.text").unwrap().contains(voice.name));
+            assert_ne!(app.settings.voice(voice.language), voice);
+        }
+        assert_eq!(stage.read("spd-say.args"), None);
+        let task = app.update(Message::Preview(Some(Sample::System(Language::De))));
+        finish(&mut app, task).await;
+        assert!(stage.read("spd-say.args").unwrap().starts_with("--wait --language de -- Hallo"));
+    }
+
+    #[tokio::test]
+    async fn everything_that_wants_silence_gets_it_at_once() {
+        type End = fn(&mut App);
+        let ends: [(&str, End); 7] = [
+            ("stop button", |app| drop(app.update(Message::Preview(None)))),
+            ("Esc", |app| drop(app.update(Message::Cancel))),
+            ("kill", |app| drop(app.update(Message::Kill))),
+            ("name", |app| voice(app, voice::Event::Hearing(true))),
+            ("a task", |app| start(app, "Open the calculator")),
+            ("removal", |app| drop(app.update(Message::Remove(&VOICES[0])))),
+            ("tap", |app| {
+                let _ = app.float();
+                touch(app, floating::Event::Tap);
+            }),
+        ];
+        for (name, end) in ends {
+            let (mut app, _daemon, stage) = app_with_voices(ENDLESS, ENDLESS);
+            let task = app.update(Message::Preview(Some(Sample::Voice(&VOICES[0]))));
+            let said = tokio::spawn(into_stream(task).unwrap().collect::<Vec<_>>());
+            let processes = [stage.started("own-piper").await, stage.started("pw-play").await];
+            end(&mut app);
+            assert!(app.speaking.is_none(), "{name}");
+            for process in processes {
+                assert!(speak::tests::ends(process).await, "{name}");
+            }
+            assert!(said.await.unwrap().is_empty(), "{name}");
+            assert_eq!(stage.read("spd-say.args"), None, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_is_read_in_the_voice_of_its_language() {
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        app.settings.speak_results = true;
+        let _ = app.update(Message::Choose(&VOICES[1]));
+        for (settings, text, voice) in [
+            (Language::Auto, "Der Rechner ist offen.", "de_DE-ramona-low"),
+            (Language::Auto, "The calculator is open.", "en_US-amy-medium"),
+            (Language::De, "The calculator is open.", "de_DE-ramona-low"),
+            (Language::En, "Der Rechner ist offen.", "en_US-amy-medium"),
+        ] {
+            let _ = app.update(Message::SpokenLanguage(settings));
+            start(&mut app, "Open the calculator");
+            let task = app.update(Message::Agent(app.runs, agent::Event::End { result: Outcome::Done, text: text.into() }));
+            assert!(app.speaking.is_some() && app.sample().is_none());
+            finish(&mut app, task).await;
+            assert!(stage.read("own-piper.args").unwrap().contains(voice), "{settings:?} {text}");
+        }
+        let _ = app.update(Message::Engine(Engine::System));
+        start(&mut app, "Open the calculator");
+        let task = app.update(Message::Agent(app.runs, agent::Event::End { result: Outcome::Done, text: "Fertig".into() }));
+        finish(&mut app, task).await;
+        assert_eq!(stage.read("spd-say.args").unwrap(), "--wait --language en -- Fertig\n");
+    }
+
+    #[tokio::test]
+    async fn a_broken_voice_is_reported_and_the_system_speaks() {
+        let (mut app, _daemon, stage) = app_with_voices("exit 1", PLAYER);
+        let task = app.update(Message::Preview(Some(Sample::Voice(&VOICES[0]))));
+        finish(&mut app, task).await;
+        assert!(app.voices.feedback.as_ref().unwrap().as_ref().unwrap_err().contains("The system voice took over"));
+        assert!(stage.read("spd-say.args").unwrap().contains("Kerstin"));
+        // What an old text still reports does not end the new one.
+        let _task = app.update(Message::Preview(Some(Sample::Voice(&VOICES[1]))));
+        let _ = app.update(Message::Spoken(app.texts - 1, Some("late".into())));
+        assert!(app.speaking.is_some() && app.voices.feedback.is_none());
+    }
+
+    #[test]
+    fn a_preview_of_a_missing_voice_offers_the_download_and_loads_nothing() {
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        stage.speaker.piper.remove(&VOICES[0]).unwrap();
+        let _ = app.update(Message::Tab(Tab::Control));
+        let _ = app.update(Message::Tab(Tab::Voice));
+        assert_eq!(app.voices.missing(&VOICES[0]), VOICES[0].bytes());
+        let _ = app.update(Message::Preview(Some(Sample::Voice(&VOICES[0]))));
+        assert!(app.voices.feedback.as_ref().unwrap().as_ref().unwrap_err().contains("Download"));
+        assert!(app.speaking.is_none() && app.voices.fetch.is_none());
+    }
+
+    /// The parts of this voice, but from a server on this computer
+    fn local(server: &Server, parts: Vec<Part>, files: &[(&'static str, Vec<u8>)]) -> Vec<Part> {
+        let serve = |(part, (name, content)): (Part, &(&str, Vec<u8>))| server.serve(part, name, content);
+        parts.into_iter().zip(files).map(serve).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_voice_comes_stops_goes_on_speaks_and_goes() {
+        let files = vec![
+            ("piper.tar.gz", archive(PIPER)),
+            ("voice.onnx.json", br#"{"audio":{"sample_rate":16000}}"#.to_vec()),
+            ("voice.onnx", (0..5_000_000_u32).map(|n| n as u8).collect::<Vec<u8>>()),
+        ];
+        let server = Server::start(files.clone());
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        // Nothing is there, not even the program.
+        let (home, ramona) = (stage.folder.0.join("empty"), &VOICES[1]);
+        let speaker = Speaker::with(piper::Piper::below(&home, None), None, vec![stage.folder.0.join("pw-play")]);
+        app.voices = Voices::new(speaker);
+        app.voice_changed();
+        assert!(!app.can_speak && !app.voices.has_program);
+        let parts = app.voices.begin(ramona);
+        assert_eq!(parts.iter().map(|part| part.name).collect::<Vec<_>>(), ["Piper", "Ramona", "Ramona"]);
+        assert_eq!(app.voices.fetch.as_ref().unwrap().total, parts.iter().map(|part| part.bytes).sum::<u64>());
+
+        // Stopped in the middle of the large file
+        server.is_slow.store(false, Ordering::Relaxed);
+        let parts = local(&server, parts, &files);
+        parts[..2].iter().for_each(|part| part.download_while(|_| true).unwrap());
+        server.is_slow.store(true, Ordering::Relaxed);
+        let mut messages = into_stream(app.receive(parts[2..].to_vec())).unwrap();
+        while app.voices.fetch.as_ref().unwrap().done < 1_000_000 {
+            let Some(Action::Output(message)) = messages.next().await else { panic!("it ended too early") };
+            assert!(matches!(message, Message::Fetching(..)), "{message:?}");
+            let _ = app.update(message);
+        }
+        let _ = app.update(Message::Fetch(None));
+        assert!(app.voices.fetch.is_none() && app.voices.feedback.as_ref().unwrap().as_ref().unwrap().starts_with("Stopped"));
+        server.is_slow.store(false, Ordering::Relaxed);
+        // Nothing reports an end anymore, and the voice does not count as there.
+        while let Some(action) = messages.next().await {
+            assert!(matches!(action, Action::Output(Message::Fetching(..))));
+        }
+        app.voices.look();
+        let model = &parts[2].path;
+        assert!(app.voices.missing(ramona) > 0 && !model.exists() && model.with_extension("part").exists());
+        server.asked();
+
+        // The next click goes on there, and then the voice speaks without a restart.
+        let rest = app.voices.begin(ramona);
+        let task = app.receive(local(&server, rest, &files[2..]));
+        finish(&mut app, task).await;
+        assert!(server.asked()[0].1 > 1_000_000);
+        assert_eq!(app.voices.feedback, Some(Ok("Ramona is ready.".into())));
+        assert!(app.voices.fetch.is_none() && app.voices.missing(ramona) == 0 && std::fs::read(model).unwrap() == files[2].1);
+        let _ = app.update(Message::Choose(ramona));
+        assert!(app.can_speak);
+        let task = app.update(Message::Preview(Some(Sample::Voice(ramona))));
+        finish(&mut app, task).await;
+        assert!(stage.read("empty/piper/piper.args").unwrap().contains(ramona.id) && stage.read("pw-play.sound").unwrap() == "some sound");
+
+        // Something else than expected is not kept.
+        let _ = app.update(Message::Remove(ramona));
+        assert!(!model.exists() && !app.can_speak && app.voices.has_program);
+        let mut wrong = local(&server, app.voices.begin(ramona), &files[1..]);
+        wrong[1].sha256 = "0".repeat(64);
+        let task = app.receive(wrong);
+        finish(&mut app, task).await;
+        assert!(app.voices.feedback.as_ref().unwrap().as_ref().unwrap_err().contains("damaged"));
+        assert!(!model.exists() && !model.with_extension("part").exists() && !app.can_speak);
+    }
+
+    #[tokio::test]
+    async fn a_download_is_invisible_while_an_agent_works_and_ends_with_the_kill_switch() {
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        for voice in &VOICES {
+            stage.speaker.piper.remove(voice).unwrap();
+        }
+        app.voices.look();
+        // Whoever gets a voice while none of this language is there wants to use it.
+        let _task = app.update(Message::Fetch(Some(&VOICES[2])));
+        assert_eq!(app.settings.voice(Language::De), &VOICES[2]);
+        let fetch = app.voices.fetch.as_ref().unwrap();
+        let (go_on, is_seen) = (fetch.go_on.clone(), fetch.is_seen.clone());
+        let flags = || (go_on.load(Ordering::Relaxed), is_seen.load(Ordering::Relaxed));
+        assert_eq!(flags(), (true, true));
+        // Only one at a time
+        let _ = app.update(Message::Fetch(Some(&VOICES[0])));
+        assert_eq!(app.voices.fetch.as_ref().unwrap().voice, &VOICES[2]);
+        let _ = app.update(Message::Tab(Tab::Control));
+        assert_eq!(flags(), (true, false));
+        let _ = app.update(Message::Tab(Tab::Voice));
+        start(&mut app, "Open the calculator");
+        assert_eq!(flags(), (true, false));
+        // It cannot be stopped by the agent, only by the kill switch.
+        let _ = app.update(Message::Fetch(None));
+        assert!(app.voices.fetch.is_some());
+        let _ = app.update(Message::Kill);
+        assert!(app.voices.fetch.is_none() && !flags().0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_kill_switch_stops_downloads_without_a_daemon() {
+        let files = [("voice.onnx.json", b"{}".to_vec()), ("voice.onnx", vec![7; 3_000_000])];
+        let server = Server::start(files.to_vec());
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        stage.speaker.piper.remove(&VOICES[2]).unwrap();
+        app.stoopd = None;
+        let parts = local(&server, app.voices.begin(&VOICES[2]), &files);
+        let model = parts[1].path.clone();
+        server.is_slow.store(true, Ordering::Relaxed);
+        let task = app.receive(parts[1..].to_vec());
+        let messages = tokio::spawn(into_stream(task).unwrap().collect::<Vec<_>>());
+        while server.asked().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let go_on = Arc::new(AtomicBool::new(true));
+        app.offers = 1;
+        app.offer = Some(Offer { id: 1, models: vec![&VAD], done: Some(0), go_on: go_on.clone() });
+        let start = Instant::now();
+        let _ = app.update(Message::Kill);
+        assert!(app.voices.fetch.is_none() && app.offer.is_none() && !go_on.load(Ordering::Relaxed));
+        assert!(!app.is_down() && app.note.as_ref().unwrap().contains("stoopd is not running"));
+        // It ends although the server still holds the rest back, and does not claim to be done.
+        let messages = messages.await.unwrap();
+        assert!(messages.iter().all(|action| matches!(action, Action::Output(Message::Fetching(..)))));
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        server.is_slow.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!model.exists());
+        // What the daemon reports by itself counts just as much.
+        let (mut app, mut daemon) = self::app();
+        let go_on = Arc::new(AtomicBool::new(true));
+        app.offer = Some(Offer { id: 1, models: vec![&VAD], done: Some(0), go_on: go_on.clone() });
+        state(&mut app, &mut daemon, "killed");
+        assert!(app.offer.is_none() && !go_on.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_old_download_does_not_disturb_the_next_one() {
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        stage.speaker.piper.remove(&VOICES[2]).unwrap();
+        app.voices.look();
+        let _task = app.update(Message::Fetch(Some(&VOICES[2])));
+        let old = app.voices.fetch.as_ref().unwrap().id;
+        let _ = app.update(Message::Fetch(None));
+        // The same voice again, while messages of the first attempt are still on their way
+        let _task = app.update(Message::Fetch(Some(&VOICES[2])));
+        for message in [Message::Fetching(old, 5), Message::Fetched(old, Ok(())), Message::Fetched(old, Err("late".into()))] {
+            let _ = app.update(message);
+        }
+        let fetch = app.voices.fetch.as_ref().unwrap();
+        assert!(fetch.id != old && fetch.done == 0 && fetch.go_on.load(Ordering::Relaxed) && app.voices.feedback.is_none());
+        // The models for speech recognition do the same.
+        app.offer = Some(Offer { id: 2, models: vec![&VAD], done: Some(0), go_on: Arc::default() });
+        app.note = Some("Unrelated".into());
+        for message in [Message::Progress(1, 5), Message::Downloaded(1, Ok(())), Message::Downloaded(1, Err("late".into()))] {
+            let _ = app.update(message);
+        }
+        assert!(app.offer.as_ref().unwrap().done == Some(0) && app.note.as_deref() == Some("Unrelated"));
+        let _ = app.update(Message::Progress(2, 5));
+        assert_eq!(app.offer.as_ref().unwrap().done, Some(5));
+        let _ = app.update(Message::Downloaded(2, Err("No network".into())));
+        assert!(app.offer.is_none() && app.note.as_deref() == Some("No network"));
+        let _ = app.update(Message::Downloaded(2, Ok(())));
+        assert_eq!(app.note.as_deref(), Some("No network"));
+    }
+
+    #[test]
+    fn what_arrives_during_a_run_waits_for_its_end() {
+        type Step = fn(&mut App, &mut Daemon);
+        let end: Step = |app, _| {
+            drop(app.update(Message::Agent(app.runs, agent::Event::End { result: Outcome::Done, text: "Done".into() })));
+        };
+        let locks: [(&str, Step, Step); 3] = [
+            ("run", |app, _| start(app, "Open the calculator"), end),
+            ("another agent", |app, daemon| state(app, daemon, "active"), |app, daemon| state(app, daemon, "idle")),
+            // It was already there when the kill switch came.
+            (
+                "kill",
+                |app, _| start(app, "Open the calculator"),
+                |app, daemon| {
+                    let _ = app.update(Message::Kill);
+                    while daemon.method() != "safety.kill" {}
+                    state(app, daemon, "killed");
+                    let _ = app.update(Message::KillDone(Duration::ZERO));
+                    // It still waits until you unlock.
+                    assert!(app.voices.missing(&VOICES[2]) > 0 && app.voices.feedback.is_none());
+                    state(app, daemon, "idle");
+                },
+            ),
+        ];
+        for (name, lock, unlock) in locks {
+            let (mut app, mut daemon, stage) = app_with_voices(PIPER, PLAYER);
+            stage.speaker.piper.remove(&VOICES[2]).unwrap();
+            app.voices.look();
+            app.can_speak = false;
+            let _task = app.update(Message::Fetch(Some(&VOICES[2])));
+            lock(&mut app, &mut daemon);
+            for file in ["onnx", "onnx.json"] {
+                std::fs::write(stage.folder.0.join(format!("models/{}.{file}", VOICES[2].id)), "{}").unwrap();
+            }
+            let _ = app.update(Message::Fetched(1, Ok(())));
+            let own = speak::tests::mock(&stage.folder.0, "found-piper", PIPER);
+            let _ = app.update(Message::Found(Some(own.clone())));
+            assert!(app.voices.missing(&VOICES[2]) > 0 && !app.can_speak && app.voices.feedback.is_none(), "{name}");
+            unlock(&mut app, &mut daemon);
+            assert!(!app.is_locked() && app.voices.missing(&VOICES[2]) == 0 && app.can_speak, "{name}");
+            assert!(app.voices.fetch.is_none() && app.voices.feedback == Some(Ok("Eva is ready.".into())), "{name}");
+            let (command, _) = app.voices.speaker.piper.command(&VOICES[2]).unwrap();
+            assert_eq!(command.as_std().get_program(), own, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_voice_already_reads_the_result_of_the_run_it_came_in() {
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        app.voices = Voices::new(Speaker::with(stage.speaker.piper.clone(), None, vec![stage.folder.0.join("pw-play")]));
+        app.settings.speak_results = true;
+        let model = stage.folder.0.join(format!("models/{}.onnx", VOICES[3].id));
+        VOICES.iter().for_each(|voice| stage.speaker.piper.remove(voice).unwrap());
+        let _ = app.update(Message::Tab(Tab::Control));
+        assert!(!app.can_speak);
+        let _task = app.update(Message::Fetch(Some(&VOICES[3])));
+        start(&mut app, "Open the calculator");
+        std::fs::write(&model, "").unwrap();
+        std::fs::write(model.with_extension("onnx.json"), "{}").unwrap();
+        let _ = app.update(Message::Fetched(1, Ok(())));
+        assert!(!app.can_speak);
+        let end = agent::Event::End { result: Outcome::Done, text: "The calculator is open.".into() };
+        let task = app.update(Message::Agent(app.runs, end));
+        finish(&mut app, task).await;
+        assert_eq!(stage.read("own-piper.text").unwrap(), "The calculator is open.\n");
+    }
+
+    #[test]
+    fn a_running_agent_cannot_touch_the_voices() {
+        type Lock = fn(&mut App, &mut Daemon);
+        let locks: [(&str, Lock); 4] = [
+            ("run", |app, _| start(app, "Open the calculator")),
+            ("another agent", |app, daemon| state(app, daemon, "active")),
+            ("kill", |app, _| drop(app.update(Message::Kill))),
+            ("killed", |app, daemon| state(app, daemon, "killed")),
+        ];
+        for (name, lock) in locks {
+            let (mut app, mut daemon, stage) = app_with_voices(PIPER, PLAYER);
+            stage.speaker.piper.remove(&VOICES[2]).unwrap();
+            app.voices.look();
+            lock(&mut app, &mut daemon);
+            assert!(app.is_locked(), "{name}");
+            let before = app.settings.clone();
+            for message in [
+                Message::Engine(Engine::System),
+                Message::SpokenLanguage(Language::De),
+                Message::Choose(&VOICES[1]),
+                Message::Preview(Some(Sample::Voice(&VOICES[0]))),
+                Message::Preview(Some(Sample::System(Language::De))),
+                Message::Fetch(Some(&VOICES[2])),
+                Message::Remove(&VOICES[0]),
+            ] {
+                let _ = app.update(message);
+            }
+            assert!(app.settings == before && app.speaking.is_none() && app.voices.fetch.is_none(), "{name}");
+            assert!(stage.speaker.piper.is_ready(&VOICES[0]) && app.voices.feedback.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_voice_tab_rests_when_nothing_plays() {
+        let (mut app, _daemon, _stage) = app_with_voices(PIPER, PLAYER);
+        let mut now = Instant::now();
+        let mut rests = |app: &mut App| {
+            (0..200).any(|_| {
+                now += Duration::from_millis(33);
+                let _ = app.update(Message::Tick(now));
+                !app.orb.is_moving()
+            })
+        };
+        assert!(rests(&mut app));
+        let _task = app.update(Message::Preview(Some(Sample::Voice(&VOICES[0]))));
+        assert!(app.orb.is_moving());
+        let _ = app.update(Message::Preview(None));
+        assert!(rests(&mut app));
+        for message in [Message::Choose(&VOICES[1]), Message::Engine(Engine::System), Message::Remove(&VOICES[0])] {
+            let _ = app.update(message);
+            assert!(!app.orb.is_moving());
+        }
     }
 }

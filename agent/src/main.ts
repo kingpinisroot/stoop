@@ -22,6 +22,7 @@ import { doctor, providers as list } from "./doctor.ts";
 import { at_once } from "./instant.ts";
 import { serve } from "./jobs.ts";
 import { run } from "./loop.ts";
+import { mcp } from "./mcp.ts";
 import { CONSENTS, Providers, SECRETS, STATE } from "./providers.ts";
 import { ask, is_interactive, print } from "./terminal.ts";
 
@@ -36,6 +37,7 @@ async function main(): Promise<number> {
   switch (command.name) {
     case "help": return say({ text: HELP, code: 0 });
     case "version": return say({ text: `stoop ${version()}`, code: 0 });
+    case "mcp": return mcp(providers, consents, command.yes);
     case "demo": return demo();
     case "status": return say(await status(command.json));
     case "kill": return say(await kill());

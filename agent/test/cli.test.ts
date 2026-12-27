@@ -185,3 +185,16 @@ test("alles andere meldet ohne Schlüssel dasselbe wie bisher, bevor etwas gesch
   assert.deepEqual([json.code, JSON.parse(json.out)], [1, { type: "end", result: "error", text: `DEEPSEEK_API_KEY is missing. Add it to ${env}.` }]);
   assert.deepEqual([calls, existsSync(join(dir, "stoop"))], [[], false]);
 });
+
+test("mcp accepts only screenshot consent, never task options or approvals", () => {
+  assert.match(HELP, /mcp \[--yes\].*screenshots only/);
+  assert.equal(parse(["mcp"]).name, "mcp");
+  assert.equal(parse(["mcp"]).yes, false);
+  assert.equal(parse(["mcp", "--yes"]).yes, true);
+  assert.equal(parse(["--", "mcp"]).task, "mcp");
+  refused(["mcp", "task"], /takes no task/);
+  for (const option of ["--json", "--window", "--access=full", "--monitor=1", "--provider=custom", "--turbo"]) {
+    refused(["mcp", option], /does not know/);
+  }
+  refused(["mcp", "--yes=true"], /Unknown option/);
+});

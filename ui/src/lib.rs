@@ -18,3 +18,4 @@ pub mod stoopd;
 pub mod theme;
 mod view;
 pub mod voice;
+pub mod voices;

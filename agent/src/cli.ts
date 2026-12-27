@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Access } from "./tools.ts";
 
-const PROVIDERS = ["deepseek", "gemini", "custom"];
-const COMMANDS = ["demo", "doctor", "status", "providers", "unlock", "kill"] as const;
+export const PROVIDERS = ["deepseek", "gemini", "custom"];
+const COMMANDS = ["demo", "doctor", "status", "providers", "unlock", "kill", "mcp"] as const;
 
 export type Command = {
   name: "help" | "version" | "run" | (typeof COMMANDS)[number];
@@ -31,6 +31,7 @@ Commands:
   doctor [--json]       check this computer: GNOME, portal, PipeWire, stoopd, keys
   status [--json]       is stoopd ready, busy, killed or not running?
   providers [--json]    model providers, which one is active, what is missing
+  mcp [--yes]           local MCP server on stdio. --yes permits provider screenshots only
   kill                  kill switch: stop all input at once and lock stoopd
   unlock                lift that lock again, asks in the terminal
 
@@ -113,7 +114,7 @@ export function parse(argv: string[]): Command {
     // In an emergency nobody should have to fight with options.
     if (command === "kill") return { ...found, name: command };
     const reports = ["doctor", "status", "providers"].includes(command);
-    const extra = [...given].find((name) => name !== "--demo" && !(name === "--json" && reports));
+    const extra = [...given].find((name) => name !== "--demo" && !(name === "--json" && reports) && !(name === "--yes" && command === "mcp"));
     if (extra) throw new Usage(`"stoop ${command}" does not know ${extra}.`);
     return { ...found, name: command as Command["name"] };
   }

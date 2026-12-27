@@ -82,7 +82,10 @@ export class Daemon {
   }
 
   close() {
+    if (!this.#socket.writable) return;
     this.#socket.end();
+    // Drain any last reply, but never let a stalled RPC keep the agent alive.
+    this.#socket.setTimeout(500, () => this.#socket.destroy());
   }
 }
 
@@ -99,23 +102,35 @@ export const BINARY = is_source ? join(import.meta.dirname, "../../target/releas
 export const INSTALL = is_source ? "cargo build --release -p stoopd" : "cargo install stoopd";
 
 /** Takes the running daemon. If none is running, it starts one that ends with the agent. */
-export async function openDaemon(log: string): Promise<{ daemon: Daemon; close: () => void }> {
+export async function openDaemon(log: string, lifetime?: AbortSignal): Promise<{ daemon: Daemon; close: () => void }> {
   const path = socket();
   const running = await Daemon.connect(path).catch(() => null);
   if (running) return { daemon: running, close: () => running.close() };
 
+  lifetime?.throwIfAborted();
   const out = openSync(log, "w", 0o600);
   // Not `detached`: this way Ctrl+C in the terminal reaches the daemon even when the agent hangs.
   const child = spawn(BINARY, { stdio: ["ignore", "ignore", out] });
   closeSync(out);
+  // A long-lived server keeps its own daemon (and its kill-switch lock) across tasks.
+  const stop = () => child.kill();
+  lifetime?.addEventListener("abort", stop, { once: true });
+  child.once("exit", () => lifetime?.removeEventListener("abort", stop));
   let missing = false;
   child.on("error", () => { missing = true; });
-  for (let i = 0; i < 600 && child.exitCode === null && !missing; i++) {
+  for (let i = 0; i < 600 && child.exitCode === null && !child.signalCode && !missing && !lifetime?.aborted; i++) {
     const daemon = await Daemon.connect(path).catch(() => null);
-    if (daemon) return { daemon, close: () => (daemon.close(), child.kill()) };
+    if (daemon) {
+      const close = () => {
+        daemon.close();
+        if (!lifetime) stop();
+      };
+      return { daemon, close };
+    }
     await sleep(5);
   }
-  child.kill();
+  lifetime?.removeEventListener("abort", stop);
+  stop();
   if (missing) throw new Error(`stoopd is missing. Run this first: ${INSTALL}`);
   throw new Error(`stoopd does not start, see ${log}`);
 }

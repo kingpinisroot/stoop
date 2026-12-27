@@ -44,6 +44,16 @@ export async function unlock(agrees?: (question: string) => Promise<boolean>, pa
   }
 }
 
+/** A separate connection can interrupt even a pending approval on the task socket. */
+export async function cancel(path = socket()) {
+  const daemon = await Daemon.connect(path);
+  try {
+    await within(daemon.call("safety.cancel"));
+  } finally {
+    daemon.close();
+  }
+}
+
 /** Asks the daemon to stop. If it does not answer, its signal does the same without the socket. */
 export async function kill(path = socket(), processes = "/proc"): Promise<Said> {
   const daemon = await Daemon.connect(path).catch(() => null);

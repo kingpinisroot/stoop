@@ -10,9 +10,13 @@ use crate::{
     app::{App, Disclosure, Kind, Message, Offer, Tab},
     orb::{Icon, tone},
     providers::{Field, Key, Provider, Typed},
-    settings::Language,
+    settings::{Engine, Language},
     theme::{self, ACCENT, AMBER, BASE, BOLD, DANGER, DANGER_TEXT, GREEN, HOVER, MUTED, RAISED, SURFACE, TEXT},
-    voice::stt::Place,
+    voice::{
+        piper::{VOICES, Voice},
+        stt::Place,
+    },
+    voices::Sample,
 };
 
 const SMALL: f32 = 13.0;
@@ -22,6 +26,7 @@ type View<'a> = Element<'a, Message>;
 pub fn view(app: &App) -> View<'_> {
     let tab = match app.tab {
         Tab::Control => control(app),
+        Tab::Voice => voices(app),
         Tab::Providers => providers(app),
     };
     let sides = Padding { top: 0.0, right: 20.0, bottom: 0.0, left: 20.0 };
@@ -67,6 +72,7 @@ fn header(app: &App) -> View<'_> {
         text("stoop").size(14).font(BOLD),
         Space::new().width(Length::Fill),
         tab("Control", Tab::Control),
+        tab("Voice", Tab::Voice),
         tab("Providers", Tab::Providers),
         Space::new().width(Length::Fill),
         small(Icon::Minimize, Message::Minimize),
@@ -343,6 +349,118 @@ fn providers(app: &App) -> View<'_> {
     column![list, row![said, save].spacing(12).align_y(Alignment::Center)].spacing(12).into()
 }
 
+/// A small button at the end of a line
+fn small_action<'a>(label: &'a str, color: Color, message: Option<Message>) -> View<'a> {
+    button(text(label).size(12).font(BOLD).center().width(Length::Fill))
+        .padding([6, 0])
+        .width(72)
+        .style(theme::fill(RAISED, HOVER, color, 7.0))
+        .on_press_maybe(message)
+        .into()
+}
+
+/// Plays what a result sounds like. The same button silences it, and that always works.
+fn preview(app: &App, sample: Sample) -> View<'_> {
+    if app.sample() == Some(sample) {
+        return small_action("Stop", ACCENT, Some(Message::Preview(None)));
+    }
+    small_action("Preview", TEXT, (!app.is_locked()).then_some(Message::Preview(Some(sample))))
+}
+
+fn megabytes(bytes: u64) -> u64 {
+    (bytes / 1_000_000).max(1)
+}
+
+fn voice_line<'a>(app: &'a App, voice: &'static Voice) -> View<'a> {
+    let (free, missing) = (!app.is_locked(), app.voices.missing(voice));
+    let is_chosen = app.settings.voice(voice.language) == voice;
+    let (status, color) = match missing {
+        0 => (format!("Installed, {} MB", megabytes(voice.bytes())), GREEN),
+        missing => (format!("Not installed, {} MB", megabytes(missing)), MUTED),
+    };
+    let name = row![text(voice.name).size(14).font(BOLD), is_chosen.then(|| text("Chosen").size(12).color(ACCENT))];
+    let about = column![name.spacing(6).align_y(Alignment::Center), text(status).size(12).color(color)].spacing(1);
+    let choose = button(about)
+        .width(Length::Fill)
+        .padding([4, 10])
+        .style(theme::fill(if is_chosen { RAISED } else { Color::TRANSPARENT }, RAISED, TEXT, 9.0))
+        .on_press_maybe(free.then_some(Message::Choose(voice)));
+    // One download at a time
+    let manage = if missing == 0 {
+        small_action("Remove", DANGER_TEXT, free.then_some(Message::Remove(voice)))
+    } else {
+        small_action("Download", TEXT, (free && app.voices.fetch.is_none()).then_some(Message::Fetch(Some(voice))))
+    };
+    row![choose, preview(app, Sample::Voice(voice)), manage].spacing(6).align_y(Alignment::Center).into()
+}
+
+/// Everything here is locked while an agent runs, except silence.
+fn voices(app: &App) -> View<'_> {
+    let (free, settings) = (!app.is_locked(), &app.settings);
+    let small = |label| text(label).size(12).color(MUTED);
+    let engine = |label, engine, there: bool| {
+        choice(label, settings.speech_engine == engine, TEXT, HOVER, (free && there).then_some(Message::Engine(engine)))
+    };
+    let language = |label, language| {
+        choice(label, settings.speech_language == language, TEXT, HOVER, free.then_some(Message::SpokenLanguage(language)))
+    };
+    let card = |content| container(content).padding(4).width(Length::Fill).style(theme::card);
+    let engines =
+        row![engine("Piper (neural)", Engine::Piper, true), engine("System (spd-say)", Engine::System, app.voices.speaker.has_system()),];
+    let languages = row![language("Auto", Language::Auto), language("German", Language::De), language("English", Language::En)];
+    let about = match (settings.speech_language, settings.language) {
+        (Language::Auto, Language::Auto) => "Results are read in the language they are written in",
+        (Language::Auto, Language::De) => "Results are read in German, as set on the Control tab",
+        (Language::Auto, Language::En) => "Results are read in English, as set on the Control tab",
+        (Language::De, _) => "Every result is read with the German voice",
+        (Language::En, _) => "Every result is read with the English voice",
+    };
+    let mut list = column![small("Read results with"), card(engines.spacing(4)), card(languages.spacing(4)), small(about)].spacing(8);
+    for (title, language) in [("German voice", Language::De), ("English voice", Language::En)] {
+        let lines: View = match settings.speech_engine {
+            Engine::Piper => {
+                let voices = VOICES.iter().filter(|voice| voice.language == language);
+                column(voices.map(|voice| voice_line(app, voice))).spacing(2).into()
+            }
+            Engine::System => {
+                let about = container(small("As set up in the system")).width(Length::Fill).padding([4, 10]);
+                row![about, preview(app, Sample::System(language))].spacing(6).align_y(Alignment::Center).into()
+            }
+        };
+        let title = container(text(title).size(14).font(BOLD)).padding(Padding { top: 2.0, right: 10.0, bottom: 0.0, left: 10.0 });
+        list = list.push(container(column![title, lines].spacing(4)).padding([8, 6]).width(Length::Fill).style(theme::card));
+    }
+    let list = scrollable(list.padding(Padding::ZERO.top(8)))
+        .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+        .height(Length::Fill)
+        .style(theme::scroll);
+    column![list, voices_status(app)].spacing(12).into()
+}
+
+/// The line below the voices. While an agent works, nothing in it moves.
+fn voices_status(app: &App) -> View<'_> {
+    let (said, color) = match (&app.voices.fetch, &app.voices.feedback) {
+        _ if app.is_down() => ("Locked by the kill switch", MUTED),
+        _ if app.is_locked() => ("Locked while an agent is running", MUTED),
+        (Some(fetch), _) => {
+            let of = megabytes(fetch.total);
+            let said = text(format!("Downloading {}: {} of {of} MB", fetch.voice.name, fetch.done / 1_000_000)).size(12);
+            let bar = progress_bar(0.0..=fetch.total as f32, fetch.done as f32).girth(6).style(theme::progress);
+            let cancel = small_action("Cancel", TEXT, Some(Message::Fetch(None)));
+            let line = row![column![said, bar].spacing(6).width(Length::Fill), cancel].spacing(12).align_y(Alignment::Center);
+            return container(line).height(32).align_y(Alignment::Center).into();
+        }
+        (_, Some(Ok(done))) => (done.as_str(), GREEN),
+        (_, Some(Err(why))) => (why.as_str(), DANGER_TEXT),
+        _ if app.settings.speech_engine == Engine::System => ("Spoken on this computer by Speech Dispatcher", MUTED),
+        _ if !app.voices.has_program => {
+            ("Spoken on this computer. The first download from huggingface.co and github.com includes Piper.", MUTED)
+        }
+        _ => ("Spoken on this computer. Voices come from huggingface.co when you click Download.", MUTED),
+    };
+    container(text(said).size(12).color(color)).height(32).align_y(Alignment::Center).width(Length::Fill).clip(true).into()
+}
+
 /// Always stays in the same place so you can find it blindly.
 fn kill(app: &App) -> View<'_> {
     let big = |icon: Icon, label, normal: Color, hovered: Color, color: Color| {
@@ -358,23 +476,72 @@ fn kill(app: &App) -> View<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        ops::{Deref, DerefMut},
+        sync::{Mutex, MutexGuard, PoisonError},
+    };
+
     use iced::{Rectangle, Settings};
-    use iced_test::{Simulator, selector::Candidate};
+    use iced_test::{
+        Simulator,
+        selector::{Candidate, Target},
+    };
 
     use super::*;
     use crate::app::{
         HEIGHT, WIDTH,
-        tests::{app_with, ask_consent, start},
+        tests::{app_with, app_with_voices, ask_consent, start},
     };
+    use crate::voice::speak::tests::{PIPER, PLAYER};
 
     const KEYS: &str = "DEEPSEEK_API_KEY=sk-secret\nSTOOP_CUSTOM_KEY=k-secret\n";
 
-    fn window(app: &App) -> Simulator<'_, Message> {
-        Simulator::with_size(Settings { default_font: theme::FONT, ..Settings::default() }, [WIDTH, HEIGHT], view(app))
+    /// Every window opens the graphics card. With several at once, the driver of an NVIDIA card crashes now and then.
+    static SCREEN: Mutex<()> = Mutex::new(());
+
+    /// Only one at a time, so a test must let go of it before the next one.
+    struct Window<'a> {
+        simulator: Simulator<'a, Message>,
+        _screen: MutexGuard<'static, ()>,
+    }
+
+    impl<'a> Deref for Window<'a> {
+        type Target = Simulator<'a, Message>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.simulator
+        }
+    }
+
+    impl DerefMut for Window<'_> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.simulator
+        }
+    }
+
+    impl Window<'_> {
+        fn into_messages(self) -> impl Iterator<Item = Message> {
+            self.simulator.into_messages().collect::<Vec<_>>().into_iter()
+        }
+    }
+
+    fn window(app: &App) -> Window<'_> {
+        let screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let settings = Settings { default_font: theme::FONT, ..Settings::default() };
+        Window { simulator: Simulator::with_size(settings, [WIDTH, HEIGHT], view(app)), _screen: screen }
+    }
+
+    fn places<const N: usize>(app: &App, labels: [&str; N]) -> [Rectangle; N] {
+        let mut window = window(app);
+        labels.map(|label| window.find(label).unwrap_or_else(|e| panic!("{label}: {e}")).bounds())
+    }
+
+    fn shows(app: &App, label: &str) -> bool {
+        window(app).find(label).is_ok()
     }
 
     fn place(app: &App, label: &str) -> Rectangle {
-        window(app).find(label).unwrap_or_else(|e| panic!("{label}: {e}")).bounds()
+        places(app, [label])[0]
     }
 
     #[test]
@@ -382,12 +549,12 @@ mod tests {
         let (mut app, _daemon, _folder) = app_with(KEYS);
         for down in [false, true] {
             let label = if down { "Locked" } else { "Stop everything" };
-            let both = [Tab::Control, Tab::Providers].map(|tab| {
+            let all = [Tab::Control, Tab::Voice, Tab::Providers].map(|tab| {
                 let _ = app.update(Message::Tab(tab));
                 place(&app, label)
             });
-            assert_eq!(both[0], both[1]);
-            assert!(both[0].y + both[0].height < HEIGHT - 20.0);
+            assert!(all[0] == all[1] && all[0] == all[2]);
+            assert!(all[0].y + all[0].height < HEIGHT - 20.0);
             let mut window = window(&app);
             window.click(label).unwrap();
             assert!(window.into_messages().any(|message| matches!(message, Message::Kill | Message::Unlock)));
@@ -462,6 +629,171 @@ mod tests {
         }
     }
 
+    /// Buttons with the same name, from top to bottom
+    fn nth(label: &'static str, mut which: usize) -> impl FnMut(Candidate<'_>) -> Option<Target> + Send {
+        move |part| {
+            let is_it = matches!(part, Candidate::Text { content, .. } if content == label) && {
+                which = which.wrapping_sub(1);
+                which == usize::MAX
+            };
+            is_it.then(|| Target::from(part))
+        }
+    }
+
+    /// What comes of these clicks, one after the other in the same window
+    fn clicks(app: &App, labels: impl IntoIterator<Item = (&'static str, usize)>) -> Vec<Message> {
+        let mut window = window(app);
+        for (label, which) in labels {
+            window.click(nth(label, which)).unwrap_or_else(|e| panic!("{label} {which}: {e}"));
+        }
+        window.into_messages().filter(|message| !matches!(message, Message::Release)).collect()
+    }
+
+    #[test]
+    fn the_tabs_lead_to_each_other() {
+        let (mut app, _daemon, _stage) = app_with_voices(PIPER, PLAYER);
+        for (label, tab, there) in [
+            ("Control", Tab::Control, "Full Access"),
+            ("Voice", Tab::Voice, "German voice"),
+            ("Providers", Tab::Providers, "Active provider"),
+            ("Voice", Tab::Voice, "English voice"),
+        ] {
+            let message = clicks(&app, [(label, 0)]).remove(0);
+            assert!(matches!(message, Message::Tab(to) if to == tab));
+            let _ = app.update(message);
+            assert!(app.tab == tab && shows(&app, there), "{label}");
+        }
+    }
+
+    #[test]
+    fn every_voice_fits_and_can_be_chosen_played_and_removed() {
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        let status = "Spoken on this computer. Voices come from huggingface.co when you click Download.";
+        let [stop, last, status] = places(&app, ["Stop everything", "Alba", status]);
+        let kill = stop.y - 14.0;
+        // Everything is there without scrolling.
+        assert!(last.y + last.height + 28.0 < status.y && status.y + status.height + 10.0 < kill, "{last:?} {status:?} {kill}");
+        let buttons = |which: usize| [(VOICES[which].name, 0), ("Preview", which), ("Remove", which)];
+        let messages = clicks(&app, (0..VOICES.len()).flat_map(buttons));
+        assert_eq!(messages.len(), 3 * VOICES.len());
+        for (voice, three) in VOICES.iter().zip(messages.as_chunks::<3>().0) {
+            let [Message::Choose(chosen), Message::Preview(Some(Sample::Voice(played))), Message::Remove(removed)] = three else {
+                panic!("{}: {three:?}", voice.name)
+            };
+            assert!([chosen, played, removed].iter().all(|it| **it == voice), "{three:?}");
+        }
+        // The first one of each language, until you choose another one
+        let are_chosen = |app: &App, names: [&str; 2]| {
+            let mut window = window(app);
+            assert!(window.find("Download").is_err() && window.find("Installed, 63 MB").is_ok());
+            for (which, name) in names.into_iter().enumerate() {
+                let (chosen, name) = (window.find(nth("Chosen", which)).unwrap().bounds(), window.find(name).unwrap().bounds());
+                assert!((chosen.center_y() - name.center_y()).abs() < 4.0, "{which}: {chosen:?} {name:?}");
+            }
+        };
+        are_chosen(&app, ["Kerstin", "Amy"]);
+        let _ = app.update(Message::Choose(&VOICES[1]));
+        are_chosen(&app, ["Ramona", "Amy"]);
+
+        // Without the files there is a button that gets them, and it says how much that is.
+        stage.speaker.piper.remove(&VOICES[2]).unwrap();
+        app.voices.look();
+        assert!(shows(&app, "Not installed, 20 MB"));
+        assert!(matches!(&clicks(&app, [("Download", 0)])[..], [Message::Fetch(Some(it))] if *it == &VOICES[2]));
+        let _task = app.update(Message::Fetch(Some(&VOICES[2])));
+        let _ = app.update(Message::Fetching(1, 7_000_000));
+        let [_, moved] = places(&app, ["Downloading Eva: 7 of 20 MB", "Stop everything"]);
+        assert_eq!(moved, stop);
+        // Only one at a time
+        assert!(matches!(&clicks(&app, [("Download", 0), ("Cancel", 0)])[..], [Message::Fetch(None)]));
+    }
+
+    #[test]
+    fn a_download_that_ends_during_a_run_only_shows_afterwards() {
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        stage.speaker.piper.remove(&VOICES[2]).unwrap();
+        app.voices.look();
+        let _task = app.update(Message::Fetch(Some(&VOICES[2])));
+        start(&mut app, "Open the calculator");
+        // The first call draws the picture, the others compare with it, pixel by pixel.
+        let is_still = |app: &App, name: &str| {
+            let picture = window(app).snapshot(&theme::theme()).unwrap();
+            picture.matches_image(stage.folder.0.join(name)).unwrap()
+        };
+        assert!(is_still(&app, "voice"));
+        for end in ["onnx", "onnx.json"] {
+            std::fs::write(stage.folder.0.join(format!("models/{}.{end}", VOICES[2].id)), "{}").unwrap();
+        }
+        let _ = app.update(Message::Fetching(1, 20_000_000));
+        let _ = app.update(Message::Fetched(1, Ok(())));
+        assert!(is_still(&app, "voice") && shows(&app, "Not installed, 20 MB") && shows(&app, "Locked while an agent is running"));
+        // Looking around does not bring it out either.
+        let _ = app.update(Message::Tab(Tab::Control));
+        assert!(is_still(&app, "control"));
+        let _ = app.update(Message::Tab(Tab::Voice));
+        assert!(is_still(&app, "voice"));
+        let _ = app.update(Message::Agent(1, crate::agent::Event::End { result: crate::agent::Outcome::Done, text: "Done".into() }));
+        assert!(!is_still(&app, "voice") && shows(&app, "Installed, 20 MB") && shows(&app, "Eva is ready."));
+        assert!(!shows(&app, "Download") && app.voices.fetch.is_none());
+    }
+
+    #[test]
+    fn a_preview_can_be_stopped_where_it_began() {
+        let (mut app, _daemon, _stage) = app_with_voices(PIPER, PLAYER);
+        let button = window(&app).find(nth("Preview", 1)).unwrap().bounds();
+        let _task = app.update(Message::Preview(Some(Sample::Voice(&VOICES[1]))));
+        assert!(place(&app, "Stop").center().distance(button.center()) < 2.0);
+        assert!(matches!(&clicks(&app, [("Stop", 0)])[..], [Message::Preview(None)]));
+        let _ = app.update(Message::Preview(None));
+        let mut window = window(&app);
+        assert!(window.find("Stop").is_err() && window.find(nth("Preview", 5)).is_ok());
+    }
+
+    #[test]
+    fn engine_and_language_can_be_set_by_hand() {
+        let (mut app, _daemon, _stage) = app_with_voices(PIPER, PLAYER);
+        assert!(shows(&app, "Results are read in the language they are written in"));
+        let messages = clicks(&app, [("German", 0), ("System (spd-say)", 0)]);
+        assert!(matches!(messages[..], [Message::SpokenLanguage(Language::De), Message::Engine(Engine::System)]));
+        for message in messages {
+            let _ = app.update(message);
+        }
+        {
+            let mut window = window(&app);
+            assert!(window.find("Every result is read with the German voice").is_ok());
+            // The system has its own voices, there is nothing to manage.
+            assert!(window.find("Kerstin").is_err() && window.find("Remove").is_err());
+        }
+        let messages = clicks(&app, [("Preview", 1), ("Piper (neural)", 0), ("Auto", 0)]);
+        assert!(matches!(
+            messages[..],
+            [Message::Preview(Some(Sample::System(Language::En))), Message::Engine(Engine::Piper), Message::SpokenLanguage(Language::Auto)]
+        ));
+    }
+
+    #[test]
+    fn the_voices_do_nothing_while_an_agent_runs_or_after_a_kill() {
+        type Lock = fn(&mut App);
+        let locks: [(&str, Lock); 2] = [
+            ("Locked while an agent is running", |app| start(app, "Open the calculator")),
+            ("Locked by the kill switch", |app| drop(app.update(Message::Kill))),
+        ];
+        let buttons =
+            ["Piper (neural)", "System (spd-say)", "Auto", "German", "English", "Kerstin", "Alba", "Preview", "Remove", "Download"];
+        let all = || buttons.map(|label| (label, 0));
+        for (status, lock) in locks {
+            let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+            stage.speaker.piper.remove(&VOICES[2]).unwrap();
+            app.voices.look();
+            assert_eq!(clicks(&app, all()).len(), buttons.len());
+            lock(&mut app);
+            assert!(clicks(&app, all()).is_empty(), "{status}");
+            assert!(shows(&app, status));
+            // Looking around still works.
+            assert!(matches!(clicks(&app, [("Control", 0)])[..], [Message::Tab(Tab::Control)]));
+        }
+    }
+
     #[test]
     #[ignore = "writes pictures of the window into the folder STOOP_PICTURES_OF_UI"]
     fn pictures() {
@@ -482,5 +814,24 @@ mod tests {
         start(&mut app, "Open the calculator");
         let _ = app.update(Message::Tab(Tab::Providers));
         shoot(&app, "locked");
+        let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+        for voice in [&VOICES[1], &VOICES[2], &VOICES[5]] {
+            stage.speaker.piper.remove(voice).unwrap();
+        }
+        app.voices.look();
+        shoot(&app, "voices");
+        let _task = app.update(Message::Preview(Some(Sample::Voice(&VOICES[0]))));
+        let _task = app.update(Message::Fetch(Some(&VOICES[1])));
+        let _ = app.update(Message::Fetching(1, 21_000_000));
+        shoot(&app, "voices-download");
+        start(&mut app, "Open the calculator");
+        shoot(&app, "voices-locked");
+        let (mut app, _daemon, _stage) = app_with_voices(PIPER, PLAYER);
+        app.voices = crate::voices::Voices::new(crate::voice::speak::Speaker::find());
+        shoot(&app, "voices-empty");
+        let _ = app.update(Message::Preview(Some(Sample::Voice(&VOICES[0]))));
+        shoot(&app, "voices-missing");
+        let _ = app.update(Message::Engine(Engine::System));
+        shoot(&app, "voices-system");
     }
 }
