@@ -43,7 +43,24 @@ dpkg-deb -x "$deb" "$work/root"
 (cd "$work/root" && dpkg-deb --ctrl-tarfile "$deb" | tar -xO ./md5sums | md5sum --check --strict --quiet)
 if command -v desktop-file-validate > /dev/null; then desktop-file-validate "$work"/root/usr/share/applications/*.desktop; fi
 smoke "$work/root/usr/bin"
-if PATH=/nonexistent STOOP_NODE='' /bin/sh "$work/root/usr/bin/stoop" --version 2> /dev/null; then fail "runs without Node.js"; fi
+# packaging/stoop intentionally falls back to /usr/local/bin/node and /usr/bin/node when PATH has no node (or readlink).
+# Verify it fails cleanly when no system Node >= 24 exists, and falls back to it cleanly when one does.
+has_system_node=
+for sys_node in /usr/local/bin/node /usr/bin/node; do
+    if [ -x "$sys_node" ] && node_ver=$("$sys_node" --version 2> /dev/null); then
+        node_major=${node_ver#v}
+        if [ "${node_major%%.*}" -ge 24 ] 2> /dev/null; then
+            has_system_node=1
+            break
+        fi
+    fi
+done
+if [ -z "$has_system_node" ]; then
+    if PATH=/nonexistent STOOP_NODE='' /bin/sh "$work/root/usr/bin/stoop" --version 2> /dev/null; then fail "runs without Node.js"; fi
+else
+    [ "$(PATH=/nonexistent STOOP_NODE='' /bin/sh "$work/root/usr/bin/stoop" --version)" = "stoop $version" ] \
+        || fail "stoop did not fall back to system Node.js"
+fi
 say "runs after unpacking"
 
 install() { sh install.sh "$@"; }

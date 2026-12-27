@@ -30,7 +30,7 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm pack --dry-run
-      - run: shellcheck install.sh packaging/stoop scripts/*.sh
+      - run: shellcheck install.sh packaging/stoop packaging/AppRun scripts/*.sh
 
   rust:
     runs-on: ubuntu-26.04

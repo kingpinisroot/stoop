@@ -10,6 +10,7 @@ dist/
 SHA256SUMS
 __pycache__/
 *.tgz
+*.AppImage
 
 # Logs, results and pictures. bench/render.ts regenerates the test pictures when needed.
 results/

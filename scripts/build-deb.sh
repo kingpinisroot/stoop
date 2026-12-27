@@ -57,9 +57,17 @@ for size in 48 64 96 128 512; do
 done
 put 644 LICENSE usr/share/doc/stoop/copyright
 put 644 README.md usr/share/doc/stoop/README.md
-node scripts/licenses.ts > "$stage/licenses"
-put 644 "$stage/licenses" usr/share/doc/stoop/THIRD_PARTY_LICENSES
-gzip -9n "$root/usr/share/doc/stoop/THIRD_PARTY_LICENSES"
+deb=stoop_${version}_amd64.deb
+# In --packed mode, reuse THIRD_PARTY_LICENSES.gz from the matching .deb if present to avoid invoking cargo.
+if [ -n "$packed" ] && [ -f "dist/$deb" ] \
+    && dpkg-deb --fsys-tarfile "dist/$deb" | tar -xO ./usr/share/doc/stoop/THIRD_PARTY_LICENSES.gz > "$stage/THIRD_PARTY_LICENSES.gz" 2> /dev/null \
+    && [ -s "$stage/THIRD_PARTY_LICENSES.gz" ] && gzip -t "$stage/THIRD_PARTY_LICENSES.gz" 2> /dev/null; then
+    put 644 "$stage/THIRD_PARTY_LICENSES.gz" usr/share/doc/stoop/THIRD_PARTY_LICENSES.gz
+else
+    node scripts/licenses.ts > "$stage/licenses"
+    put 644 "$stage/licenses" usr/share/doc/stoop/THIRD_PARTY_LICENSES
+    gzip -9n "$root/usr/share/doc/stoop/THIRD_PARTY_LICENSES"
+fi
 
 # What the programs link to, with the versions of this computer. The rest is what iced loads by itself while running.
 mkdir "$stage/debian"
@@ -87,10 +95,15 @@ Description: computer-use agent for GNOME Wayland
 END
 (cd "$root" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 
-deb=stoop_${version}_amd64.deb
 dpkg-deb --root-owner-group -Zxz --build "$root" "dist/$deb" > /dev/null
 tarball=$(npm pack --silent --ignore-scripts --pack-destination dist)
-(cd dist && sha256sum "$deb" "$tarball" > SHA256SUMS)
+packages=()
+for candidate in "$deb" "$tarball" "stoop_${version}_x86_64.AppImage"; do
+    if [ -f "dist/$candidate" ]; then
+        packages+=("$candidate")
+    fi
+done
+(cd dist && sha256sum "${packages[@]}" > SHA256SUMS.tmp && mv -f SHA256SUMS.tmp SHA256SUMS)
 echo "dist/$deb"
 echo "dist/$tarball"
 echo "dist/SHA256SUMS"
