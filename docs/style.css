@@ -297,6 +297,7 @@ h1 span { display: block; color: var(--ice); }
 .day p { max-width: 43rem; }
 .day h3 + p, .day h3 + ul, .day h3 + .scroll, .day h3 + .code { margin-top: 12px; }
 .day .two p + p { margin-top: 12px; }
+.day p + .code { margin-top: 14px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 56px; margin-top: 60px; align-items: start; }
 .two > * { min-width: 0; }
 .note { margin-top: 16px; font-size: 0.94rem; color: var(--ink-soft); }

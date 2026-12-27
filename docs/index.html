@@ -229,7 +229,7 @@
     <div class="two">
       <div>
         <h3>The daemon asks, not the model</h3>
-        <p>Approvals are GNOME notifications sent by <code>stoopd</code>. Only a click on Allow counts as yes, and no answer within 60 seconds means no. Input is locked while a question is open, so the agent cannot answer itself.</p>
+        <p>Approvals are GNOME notifications sent by <code>stoopd</code>. Only a click on Allow counts as yes, and no answer within 60 seconds means no. Input is locked while a question is open, so the agent cannot answer itself. The same Safe default, approvals and hard guard apply across the control center, the CLI and the local MCP server.</p>
         <p>The model is told to treat text on the screen as data. That lowers the risk of prompt injection but does not remove it. Do not leave the agent alone with anything that must not go wrong.</p>
       </div>
       <div class="leaves">
@@ -257,8 +257,21 @@
     <div class="two">
       <div>
         <h3>Your voice stays local by default</h3>
-        <p>Parakeet, Whisper Turbo and Whisper Small run on your computer. The window offers the download, 270 to 740 MB. You can also point stoop at your own OpenAI-compatible speech server or at Groq Whisper.</p>
+        <p>Parakeet, Whisper Turbo and Whisper Small (270 to 740 MB) handle speech recognition on your computer alongside Silero VAD (~1.2 MB). You can also point stoop at your own OpenAI-compatible speech server or at Groq Whisper.</p>
         <p>A badge next to the model always says where the audio goes: <em class="badge green">Local</em> or <em class="badge amber">Cloud</em>. The microphone is only open while you hold the button or while hands-free is on.</p>
+      </div>
+      <div>
+        <h3>Natural local voices with Piper</h3>
+        <p>The control center’s <b>Voice</b> tab reads results aloud with six pinned female voices from <code>rhasspy/piper-voices</code> (German: Kerstin, Ramona, Eva; English: Amy, Kristin, Alba), downloaded on demand with SHA-256 checks.</p>
+        <p>Pick automatic or fixed German/English output, test voices with <b>Preview / Stop</b>, and rely on an automatic fallback to Speech Dispatcher (<code>spd-say</code>) if Piper is unavailable. Zero idle processes stay running between replies.</p>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Verified models and manual updates</h3>
+        <p>Every local speech model and Piper voice is pinned to a fixed 40-character Hugging Face commit revision and checked with streaming SHA-256 during resumable downloads.</p>
+        <p>Open <b>Model management</b> in the Voice tab to run offline <b>Verify</b> and atomic <b>Repair</b> (externally linked speech models stay read-only), or click <b>Check for updates</b> for a single manual release check with no background polling or automatic downloads.</p>
       </div>
       <div>
         <h3>An orb above your windows</h3>
@@ -313,8 +326,30 @@
         <ul class="plain">
           <li>The PipeWire stream lives only as long as a run, at no more than 30 frames per second.</li>
           <li>stoop never touches AT-SPI. Accessibility stays the way your apps started.</li>
-          <li>Idle means 0 streams, 0 accessibility listeners and no measurable CPU use. The window and the orb draw no frames.</li>
+          <li>Idle means 0 streams, 0 accessibility listeners, 0 idle Piper processes, no background update polling and no measurable CPU use. The window and the orb draw no frames.</li>
         </ul>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Local MCP server (<code>stoop mcp</code>)</h3>
+        <p><code>stoop mcp [--yes]</code> exposes a standard stdio MCP server with zero extra runtime dependencies for external harnesses such as <b>T3 Code</b> and <b>Code Penguin</b>.</p>
+        <p>Six tools are available: <code>stoop_run_task</code> (sync or async), <code>stoop_task_status</code>, <code>stoop_cancel_task</code>, <code>stoop_kill</code>, <code>stoop_status</code> and <code>stoop_providers</code>. Safe mode, GNOME approvals, first-frame consent and the hard guard stay active, and there is deliberately no <code>stoop_unlock</code> tool over MCP.</p>
+        <div class="code"><button class="copy">Copy</button><pre>{
+  "mcpServers": {
+    "stoop": {
+      "command": "stoop",
+      "args": ["mcp"]
+    }
+  }
+}</pre></div>
+      </div>
+      <div>
+        <h3>Loop protection and key-free commands</h3>
+        <p>During a run, stoop watches for repeated or near-duplicate actions, ping-pong cycles and unchanged screens, escalates to a strategy change, and stops cleanly if progress stays stalled.</p>
+        <p>Before ending a run without a tool call, it checks for premature finish claims (announcing a step without acting, finishing after a failure or claiming an unexecuted input), asks at most once, and respects declined approvals.</p>
+        <p>Deterministic English and German commands such as “scroll down”, “next tab”, “nächster Tab” or “Strg+F” run immediately without an API key, without a configured provider and without a screenshot across the control center, <code>--worker</code> and MCP. In an interactive terminal, only scroll commands (such as <code>stoop "scroll down"</code>) run this way, because key commands would end up in the terminal itself.</p>
       </div>
     </div>
   </div>
@@ -360,11 +395,12 @@
 <section class="day" id="install">
   <div class="wrap">
     <h2>Install</h2>
-    <p class="intro">You need GNOME on Wayland, <a href="https://nodejs.org">Node.js</a> 24+ and an API key for <a href="https://platform.deepseek.com">DeepSeek</a> or <a href="https://aistudio.google.com/apikey">Gemini</a>. The package is for Ubuntu 26.04 on x86_64.</p>
+    <p class="intro">You need GNOME on Wayland and <a href="https://nodejs.org">Node.js</a> 24+. Instant commands work without a key across the control center, <code>--worker</code> and MCP (and scroll commands such as <code>stoop "scroll down"</code> in an interactive terminal); everything else uses <a href="https://platform.deepseek.com">DeepSeek</a>, <a href="https://aistudio.google.com/apikey">Gemini</a> or an OpenAI-compatible server. Prebuilt <code>.deb</code> and <code>.AppImage</code> releases are built on Ubuntu 26.04 (x86_64).</p>
 
     <div class="tabs" role="tablist" aria-label="Ways to install" id="ways">
       <button role="tab" aria-selected="true" aria-controls="way-package" id="t-package">Package</button>
       <button role="tab" aria-selected="false" aria-controls="way-user" id="t-user" tabindex="-1">Without root</button>
+      <button role="tab" aria-selected="false" aria-controls="way-appimage" id="t-appimage" tabindex="-1">AppImage</button>
       <button role="tab" aria-selected="false" aria-controls="way-cargo" id="t-cargo" tabindex="-1">cargo and npm</button>
       <button role="tab" aria-selected="false" aria-controls="way-source" id="t-source" tabindex="-1">From source</button>
     </div>
@@ -381,6 +417,13 @@ sh install.sh
 stoop doctor
 stoop --demo</pre></div>
       <p>Only for you: it checks the checksum of the same package and unpacks it to <code>~/.local/lib/stoop</code>. <code>sh install.sh --uninstall</code> removes it again.</p>
+    </div>
+    <div class="way" id="way-appimage" role="tabpanel" aria-labelledby="t-appimage" hidden>
+      <div class="code"><button class="copy">Copy</button><pre>curl -fLO https://github.com/kingpinisroot/stoop/releases/download/v0.4.0/stoop_0.4.0_x86_64.AppImage
+chmod +x stoop_0.4.0_x86_64.AppImage
+./stoop_0.4.0_x86_64.AppImage              # opens the control center
+./stoop_0.4.0_x86_64.AppImage doctor       # or --demo, mcp, or a task</pre></div>
+      <p>Runs directly without installing (listed in <code>SHA256SUMS</code>, built on Ubuntu 26.04 for x86_64). It still requires Node.js 24+, <code>glibc 2.43+</code>, PipeWire (<code>libpipewire</code>) and the Vulkan loader (<code>libvulkan1</code>) on the host. For an app grid entry and persistent GNOME portal or Global Shortcuts registration, use the <code>.deb</code> package or <code>install.sh</code>.</p>
     </div>
     <div class="way" id="way-cargo" role="tabpanel" aria-labelledby="t-cargo" hidden>
       <p>Needs <a href="https://rustup.rs">Rust</a> 1.89+.</p>
@@ -413,12 +456,13 @@ nano ~/.config/stoop/.env</pre></div>
       <div>
         <h3>And allow it once</h3>
         <p>The first time, stoop asks whether screenshots may go to your model provider. Then GNOME asks for permission: turn on <b>Allow Remote Interaction</b>, keep <b>Remember this selection</b> and click <b>Share</b>. After that it starts without a dialog.</p>
-        <p>Plain commands such as “scroll down”, “next tab” or “press ctrl+l” run at once, without a request to the model and without a screenshot.</p>
+        <p>In the control center, <code>--worker</code> and MCP, plain commands such as “scroll down”, “next tab”, “nächster Tab” or “Strg+F” run at once without an API key, without a configured provider and without a screenshot. In an interactive terminal, only scroll commands such as <code>stoop "scroll down"</code> do, because key commands would end up in the terminal itself.</p>
       </div>
     </div>
 
     <h3 class="gap">Good to know first</h3>
     <ul class="limits">
+      <li>Prebuilt <code>.deb</code> and <code>.AppImage</code> releases are built on Ubuntu 26.04 (x86_64) and require Node.js 24+; the AppImage also requires <code>glibc 2.43+</code>, PipeWire (<code>libpipewire</code>) and the Vulkan loader (<code>libvulkan1</code>) on the host. The AppImage runs without installing; use <code>.deb</code> or <code>install.sh</code> for an app grid entry and persistent GNOME portal permissions.</li>
       <li>Several monitors, single windows and dragging were tested in a virtual GNOME session so far. Fractional scaling is untested. Tested with a German keyboard layout.</li>
       <li>With <code>--window</code>, keys still go to the window that has the focus, so keep the shared one in front.</li>
       <li>Text is pasted through the clipboard. When a session ends, GNOME keeps only one type of your old content: formatted text becomes plain text, copied files are lost.</li>

@@ -22,7 +22,7 @@ It runs without root and without a GNOME Shell extension. Everything goes throug
 
 ## Quickstart
 
-You need GNOME on Wayland and [Node.js](https://nodejs.org) 24+. The package is for Ubuntu 26.04 on x86_64:
+You need GNOME on Wayland and [Node.js](https://nodejs.org) 24+. Prebuilt release artifacts are built on Ubuntu 26.04 for x86_64:
 
 ```bash
 curl -fLO https://github.com/kingpinisroot/stoop/releases/download/v0.4.0/stoop_0.4.0_amd64.deb
@@ -33,7 +33,18 @@ stoop --demo      # a dry run: no key, no network, no mouse
 
 Without root, only for you: `curl -fLO https://github.com/kingpinisroot/stoop/releases/download/v0.4.0/install.sh && sh install.sh`. It downloads the same package, checks its checksum, unpacks it to `~/.local/lib/stoop` and removes it again with `sh install.sh --uninstall`.
 
-Then add a key for [DeepSeek](https://platform.deepseek.com) or [Gemini](https://aistudio.google.com/apikey) in the *Providers* tab of the control center, or as `DEEPSEEK_API_KEY=...` in `~/.config/stoop/.env`:
+Or run the reproducible **AppImage** directly without installing (listed in `SHA256SUMS`). It still requires Node.js 24+, `glibc 2.43+`, PipeWire (`libpipewire`) and the Vulkan loader (`libvulkan1`) on the host:
+
+```bash
+curl -fLO https://github.com/kingpinisroot/stoop/releases/download/v0.4.0/stoop_0.4.0_x86_64.AppImage
+chmod +x stoop_0.4.0_x86_64.AppImage
+./stoop_0.4.0_x86_64.AppImage              # opens the control center
+./stoop_0.4.0_x86_64.AppImage doctor       # or --demo, mcp, or a task
+```
+
+The AppImage runs from a temporary mount or extraction directory, so use `.deb` or `install.sh` if you want an app grid entry and persistent GNOME portal or Global Shortcuts registration.
+
+Plain [instant commands](#instant-commands) such as `stoop "scroll down"` work right away with no API key and no configured provider. For everything else, add a key for [DeepSeek](https://platform.deepseek.com) or [Gemini](https://aistudio.google.com/apikey) in the *Providers* tab of the control center, or as `DEEPSEEK_API_KEY=...` in `~/.config/stoop/.env`:
 
 ```bash
 mkdir -p ~/.config/stoop && touch ~/.config/stoop/.env && chmod 600 ~/.config/stoop/.env
@@ -94,7 +105,7 @@ npm run agent -- "Open the calculator"
 target/release/stoop-ui
 ```
 
-`target/release/stoop-ui install` creates both desktop files. Without the control center, create the hidden one as above, with the full path to `target/release/stoopd` as `Exec`. `scripts/build-deb.sh` builds the package itself.
+`target/release/stoop-ui install` creates both desktop files. Without the control center, create the hidden one as above, with the full path to `target/release/stoopd` as `Exec`. `scripts/build-deb.sh` builds the `.deb` package, and `scripts/build-appimage.sh` builds the reproducible `.AppImage` and updates `dist/SHA256SUMS`.
 
 </details>
 
@@ -135,7 +146,7 @@ All of them come from [Measured](#measured), where the conditions are.
 
 - **`stoopd`** sees, clicks, types, asks and stops. It knows nothing about models.
 - **`stoop-ui`** is only a client. It never touches your desktop itself, and `stoopd` keeps all its guarantees if the window crashes or closes.
-- **`stoop`** sends screenshots to the model and turns the answers into actions. It has no runtime dependencies. It speaks to DeepSeek, Gemini and any [OpenAI-compatible server](#providers). For anything else, write one class with a `next()` method ([`provider.ts`](https://github.com/kingpinisroot/stoop/blob/main/agent/src/provider.ts)), add it to `PROVIDERS` in `providers.ts` and select it with `STOOP_PROVIDER`.
+- **`stoop`** sends screenshots to the model, guards against loops and premature finish claims, and turns answers into actions. It has no runtime dependencies and also serves the local [MCP server](#mcp-server-stoop-mcp). It speaks to DeepSeek, Gemini and any [OpenAI-compatible server](#providers). For anything else, write one class with a `next()` method ([`provider.ts`](https://github.com/kingpinisroot/stoop/blob/main/agent/src/provider.ts)), add it to `PROVIDERS` in `providers.ts` and select it with `STOOP_PROVIDER`.
 
 ## Command line
 
@@ -146,6 +157,7 @@ All of them come from [Measured](#measured), where the conditions are.
 | `stoop doctor` | checks GNOME, the portals, PipeWire, `stoopd`, keys and speech |
 | `stoop status` | says whether `stoopd` is ready, busy, killed or not running |
 | `stoop providers` | lists the model providers and what is missing, never a key |
+| `stoop mcp [--yes]` | local stdio MCP server for external harnesses (`--yes` permits provider screenshots only) |
 | `stoop kill`, `stoop unlock` | the kill switch, and lifting it again |
 
 | Option for a task | Does |
@@ -160,7 +172,43 @@ All of them come from [Measured](#measured), where the conditions are.
 
 ### Instant commands
 
-Plain commands run at once, without a request to the model and without a screenshot: "scroll down", "next tab", "go back", "undo", "copy", "press ctrl+l", and the same in German ("runter scrollen", "nächster Tab", "drücke Strg+L"). stoop recognizes them only if the whole text is such a command, typed or spoken. Everything else goes to the model, so a provider still has to be set up. The rules, approvals and the hard guard apply here too. In the terminal only the scroll commands work this way, because keys would end up in the terminal itself.
+Plain English and German commands run deterministically at once, without a screenshot, **without an API key and without any configured LLM provider**: "scroll down", "next tab", "go back", "undo", "copy", "press ctrl+l", and in German "runter scrollen", "nächster Tab", "Strg+F" or "drücke Strg+L". This works across the CLI, `--json`, `--worker` and `stoop mcp`. stoop recognizes them only if the whole text is such a command, typed or spoken; everything else goes to the model. The exact same rules, approvals and hard guard apply here too. In an interactive terminal only the scroll commands run this way, because keys would end up in the terminal itself.
+
+### MCP server (`stoop mcp`)
+
+`stoop mcp [--yes]` runs a standard-compliant stdio MCP server with zero extra runtime dependencies for external harnesses such as **T3 Code** and **Code Penguin**.
+
+| Tool | Does |
+| --- | --- |
+| `stoop_run_task` | runs a desktop task or key-free instant command (`wait: true` default, or `wait: false` returning a `job_id`; supports `access`, `provider`, `turbo`, `monitor`, `window`) |
+| `stoop_task_status` | inspects the current or last task, its steps and outcome without screenshots |
+| `stoop_cancel_task` | cancels the running task and releases input and capture without locking `stoopd` |
+| `stoop_kill` | emergency stop for all `stoopd` input; locks `stoopd` |
+| `stoop_status` | reports `stoopd` state and this server's current or last task without starting a session |
+| `stoop_providers` | reports providers, active selection, key presence and screenshot consent; never returns secrets |
+
+All safety guarantees stay active: `safe` is the default, the hard guard, real GNOME approval notifications (with *Allow* and *Deny*) and first-frame provider screenshot consent stay enforced (`--yes` only permits provider screenshots, never approvals), and there is intentionally **no `stoop_unlock` tool** over MCP. Only a human can unlock `stoopd` in a terminal or the control center.
+
+Client configuration example:
+
+```json
+{
+  "mcpServers": {
+    "stoop": {
+      "command": "stoop",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+With the AppImage, set `"command"` to `/path/to/stoop_0.4.0_x86_64.AppImage` and keep `"args": ["mcp"]`.
+
+### Reliability and loop protection
+
+During a run, `stoop` watches for exact and near-duplicate actions (within 24 px), ping-pong cycles between two steps, and unchanged screenshots. Instead of spinning forever, it escalates in stages from an action-specific strategy hint to a final warning and stops cleanly if progress remains stalled.
+
+When the model replies without a tool call, `stoop` checks for signs of a premature finish: announcing a next step without calling `act`, claiming completion right after a failed or unchanged step, or claiming an input when nothing ran (or nothing since a declined approval). It asks the model to verify against the newest screenshot at most once per run, and respects user denials without nudging the model to work around them.
 
 ### Several monitors or one window
 
@@ -181,7 +229,7 @@ A small window next to your work and an optional floating orb. Both stop redrawi
 - **Approvals need a click.** Saying "yes" does not count, somebody else could have said it.
 - **Safe or Full Access**, see [Security](#security).
 - **The first time for each provider** it asks whether screenshots may go there, and names the server.
-- **Read results** speaks the answer through `spd-say`.
+- **Read results** speaks the answer locally with neural **Piper** voices or falls back automatically to Speech Dispatcher (`spd-say`).
 
 | Key | Does |
 | --- | --- |
@@ -222,9 +270,9 @@ On GNOME 48 or newer, the Global Shortcuts portal asks whether stoop may use thi
 
 **It stands still while an agent works.** Before every screenshot `stoopd` waits until nothing moves on the screen, so an animation would slow the agent down. It moves while it listens or speaks.
 
-### Speech recognition
+### Speech recognition, voices and model management
 
-The badge next to the model says where your voice goes. **Local** means it stays on this computer. Anything that is not a loopback address is marked **Cloud**.
+The badge next to the speech model says where your voice goes. **Local** means it stays on this computer. Anything that is not a loopback address is marked **Cloud**.
 
 | Backend | Badge | Setup |
 | --- | --- | --- |
@@ -233,6 +281,20 @@ The badge next to the model says where your voice goes. **Local** means it stays
 | Groq Whisper | Cloud | `GROQ_API_KEY` |
 
 Variables go into `~/.config/stoop/.env`. Models live in `~/.local/share/stoop/models` (or `STOOP_MODELS`). If you already have one of the files, link it there. The built-in models run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), and Silero VAD decides on the CPU whether anybody is speaking. The microphone is only open while you hold the button or while hands-free is on.
+
+**Local neural speech output (Piper TTS):** the *Voice* tab lets you choose between **Piper (neural)** and **System (`spd-say`)**, set spoken output to **Auto**, **German** or **English**, test voices with **Preview / Stop**, and download or remove voices on demand. Six female voices from `rhasspy/piper-voices` (commit `217ddc79...`, SHA-256 verified) are built into the catalog:
+
+- **German (`de_DE`):** Kerstin (default), Ramona, Eva
+- **English (`en_US` / `en_GB`):** Amy (default), Kristin, Alba
+
+Downloading a voice from the voice list in the *Voice* tab also fetches the pinned Linux x86_64 Piper runtime if you do not already have `piper`, `piper-tts` or `STOOP_PIPER_BIN`, while *Model management* downloads each entry (including the shared Piper runtime and individual voices) separately. If Piper or the selected voice is missing or fails, speech output automatically falls back to `spd-say`. Zero idle processes stay running between spoken replies.
+
+**Model management and manual update check:** open *Model management* in the *Voice* tab to inspect all local speech recognition models (Parakeet, Whisper Turbo, Whisper Small, Silero VAD), the shared Piper runtime and all six Piper voices:
+
+- Every Hugging Face download is pinned to a fixed 40-character commit revision and verified with streaming SHA-256 during transfer. Downloads can be cancelled and resumed where they left off.
+- **Verify** checks installed files completely offline; **Repair** re-downloads partial or corrupted items and replaces them atomically.
+- Externally linked speech models (symlinks or hard links) stay **read-only**: stoop can verify them offline, never overwrite, repair or delete them.
+- **Check for updates** queries GitHub's latest release endpoint once on click and offers *Copy link* when a newer stable version is available. There is no background polling and no automatic download.
 
 ## Speed
 
@@ -251,7 +313,7 @@ Desktop agents can make Electron apps flicker or slow down, for example by switc
 - **Accessibility stays off.** stoop never touches AT-SPI. Apps started with `ACCESSIBILITY_ENABLED=0` stay that way. For version 0.3 we tried it as a source of exact button positions and dropped it: on Wayland, GTK 4 apps cannot say where their window is, positions inside the window were up to 12 pixels off, reading one window took between 90 ms (terminal) and 300 ms (Brave), and Brave only answers if you start it with a special option.
 - **The PipeWire stream lives only as long as a run**, at no more than 30 frames per second.
 - **Everything held is let go.** The agent can drag, click with held keys and hold keys. `stoopd` keeps one list of what is down and releases all of it on the kill switch, on cancel, on a declined question, on any error, when the agent or the session ends, and after 30 seconds at the latest.
-- **Idle means idle:** 0 streams, 0 accessibility listeners, no measurable CPU use. The control center and the floating orb draw no frames then, the orb is only a still picture. The marker leaves no window on the screen and no timer behind. Hide the orb, and its process ends: 0 overlays. After you first speak or type, the agent process stays loaded so that the next task starts sooner: about 55 MB of memory, no CPU time and no connection to the daemon between tasks.
+- **Idle means idle:** 0 streams, 0 accessibility listeners, 0 idle Piper TTS processes, no background update polling, and no measurable CPU use. The control center and the floating orb draw no frames then, the orb is only a still picture. The marker leaves no window on the screen and no timer behind. Hide the orb, and its process ends: 0 overlays. After you first speak or type, the agent process stays loaded so that the next task starts sooner: about 55 MB of memory, no CPU time and no connection to the daemon between tasks.
 
 The original Electron streaming test showed no flicker with the overlay off. The floating orb has been live-tested on GNOME Wayland; behavior alongside Electron apps still depends on your app and graphics driver.
 
@@ -334,7 +396,8 @@ The speech numbers come from a GTX 1660 Ti with the `vulkan` build. Without the 
 | Command | Checks |
 | --- | --- |
 | `cargo test`, `npm test`, `npm run check` | building blocks, hard guard, interrupts, agent rules, types, and the marker on a hidden X server if `xvfb` is installed |
-| `scripts/build-deb.sh`, `scripts/check-deb.sh` | the package, unpacked and started in a temporary folder |
+| `scripts/build-deb.sh`, `scripts/check-deb.sh` | the `.deb` package, unpacked and started in a temporary folder |
+| `scripts/build-appimage.sh`, `scripts/check-appimage.sh` | the reproducible `.AppImage`, its `SHA256SUMS`, layout, CLI/MCP routing and runtime smoke tests |
 | `npm run bench` | speed and accuracy of the model |
 | `npm run bench:agent` | ten tasks with the real model in a hidden browser |
 | `npm run bench:agent -- --full` | the same with Full Access |
@@ -376,6 +439,8 @@ A session closes by itself 5 seconds after the last client leaves, or after 2 mi
 
 ## Known limits
 
+- Prebuilt `.deb` and `.AppImage` releases are built on Ubuntu 26.04 (`x86_64`) and require Node.js 24+ on the host; the AppImage also requires `glibc 2.43+`, PipeWire (`libpipewire`) and the Vulkan loader (`libvulkan1`) on the host. Because the AppImage runs directly without installing, use `.deb` or `install.sh` for an app grid entry and persistent GNOME portal or Global Shortcuts registration.
+- The on-demand Piper runtime download is for `x86_64` Linux only; on other setups you can set `STOOP_PIPER_BIN` / install `piper-tts`, or rely on the automatic `spd-say` fallback.
 - Several monitors, `--window`, dragging, holding and the marker were tested in a virtual GNOME session with two monitors at 100 % scaling, not yet on a real desk. Fractional scaling is untested. If the marker cannot find the monitor, it does not show up.
 - Tested with a German keyboard layout.
 - What is dragged or middle-clicked into a terminal cannot be read by the hard guard. That is why it always asks.
@@ -390,7 +455,7 @@ A session closes by itself 5 seconds after the last client leaves, or after 2 mi
 
 ## Uninstall
 
-The package: `sudo apt remove stoop`. After `install.sh`: `sh install.sh --uninstall`. After cargo and npm:
+The package: `sudo apt remove stoop`. After `install.sh`: `sh install.sh --uninstall`. With the AppImage: delete the `.AppImage` file. After cargo and npm:
 
 ```bash
 stoop-ui uninstall
