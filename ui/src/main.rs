@@ -1,11 +1,20 @@
 use std::process::ExitCode;
 
-const HELP: &str = "The control center for stoop, the computer-use agent for GNOME Wayland.
+const HELP: &str = "stoop-ui: the control center for stoop, a computer-use agent for GNOME Wayland
 
-Usage: stoop-ui              open the control center
-       stoop-ui install      add stoop to your app grid
-       stoop-ui uninstall    remove it from there
-       stoop-ui --version";
+Usage: stoop-ui [command]
+
+Without a command it opens the control center.
+
+Commands:
+  install         add stoop to your app grid
+  uninstall       remove it from there
+
+Options:
+  -h, --help      show this help
+  -V, --version   show the version
+
+Agent in the terminal: stoop --help. Daemon behind both: stoopd --help";
 
 fn main() -> ExitCode {
     let result = match std::env::args().nth(1).as_deref() {
@@ -25,7 +34,7 @@ fn main() -> ExitCode {
             println!("{HELP}");
             Ok(())
         }
-        Some(other) => Err(format!("Unknown option: {other}\n\n{HELP}")),
+        Some(other) => Err(format!("Unknown command or option {other}.\nRun \"stoop-ui --help\" for all options.")),
     };
     result.map_or_else(
         |why| {

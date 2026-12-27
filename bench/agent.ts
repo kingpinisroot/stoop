@@ -13,7 +13,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { openDaemon, type Daemon } from "../agent/src/daemon.ts";
 import { run, type Outcome, type StepLog } from "../agent/src/loop.ts";
-import { choose } from "../agent/src/providers.ts";
+import { check as agreed, Consents, recipient } from "../agent/src/consent.ts";
+import { choose, CONSENTS } from "../agent/src/providers.ts";
 import { openBrowser, type Page } from "./browser.ts";
 
 type State = { log: unknown[]; offen: number; chats: { name: string; entwurf: string }[] };
@@ -88,7 +89,7 @@ const unknown = positionals.filter((name) => !TASKS.some((task) => task.name ===
 if (unknown.length) throw new Error(`Unbekannt: ${unknown.join(", ")}. Möglich: ${TASKS.map(({ name }) => name).join(", ")}`);
 const tasks = TASKS.filter(({ name }) => !positionals.length || positionals.includes(name))
   .flatMap((task) => Array.from({ length: Number(options.repeat) }, () => task));
-const { provider } = choose();
+const { choice, provider } = choose();
 
 const SCREEN = { width: 1920, height: 1080 };
 const browser = await openBrowser({ visible: options.desktop, ...SCREEN });
@@ -133,8 +134,10 @@ async function attempt({ name, task, allow, chat, check }: Task, control: (page:
     print(`${step.step}. ${step.text.trim().replace(/\s+/g, " ")}`);
     for (const { label, result } of step.actions) print(`   ${result === "Done." ? "→" : "✗"} ${label}${result === "Done." ? "" : `: ${result}`}`);
   };
+  // Only with the real daemon does a picture show the real screen.
+  const consent = async () => options.desktop ? agreed(new Consents(CONSENTS), recipient(choice, provider), "Run stoop once in a terminal to agree.") : undefined;
   const start = performance.now();
-  const outcome = await run({ task, access: options.full ? "full" : "safe", daemon: counting, provider, signal: AbortSignal.timeout(180_000), report, max_steps: 20 })
+  const outcome = await run({ task, access: options.full ? "full" : "safe", daemon: counting, provider, signal: AbortSignal.timeout(180_000), report, max_steps: 20, consent })
     .catch((error: Error): Outcome => ({ done: false, text: `Fehler: ${error.message}` }));
   // Saving is no longer worth a question with full access, deleting is.
   const quiet = !options.full || name !== "Formular" || !asked;

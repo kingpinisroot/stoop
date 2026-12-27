@@ -244,7 +244,7 @@ fn is_firm(clause: &[String]) -> bool {
 }
 
 fn clauses(text: &str) -> impl DoubleEndedIterator<Item = Vec<String>> {
-    text.split([',', '.', '!', '?', '…', ';', '–', '—']).map(words).filter(|clause| !clause.is_empty())
+    text.split([',', '.', '!', '?', '…', ';', '–', '\u{2014}']).map(words).filter(|clause| !clause.is_empty())
 }
 
 /// Whether nothing but stopping is meant, also with weak words like "nein" or "genug".
@@ -259,6 +259,38 @@ pub fn is_unfinished(text: &str) -> bool {
     words(text).len() == 1
         || text.ends_with([',', ':', '-', '…'])
         || !text.ends_with(['.', '!', '?']) && words(text).last().is_some_and(|word| OPEN.contains(&word.as_str()))
+}
+
+/// Single words that `stoop` carries out at once, see `agent/src/instant.ts`. None of them sounds like a "Stopp".
+const SHORTCUT: [&str; 23] = [
+    "runter",
+    "hoch",
+    "zurück",
+    "vorwärts",
+    "suchen",
+    "kopieren",
+    "einfügen",
+    "rückgängig",
+    "wiederholen",
+    "aktualisieren",
+    "leertaste",
+    "enter",
+    "escape",
+    "space",
+    "reload",
+    "refresh",
+    "back",
+    "forward",
+    "find",
+    "undo",
+    "redo",
+    "copy",
+    "paste",
+];
+
+/// Whether the text is one such word and nothing else. That only counts while nothing runs.
+pub fn is_shortcut(text: &str) -> bool {
+    matches!(&words(text)[..], [word] if SHORTCUT.contains(&word.as_str()))
 }
 
 /// Whether the text begins with a clear "Stopp" on its own. What comes after it no longer counts.

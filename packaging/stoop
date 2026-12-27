@@ -1,0 +1,33 @@
+#!/bin/sh
+# Starts the agent with Node.js 24 or newer. The app grid does not know the PATH of your shell, so a Node.js from nvm,
+# Volta or fnm is looked up here. STOOP_NODE names one yourself.
+if command -v readlink > /dev/null 2>&1; then
+    self=$(readlink -f -- "$0")
+    bin=${self%/*}
+else
+    case "$0" in
+        */*) dir=${0%/*} ;;
+        *) dir=. ;;
+    esac
+    bin=$(CDPATH='' cd -- "${dir:-/}" && pwd -P)
+fi
+is_new() {
+    [ -x "$1" ] || return 1
+    version=$("$1" --version 2>/dev/null) || return 1
+    major=${version#v}
+    [ "${major%%.*}" -ge 24 ] 2>/dev/null
+}
+newest() {
+    command -v sort > /dev/null 2>&1 && command -v head > /dev/null 2>&1 || return 0
+    printf '%s\n' "$@" | sort -rV | head -n 1
+}
+for node in "${STOOP_NODE:-}" "$(command -v node)" "$HOME/.local/bin/node" "$HOME/.volta/bin/node" \
+    "$(newest "${NVM_DIR:-$HOME/.nvm}"/versions/node/v*/bin/node)" \
+    "$(newest "${XDG_DATA_HOME:-$HOME/.local/share}"/fnm/node-versions/v*/installation/bin/node)" /usr/local/bin/node /usr/bin/node; do
+    if is_new "$node"; then
+        # The stoopd next to this file fits to this version, another one in the PATH may not.
+        PATH="$bin:$PATH" exec "$node" "${bin%/*}/lib/stoop/dist/main.js" "$@"
+    fi
+done
+echo "stoop needs Node.js 24 or newer: https://nodejs.org. If it is somewhere else, set STOOP_NODE to its path." >&2
+exit 1

@@ -14,8 +14,10 @@ import type { Connection } from "../src/chat.ts";
 import { Custom } from "../src/custom.ts";
 import { DeepSeek } from "../src/deepseek.ts";
 import { Gemini } from "../src/gemini.ts";
+import { run } from "../src/loop.ts";
 import type { Pace } from "../src/pace.ts";
 import { Busy, type Provider, type Request } from "../src/provider.ts";
+import { daemon } from "./fake.ts";
 
 const REQUEST: Request = {
   system: "S", tools: [{ name: "click", description: "d", parameters: { type: "object", properties: { x: { type: "integer" } }, required: ["x"] } }],
@@ -267,6 +269,48 @@ suite("Eigener Anbieter", { concurrency: true }, () => {
     }
     for (const model of [undefined, "", "  "]) assert.throws(() => new Custom(base, model), /STOOP_CUSTOM_MODEL is missing/);
   });
+});
+
+suite("Verlauf nach einer Nachfrage", { concurrency: true }, () => {
+  class Local extends Custom {
+    constructor(key: string, { base, ...more }: Connection) {
+      super(base, "llama", key, more);
+    }
+  }
+  const act = { actions: [{ action: "click", target: "Knopf", x: 10, y: 20, critical: false }] };
+  const call = (id: string, name: string, args: object) => send(chunk({ role: "assistant", tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] }), chunk({}, "stop"));
+  const say = (text: string) => send(chunk({ content: text }, "stop"));
+
+  /** As the API demands it: right after the calls of a message come their results, and there is no result without a call. */
+  function check(messages: any[]) {
+    let open: string[] = [];
+    for (const [i, { role, tool_calls, tool_call_id }] of messages.entries()) {
+      if (role === "tool") assert.ok(open.includes(tool_call_id), `${i}: ein Ergebnis ohne Aufruf`);
+      else assert.deepEqual(open, [], `${i}: ${role} kommt vor dem Ergebnis`);
+      open = role === "tool" ? open.filter((id) => id !== tool_call_id) : (tool_calls ?? []).map(({ id }: { id: string }) => id);
+    }
+    assert.deepEqual(open, []);
+  }
+
+  for (const [name, Kind, end] of [
+    ["Gemini", Gemini, (id: string, text: string) => call(id, "done", { result: text })], ["DeepSeek", DeepSeek, (_: string, text: string) => say(text)], ["Eigener Anbieter", Local, (_: string, text: string) => say(text)],
+  ] as [string, new (key: string, more: Connection) => Provider, (id: string, text: string) => ReturnType<typeof say>][]) {
+    test(`${name}: kein Aufruf bleibt ohne Ergebnis`, async (t) => {
+      const announced = "Ich klicke jetzt auf Löschen.";
+      // At once, and after a step that has its own result in the history.
+      for (const steps of [0, 1]) {
+        const answers = [...Array(steps).fill(call("c1", "act", name === "Gemini" ? { note: "Ich klicke.", ...act } : act)), end("d1", announced), end("d2", "Der Kunde ist weg.")];
+        const [{ seen, provider }, fake] = await Promise.all([serve(t, answers, {}, Kind), daemon(t)]);
+        const outcome = await run({ task: "Lösche den Kunden", daemon: fake.daemon, provider, signal: new AbortController().signal, report: () => {}, consent: () => {} });
+        assert.deepEqual([outcome, seen.length], [{ done: true, text: "Der Kunde ist weg." }, steps + 2]);
+        for (const { body } of seen) check(body.messages);
+        const [answer, question] = seen.at(-1)!.body.messages.slice(-2);
+        assert.deepEqual(answer, { role: "assistant", content: announced });
+        assert.equal(question.role, "user");
+        assert.match(question.content[0].text, /only announces a step/);
+      }
+    });
+  }
 });
 
 suite("Verbindung", { concurrency: true }, () => {

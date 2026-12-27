@@ -24,7 +24,7 @@ export type Api = Connection & {
   key: string;
   base: string;
   /** Model and settings that only this provider knows. */
-  options: object;
+  options: { model: string } & Record<string, unknown>;
   /** The provider accepts pictures only from the user, not as the result of a tool. */
   pictures_from_user?: boolean;
   /** The provider may leave out how many tokens it used. Elsewhere a missing number means that the answer broke off. */
@@ -32,6 +32,9 @@ export type Api = Connection & {
 };
 
 type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
+
+/** What is sent there never leaves this computer. */
+const LOOPBACK = /^(localhost|127(\.\d+){3}|\[::1\])$/;
 
 /** HTTP 4xx: Sending the same thing again does not help. */
 class Refused extends Error {}
@@ -41,9 +44,14 @@ export class Chat implements Provider {
   readonly picture?: Provider["picture"];
   #api: Api;
   #wire: Wire;
+  readonly host?: string;
+  readonly model: string;
 
   constructor(api: Api) {
     this.#api = api;
+    this.model = api.options.model;
+    const { hostname, host } = new URL(api.base);
+    if (!LOOPBACK.test(hostname)) this.host = host;
     this.#wire = new Wire(`${api.base}/chat/completions`);
   }
 

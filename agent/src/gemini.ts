@@ -52,7 +52,11 @@ export class Gemini extends Chat {
       return [{ ...call, args }];
     });
     const done = reply.calls.find(({ name }) => name === DONE.name);
-    if (done && !calls.length) return { ...reply, calls, text: String((done.args as { result?: unknown } | undefined)?.result ?? "") };
+    if (done && !calls.length) {
+      const text = String((done.args as { result?: unknown } | undefined)?.result ?? "");
+      // If the run goes on after all, a call without a result must not stay in the history. So it goes back as plain text.
+      return { ...reply, calls, text, raw: { role: "assistant", content: text } };
+    }
     // If anything else arrives, it is not finished. A call without a result must not stay in the history.
     const raw = reply.raw as { tool_calls?: { function: { name: string } }[] };
     return { ...reply, calls, text: [...said].join(" "), raw: done ? { ...raw, tool_calls: raw.tool_calls?.filter((call) => call.function.name !== DONE.name) } : raw };

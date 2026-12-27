@@ -1,0 +1,76 @@
+#!/bin/sh
+# Entry point for the stoop AppImage.
+#
+# Routing:
+#   - Symlink / ARGV0 named stoop, stoopd or stoop-ui dispatches to that binary.
+#   - No arguments launches the control center (stoop-ui).
+#   - Explicit prefix "stoop", "stoopd" or "stoop-ui" dispatches to that binary.
+#   - Bare "install"/"uninstall" and "stoop-ui install"/"uninstall" are rejected
+#     because an AppImage runs from an ephemeral mount or extraction directory.
+#   - All other arguments go to the stoop CLI (commands, options and tasks).
+set -eu
+
+if command -v readlink > /dev/null 2>&1; then
+    self=$(readlink -f -- "$0")
+    APPDIR=${self%/*}
+else
+    case "$0" in
+        */*) dir=${0%/*} ;;
+        *) dir=. ;;
+    esac
+    APPDIR=$(CDPATH='' cd -- "${dir:-/}" && pwd -P)
+fi
+export APPDIR
+PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
+export PATH
+
+reject_install() {
+    echo "stoop: The AppImage runs directly without installing. To add stoop to the app grid, use the .deb package or install.sh." >&2
+    exit 1
+}
+
+run_ui() {
+    case "${1:-}" in
+        install | uninstall)
+            reject_install
+            ;;
+    esac
+    exec "$APPDIR/usr/bin/stoop-ui" "$@"
+}
+
+invoked=${ARGV0:-$0}
+invoked=${invoked##*/}
+unset ARGV0
+case "$invoked" in
+    stoop | stoopd)
+        exec "$APPDIR/usr/bin/$invoked" "$@"
+        ;;
+    stoop-ui)
+        run_ui "$@"
+        ;;
+esac
+
+if [ "$#" -eq 0 ]; then
+    exec "$APPDIR/usr/bin/stoop-ui"
+fi
+
+case "$1" in
+    stoop | stoopd)
+        target=$1
+        shift
+        exec "$APPDIR/usr/bin/$target" "$@"
+        ;;
+    stoop-ui)
+        shift
+        run_ui "$@"
+        ;;
+    install | uninstall)
+        if [ "$#" -eq 1 ]; then
+            reject_install
+        fi
+        exec "$APPDIR/usr/bin/stoop" "$@"
+        ;;
+    *)
+        exec "$APPDIR/usr/bin/stoop" "$@"
+        ;;
+esac

@@ -39,6 +39,10 @@ export class Busy extends Error {
 export type Listen = (id: string, name: string, piece: string) => void;
 
 export interface Provider {
+  /** The server that gets the screenshots. Missing if it runs on this computer. */
+  readonly host?: string;
+  /** The name of the model */
+  readonly model?: string;
   /** The model splits width and height of the picture into this many parts. Without it, it names pixels. */
   readonly grid?: number;
   /** The model handles pictures up to this size well. The daemon shrinks anything larger. */

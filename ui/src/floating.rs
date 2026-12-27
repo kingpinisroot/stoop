@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::watch,
+    sync::{mpsc, watch},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use x11rb::{
@@ -41,6 +41,7 @@ use x11rb::{
 };
 
 use crate::{
+    marker::{self, Target},
     orb::{Mood, Orb, STOP_RADIUS, STOP_X, STOP_Y},
     theme,
 };
@@ -118,13 +119,23 @@ pub enum Event {
     Dismiss,
     /// The new center in pixels of the X11 screen
     Moved(i32, i32),
+    /// Nothing of this marker and of those before it is visible anymore.
+    Unmarked(u64),
     /// The process has ended.
     Gone(String),
 }
 
+/// One line to the process
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Line {
+    Mark { mark: Target },
+    Look(Look),
+}
+
 /// If the handle is dropped, the orb disappears.
 #[derive(Debug)]
-pub struct Handle(watch::Sender<Look>);
+pub struct Handle(watch::Sender<Look>, mpsc::UnboundedSender<Target>);
 
 impl Handle {
     pub fn show(&self, look: Look) {
@@ -134,19 +145,37 @@ impl Handle {
             is_new
         });
     }
+
+    /// Without a process, but with everything that would be marked there
+    #[cfg(test)]
+    pub fn fake() -> (Self, mpsc::UnboundedReceiver<Target>) {
+        let (mark, marks) = mpsc::unbounded_channel();
+        (Self(watch::channel(Look::default()).0, mark), marks)
+    }
+
+    /// Shows where the agent clicks. [`Event::Unmarked`] follows.
+    pub fn mark(&self, target: Target) {
+        let _ = self.1.send(target);
+    }
 }
 
 /// The stream always ends with [`Event::Gone`].
 pub fn start(at: Option<(i32, i32)>, look: Look) -> (Handle, impl Stream<Item = Event> + Send + 'static) {
     let (show, looks) = watch::channel(look);
+    let (mark, marks) = mpsc::unbounded_channel();
     let stream = iced::stream::channel(16, async move |mut out: Sender<Event>| {
-        let why = attend(at, looks, &mut out).await.map_or_else(|e| e.to_string(), |()| String::new());
+        let why = attend(at, looks, marks, &mut out).await.map_or_else(|e| e.to_string(), |()| String::new());
         let _ = out.send(Event::Gone(why)).await;
     });
-    (Handle(show), stream)
+    (Handle(show, mark), stream)
 }
 
-async fn attend(at: Option<(i32, i32)>, mut looks: watch::Receiver<Look>, out: &mut Sender<Event>) -> std::io::Result<()> {
+async fn attend(
+    at: Option<(i32, i32)>,
+    mut looks: watch::Receiver<Look>,
+    mut marks: mpsc::UnboundedReceiver<Target>,
+    out: &mut Sender<Event>,
+) -> std::io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("orb").args(at.into_iter().flat_map(|(x, y)| [x.to_string(), y.to_string()]));
     let mut child = command
@@ -175,6 +204,10 @@ async fn attend(at: Option<(i32, i32)>, mut looks: watch::Receiver<Look>, out: &
                 }
                 let look = serde_json::to_string(&*looks.borrow_and_update())?;
                 stdin.write_all(format!("{look}\n").as_bytes()).await?;
+            }
+            Some(mark) = marks.recv() => {
+                let mark = serde_json::to_string(&Line::Mark { mark })?;
+                stdin.write_all(format!("{mark}\n").as_bytes()).await?;
             }
         }
     }
@@ -366,9 +399,12 @@ pub fn run(at: Option<(i32, i32)>) -> iced::Result {
 fn looks() -> impl Stream<Item = Message> {
     let (looks, stream) = iced::futures::channel::mpsc::unbounded();
     std::thread::spawn(move || {
+        let marker = marker::start(|id| report(&Event::Unmarked(id)));
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if let Ok(look) = serde_json::from_str(&line) {
-                let _ = looks.unbounded_send(look);
+            match serde_json::from_str(&line) {
+                Ok(Line::Mark { mark }) => drop(marker.send(mark)),
+                Ok(Line::Look(look)) => drop(looks.unbounded_send(look)),
+                Err(_) => {}
             }
         }
         std::process::exit(0);
@@ -574,11 +610,11 @@ struct Place {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Monitor {
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
+pub(crate) struct Monitor {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 impl Place {
@@ -810,11 +846,16 @@ mod tests {
 
     #[test]
     fn both_sides_understand_each_other() {
-        for event in [Event::Tap, Event::Stop, Event::Dismiss, Event::Moved(-3, 40)] {
+        for event in [Event::Tap, Event::Stop, Event::Dismiss, Event::Moved(-3, 40), Event::Unmarked(7)] {
             assert_eq!(serde_json::from_str::<Event>(&serde_json::to_string(&event).unwrap()).unwrap(), event);
         }
         let look = Look { mood: Mood::Listening, still: false, level: 0.5, text: "Listening".into(), answer: Some(answer(3, "4,2 GiB")) };
-        assert_eq!(serde_json::from_str::<Look>(&serde_json::to_string(&look).unwrap()).unwrap(), look);
+        let line = serde_json::to_string(&look).unwrap();
+        assert!(matches!(serde_json::from_str(&line), Ok(Line::Look(read)) if read == look));
+        let desktop = marker::Area { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        let target = Target { id: 7, at: (0.25, 0.5), to: Some((0.75, 1.0)), desktop, until: 9, pulse: true };
+        let line = serde_json::to_string(&Line::Mark { mark: target }).unwrap();
+        assert!(matches!(serde_json::from_str(&line), Ok(Line::Mark { mark }) if mark == target));
     }
 
     fn answer(id: u64, text: &str) -> Answer {

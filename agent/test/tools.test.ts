@@ -111,6 +111,119 @@ test("ein langes Ziel versteckt seine Beschriftung nicht", () => {
   for (const access of ["safe", "full"] as const) assert.match(planner(access).plan({ id: "1", name: "click", args: { target, x: 1, y: 1, critical: false } }).ask!, /hard to undo/);
 });
 
+suite("Ziehen, Halten und Zusatztasten", () => {
+  const call = (name: string, args: object): Call => ({ id: "1", name, args: { critical: false, ...args } });
+  const drag = (target: string, to_target: string, more: object = {}) => call("drag", { target, x: 1, y: 2, to_target, to_x: 30, to_y: 40, ...more });
+  const asks = (access: "safe" | "full", ...calls: Call[]) => {
+    const { plan } = planner(access);
+    return calls.map(plan).at(-1)!.ask;
+  };
+
+  test("werden zu Aufrufen für den Daemon", () => {
+    const step = planner().plan(drag("Regler", "rechtes Ende", { modifiers: ["Shift"] }));
+    assert.deepEqual([step.run, step.at, step.to, step.ask], [[["input.pointer", { action: "drag", x: 1, y: 2, to_x: 30, to_y: 40, modifiers: ["shift"] }]], [1, 2], [30, 40], undefined]);
+    assert.equal(step.label, "Drag with shift “Regler” at 1,2 to “rechtes Ende” at 30,40");
+    const click = plan("click", { target: "Zeile 3", x: 5, y: 6, kind: "left", modifiers: ["ctrl", "Control_L", "shift"], critical: false });
+    assert.deepEqual(click.run, [["input.pointer", { action: "click", x: 5, y: 6, button: "left", count: 1, modifiers: ["ctrl", "ctrl", "shift"] }]]);
+    assert.match(click.label, /^Click with ctrl\+shift on/);
+    assert.deepEqual(plan("click", { target: "T", x: 5, y: 6, kind: "left", modifiers: [], critical: false }).run, [["input.pointer", { action: "click", x: 5, y: 6, button: "left", count: 1 }]]);
+    const { plan: next } = planner();
+    assert.deepEqual([next(call("hold", { keys: "ctrl" })), next(call("release", {}))].map(({ run, ask, waits }) => [run, ask, waits]), [
+      [[["input.key", { keys: "ctrl", action: "hold" }]], undefined, true], [[["input.release", {}]], undefined, undefined],
+    ]);
+    assert.deepEqual([next(call("hold", { keys: "mouse left", target: "Karte", x: 1, y: 1 })), next(call("release", { target: "Liste", x: 9, y: 9 }))].map(({ run }) => run), [
+      [["input.pointer", { action: "hold", x: 1, y: 1, button: "left" }]],
+      [["input.pointer", { action: "release", button: "left", at: [9, 9] }], ["input.release", {}]],
+    ]);
+  });
+
+  test("Unbrauchbares wird benannt", () => {
+    for (const bad of [
+      drag("a", "b", { to_x: NaN }), drag("a", "b", { y: "7" }), drag("a", "b", { modifiers: ["Enter"] }), call("hold", { keys: "mouse left" }),
+      call("click", { target: "T", x: 1, y: 1, modifiers: ["constructor"] }),
+    ]) assert.ok(planner().plan(bad).error, JSON.stringify(bad));
+    // Outside of the picture is nowhere, also at the end of a drag.
+    const outside = pixels(drag("a", "b", { to_x: 1001 }), 1000, { width: 1600, height: 900, image_width: 1600, image_height: 900 });
+    assert.match(planner().plan(outside).error!, /to_x and to_y must all be numbers inside/);
+    assert.deepEqual(pixels(drag("a", "b", { x: 500, y: 0, to_x: 1000, to_y: 500 }), 1000, { width: 1600, height: 900, image_width: 1600, image_height: 900 }).args,
+      { critical: false, target: "a", to_target: "b", x: 800, y: 0, to_x: 1599, to_y: 450 });
+  });
+
+  test("Ziehen fragt je nach beiden Enden", () => {
+    for (const to of ["Papierkorb", "Trash", "Terminal", "Ordner Archiv", "folder Downloads", "Upload-Bereich", "Desktop", ""]) assert.ok(asks("safe", drag("bericht.pdf", to)), to);
+    for (const [what, to] of [["Regler Lautstärke", "rechtes Ende"], ["Fensterrand", "Mitte"], ["Anfang des Satzes", "Ende des Satzes"], ["Tab Mail", "erste Position"]]) assert.equal(asks("safe", drag(what, to)), undefined, what);
+    assert.ok(asks("safe", drag("", "Mitte")) && asks("safe", drag("Regler", "Mitte", { critical: true })) && asks("safe", drag("Regler", "Mitte", { critical: undefined })));
+    // With full access only what gets lost, and a terminal, where nobody checked the text.
+    for (const to of ["Papierkorb", "Trash", "Terminal"]) assert.ok(asks("full", drag("bericht.pdf", to)), to);
+    for (const to of ["Ordner Archiv", "Upload area", "Mitte"]) assert.equal(asks("full", drag("bericht.pdf", to, { critical: true })), undefined, to);
+    assert.ok(asks("full", drag("", "", { critical: true })));
+  });
+
+  test("Text, der ins Terminal gezogen oder mit der Maus eingefügt wird, fragt, und das Enter danach auch", () => {
+    const enter = call("key", { keys: "Enter" }), middle = call("click", { target: "Terminal", x: 1, y: 1, kind: "middle" });
+    for (const paste of [drag("markierter Text", "Terminal"), middle]) {
+      assert.match(asks("safe", paste)!, /check/);
+      assert.match(asks("full", paste)!, /check/);
+      assert.match(asks("safe", paste, enter)!, /dropped or pasted/);
+    }
+    assert.equal(asks("safe", call("click", { target: "Link Nachrichten", x: 1, y: 1, kind: "middle" })), undefined);
+  });
+
+  test("gehaltene Tasten zählen für jede Regel mit", () => {
+    const hold = (keys: string) => call("hold", { keys }), key = (keys: string) => call("key", { keys });
+    for (const [held, pressed] of [["ctrl", "q"], ["alt", "F4"], ["Control_L", "Enter"], ["alt", "F2"]]) {
+      assert.equal(asks("safe", key(pressed)), undefined, pressed);
+      assert.ok(asks("safe", hold(held), key(pressed)), `${held} ${pressed}`);
+    }
+    assert.ok(asks("full", hold("shift"), key("Delete")));
+    // The line in the terminal runs with ctrl+j as well.
+    const shell = call("type", { target: "Terminal", x: 1, y: 1, text: "make", terminal: true });
+    assert.match(asks("safe", shell, hold("ctrl"), key("j"))!, /Runs in the terminal/);
+    // After the release it is a plain key again.
+    assert.equal(asks("safe", hold("ctrl"), call("release", {}), key("q")), undefined);
+    const click = call("click", { target: "Link Bild", x: 1, y: 1, kind: "left" });
+    assert.match(asks("safe", hold("alt"), click)!, /alt/);
+    assert.match(asks("safe", { ...click, args: { ...click.args as object, modifiers: ["alt"] } })!, /alt/);
+    assert.equal(asks("safe", hold("ctrl"), click), undefined);
+  });
+
+  test("eine gehaltene Maustaste lässt nur Loslassen zu und keine Rückfrage", () => {
+    const button = call("hold", { keys: "mouse left", target: "Karte", x: 1, y: 1 });
+    assert.ok(asks("safe", button));
+    assert.equal(asks("full", button), undefined);
+    assert.ok(asks("full", call("hold", { keys: "mouse left", target: "Papierkorb", x: 1, y: 1 })));
+    const { plan, begin, sync } = planner("full");
+    plan(button);
+    for (const next of [call("click", { target: "T", x: 1, y: 1 }), drag("a", "b"), button, call("type", { target: "T", x: 1, y: 1, text: "a" })]) assert.match(plan(next).error!, /left button is/, next.name);
+    // As one list it is asked about before the button goes down.
+    assert.ok(plan(call("release", { target: "Papierkorb", x: 9, y: 9 })).ask);
+    // Later the question would let go of the button.
+    sync(["left button"]);
+    begin();
+    const release = plan(call("release", { target: "Papierkorb", x: 9, y: 9 }));
+    assert.match(release.error!, /use `drag`/);
+    assert.equal(release.run, undefined);
+    begin();
+    assert.equal(plan(call("release", {})).error, undefined);
+  });
+
+  test("mit gehaltenen Tasten wird kein Text eingegeben, und nur der Daemon weiß, was wirklich gehalten wird", () => {
+    const { plan, begin, sync } = planner();
+    const type = call("type", { target: "Feld", x: 1, y: 1, text: "a" });
+    plan(call("hold", { keys: "ctrl" }));
+    assert.match(plan(type).error!, /ctrl/);
+    // Only planned, never run
+    begin();
+    assert.equal(plan(type).error, undefined);
+    sync(["ctrl"]);
+    begin();
+    assert.match(plan(type).error!, /ctrl/);
+    sync();
+    begin();
+    assert.equal(plan(type).error, undefined);
+  });
+});
+
 test("gekürzter Text zeigt Anfang, Ende und Länge", () => {
   assert.equal(short(" a\n b ", 10), "“a b”");
   const cut = short(`${"harmlos ".repeat(100)}rm -rf ~`, 60);
@@ -121,10 +234,11 @@ test("jede Aktion beschreibt genau ihre Felder", () => {
   const [act, ...rest] = toolbox() as { name: string; parameters: any }[];
   assert.equal(rest.length, 0);
   const actions = act.parameters.properties.actions.items.anyOf;
-  assert.deepEqual(actions.map(({ properties }: any) => properties.action.enum), [["click"], ["scroll"], ["key"], ["type"], ["wait"]]);
+  assert.deepEqual(actions.map(({ properties }: any) => properties.action.enum), [["click"], ["drag"], ["scroll"], ["key"], ["type"], ["hold"], ["release"], ["wait"]]);
   for (const { properties, required } of actions) {
     const [name] = properties.action.enum;
-    assert.deepEqual(required, Object.keys(properties), name);
+    const optional = { click: ["modifiers"], drag: ["modifiers"], hold: ["target", "x", "y"], release: ["target", "x", "y"] }[name as string] ?? [];
+    assert.deepEqual([...required, ...optional], Object.keys(properties), name);
     assert.equal(required.includes("critical"), name !== "scroll" && name !== "wait", name);
   }
 });

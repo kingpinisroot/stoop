@@ -1,0 +1,63 @@
+# A tag v* builds the packages and puts them into a draft. Nothing is public until a human publishes that draft, and
+# npm and crates.io are not touched.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: ci
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: The tag fits the version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          build-essential cmake pkg-config dpkg-dev desktop-file-utils squashfs-tools libpipewire-0.3-dev
+          libspa-0.2-dev libclang-dev libxkbcommon-dev libvulkan-dev glslc spirv-headers
+      - run: npm ci --ignore-scripts
+      - run: scripts/build-deb.sh
+      - run: scripts/check-deb.sh
+      - run: scripts/build-appimage.sh --packed
+      - run: scripts/check-appimage.sh
+      - run: cp install.sh dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          if-no-files-found: error
+          path: |
+            dist/*.deb
+            dist/*.tgz
+            dist/*.AppImage
+            dist/SHA256SUMS
+            dist/install.sh
+
+  draft:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # Only this job may write, and it runs no code of the project.
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name packages --dir packages
+      - run: cd packages && sha256sum --check --strict SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "stoop $GITHUB_REF_NAME" --generate-notes packages/*

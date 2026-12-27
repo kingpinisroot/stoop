@@ -13,6 +13,11 @@ export const CANCELLED = -32008;
 export const BLOCKED = -32009;
 
 export type Status = { state: "idle" | "busy" | "active" | "killed"; killed_by: string | null };
+/** One of the shared screens: its area in the screenshot, and the one on the desktop in logical pixels. */
+export type Monitor = { x: number; width: number; height: number; desktop: { x: number; y: number; width: number; height: number } | null };
+/** The size of everything that is shared. A session without a picture may not know it. An old daemon does not name the
+ * monitors. */
+export type Session = { width: number | null; height: number | null; monitors?: Monitor[] };
 export type Shot = {
   mime: string;
   data: string;
@@ -77,31 +82,55 @@ export class Daemon {
   }
 
   close() {
+    if (!this.#socket.writable) return;
     this.#socket.end();
+    // Drain any last reply, but never let a stalled RPC keep the agent alive.
+    this.#socket.setTimeout(500, () => this.#socket.destroy());
   }
 }
 
+/** Where stoopd listens, only for the user of this desktop session. */
+export function socket(): string {
+  const { XDG_RUNTIME_DIR } = process.env;
+  if (!XDG_RUNTIME_DIR) throw new Error("XDG_RUNTIME_DIR is not set, so there is no desktop session here.");
+  return join(XDG_RUNTIME_DIR, "stoopd/daemon.sock");
+}
+
+/** When started from source, it uses its own build, otherwise the installed one. */
+const is_source = import.meta.filename.endsWith(".ts");
+export const BINARY = is_source ? join(import.meta.dirname, "../../target/release/stoopd") : "stoopd";
+export const INSTALL = is_source ? "cargo build --release -p stoopd" : "cargo install stoopd";
+
 /** Takes the running daemon. If none is running, it starts one that ends with the agent. */
-export async function openDaemon(log: string): Promise<{ daemon: Daemon; close: () => void }> {
-  const path = `${process.env.XDG_RUNTIME_DIR}/stoopd/daemon.sock`;
+export async function openDaemon(log: string, lifetime?: AbortSignal): Promise<{ daemon: Daemon; close: () => void }> {
+  const path = socket();
   const running = await Daemon.connect(path).catch(() => null);
   if (running) return { daemon: running, close: () => running.close() };
 
-  // When started from source, it uses its own build, otherwise the installed one.
-  const source = import.meta.filename.endsWith(".ts");
-  const binary = source ? join(import.meta.dirname, "../../target/release/stoopd") : "stoopd";
+  lifetime?.throwIfAborted();
   const out = openSync(log, "w", 0o600);
   // Not `detached`: this way Ctrl+C in the terminal reaches the daemon even when the agent hangs.
-  const child = spawn(binary, { stdio: ["ignore", "ignore", out] });
+  const child = spawn(BINARY, { stdio: ["ignore", "ignore", out] });
   closeSync(out);
+  // A long-lived server keeps its own daemon (and its kill-switch lock) across tasks.
+  const stop = () => child.kill();
+  lifetime?.addEventListener("abort", stop, { once: true });
+  child.once("exit", () => lifetime?.removeEventListener("abort", stop));
   let missing = false;
   child.on("error", () => { missing = true; });
-  for (let i = 0; i < 600 && child.exitCode === null && !missing; i++) {
+  for (let i = 0; i < 600 && child.exitCode === null && !child.signalCode && !missing && !lifetime?.aborted; i++) {
     const daemon = await Daemon.connect(path).catch(() => null);
-    if (daemon) return { daemon, close: () => (daemon.close(), child.kill()) };
+    if (daemon) {
+      const close = () => {
+        daemon.close();
+        if (!lifetime) stop();
+      };
+      return { daemon, close };
+    }
     await sleep(5);
   }
-  child.kill();
-  if (missing) throw new Error(`stoopd is missing. Run this first: ${source ? "cargo build --release -p stoopd" : "cargo install stoopd"}`);
+  lifetime?.removeEventListener("abort", stop);
+  stop();
+  if (missing) throw new Error(`stoopd is missing. Run this first: ${INSTALL}`);
   throw new Error(`stoopd does not start, see ${log}`);
 }

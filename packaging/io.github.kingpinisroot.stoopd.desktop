@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=stoop
+Comment=GNOME ties its permission for stoopd to this hidden file
+Exec=stoopd
+Icon=io.github.kingpinisroot.stoop
+NoDisplay=true
