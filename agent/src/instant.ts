@@ -89,6 +89,16 @@ const KEYS: Record<string, string> = {
 /** They leave the desktop session or lock it, so the model and the user should think twice. */
 const LEAVES = /^(ctrl\+alt\+.*|super\+l)$/;
 
+/** Which commands run at once, without the model. "scroll" is for a terminal: it has the focus, so keys would end up
+ * there. */
+export type Scope = "all" | "scroll";
+
+/** The command that a task consists of, if it may run at once. Such a task needs no provider, no key and no consent. */
+export function at_once(task: string, scope: Scope = "all"): Instant | null {
+  const command = instant(task);
+  return command && (scope === "all" || command.action.action === "scroll") ? command : null;
+}
+
 /** Returns `null` if the text is anything but exactly one such command. */
 export function instant(task: string): Instant | null {
   const text = task.normalize("NFC").toLowerCase().replace(/\s+/g, " ").trim()

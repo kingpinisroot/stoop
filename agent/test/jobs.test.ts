@@ -171,6 +171,37 @@ test("ohne Rückfrage geht es mit --yes und mit einem Modell auf diesem Rechner"
   }
 });
 
+test("ein Sofortbefehl kommt ohne Anbieter aus, alles andere meldet weiter den fehlenden Schlüssel", async (t) => {
+  const fake = await daemon(t, { "session.start": () => ({ width: 1600, height: 900 }), "safety.confirm": () => ({ allowed: false, changed: false }) }), input = new PassThrough();
+  const events: Event[] = [], logs: object[][] = [], asked: [boolean | undefined, boolean | undefined][] = [];
+  const code = serve({
+    input, signal: new AbortController().signal, send: (event) => events.push(event as Event),
+    consents: { has: () => assert.fail("fragt nach Zustimmung"), grant: () => assert.fail("merkt sich eine Zustimmung") } as unknown as Consents,
+    prepare: (turbo, is_instant) => {
+      asked.push([turbo, is_instant]);
+      if (!is_instant) throw new Error("DEEPSEEK_API_KEY is missing.");
+      const log: object[] = [];
+      logs.push(log);
+      return { choice: "instant", write: (entry) => log.push(entry) };
+    },
+    open: async () => {
+      const daemon = await fake.connect();
+      return { daemon, close: () => daemon.close() };
+    },
+  });
+  for (const job of [{ task: "scroll down" }, { task: "Öffne den Rechner", turbo: true }, { task: "press delete" }, { task: "press delete", access: "full" }]) input.write(`${JSON.stringify(job)}\n`);
+  const ends = () => events.filter(({ type }) => type === "end");
+  for (let i = 0; i < 400 && ends().length < 4; i++) await sleep(5);
+  input.end();
+  await code;
+  assert.deepEqual(ends().map(({ result, text }) => [result, text]), [
+    ["done", "Scrolled down."], ["error", "DEEPSEEK_API_KEY is missing."], ["stopped", "Not done, because you declined."], ["done", "Pressed Delete."],
+  ]);
+  assert.deepEqual(asked, [[undefined, true], [true, false], [undefined, true], [undefined, true]]);
+  assert.deepEqual(fake.inputs(), ["input.pointer", "input.key"]);
+  assert.deepEqual(logs.map((log) => [log.length, (log[0] as { provider: string }).provider]), [[3, "instant"], [3, "instant"], [3, "instant"]]);
+});
+
 test("behält die Anbieter, bis sich die Schlüssel ändern", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "stoop-env-")), file = join(dir, ".env"), old = { ...process.env };
   t.after(() => (rmSync(dir, { recursive: true }), process.env = old));

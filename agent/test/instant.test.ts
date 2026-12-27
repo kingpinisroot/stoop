@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { suite, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BLOCKED, KILLED } from "../src/daemon.ts";
-import { instant } from "../src/instant.ts";
+import { at_once, instant } from "../src/instant.ts";
 import { Pause, run, type Options, type Phase, type StepLog } from "../src/loop.ts";
 import type { Provider } from "../src/provider.ts";
 import { daemon, fail, reply, script, type Handler } from "./fake.ts";
@@ -112,6 +112,63 @@ test("es gelten dieselben Rückfragen wie für ein Modell", async (t) => {
   }
 });
 
+suite("eine Pause, während ein Sofortbefehl fragt", () => {
+  const methods = (fake: Awaited<ReturnType<typeof daemon>>) => fake.calls.map(({ method }) => method);
+
+  test("hält die Eingabe zurück, und das alte Ja gilt danach nicht mehr", async (t) => {
+    for (const again of [true, false]) {
+      const pause = new Pause(), answers = [true, again];
+      const fake = await daemon(t, { ...screen, "safety.confirm": () => {
+        if (answers.length === 2) pause.begin();
+        return { allowed: answers.shift(), changed: false };
+      } });
+      const { outcome, phases, log } = start(fake, "press delete", { pause, provider: undefined });
+      await sleep(60);
+      // The desktop belongs to the user now.
+      assert.deepEqual([methods(fake), phases.at(-1), log.length], [["session.start", "safety.confirm", "session.stop"], "paused", 0]);
+      pause.end();
+      assert.deepEqual(await outcome, again ? { done: true, text: "Pressed Delete." } : { done: false, text: "Not done, because you declined." });
+      assert.deepEqual(methods(fake).slice(3), ["session.start", "safety.confirm", ...(again ? ["input.key"] : []), "session.stop"]);
+      assert.deepEqual([answers, log.length], [[], 1]);
+    }
+  });
+
+  test("fällt auch auf, wenn sie bei der Antwort schon vorbei ist", async (t) => {
+    const pause = new Pause(), before: number[] = [];
+    const fake = await daemon(t, { ...screen, "safety.confirm": () => {
+      before.push(fake.inputs().length);
+      if (before.length === 1) (pause.begin(), pause.end());
+      return { allowed: true, changed: false };
+    } });
+    assert.equal((await start(fake, "press delete", { pause }).outcome).done, true);
+    assert.deepEqual([before, fake.inputs()], [[0, 0], ["input.key"]]);
+  });
+
+  test("ändert nichts an einem Nein", async (t) => {
+    const pause = new Pause(), fake = await daemon(t, { ...screen, "safety.confirm": () => (pause.begin(), { allowed: false, changed: false }) });
+    assert.deepEqual(await start(fake, "press delete", { pause }).outcome, { done: false, text: "Not done, because you declined." });
+    assert.deepEqual(methods(fake), ["session.start", "safety.confirm", "session.stop"]);
+  });
+
+  test("zählt auch noch direkt vor der Eingabe, und ein Abbruch beendet sie", async (t) => {
+    for (const cancels of [false, true]) {
+      const pause = new Pause(), stop = new AbortController(), fake = await daemon(t, screen);
+      let first = true;
+      const { outcome } = start(fake, "enter", { pause, signal: stop.signal, phase: (phase) => {
+        if (phase === "acting" && first) (first = false, pause.begin());
+      } });
+      outcome.catch(() => {});
+      await sleep(40);
+      assert.deepEqual(methods(fake), ["session.start", "session.stop"]);
+      if (cancels) stop.abort(new Error("cancelled"));
+      else pause.end();
+      if (cancels) await assert.rejects(outcome);
+      else assert.equal((await outcome).done, true);
+      assert.deepEqual(fake.inputs(), cancels ? [] : ["input.key"]);
+    }
+  });
+});
+
 test("Schutz und Not-Aus des Daemons gelten auch hier, und das Modell springt nicht ein", async (t) => {
   const refuse = (code: number, message: string): Record<string, Handler> => ({ ...screen, "input.key": () => fail(code, message) });
   const blocked = await daemon(t, refuse(BLOCKED, "Blocked by the hard guard"));
@@ -127,6 +184,35 @@ test("im Terminal läuft nur das Scrollen so, denn Tasten träfen das Terminal s
   assert.equal((await start(fake, "scroll down", { instant: "scroll" }).outcome).done, true);
   assert.deepEqual(await start(fake, "copy", { instant: "scroll", provider: model.provider, consent: () => {} }).outcome, { done: true, text: "fertig" });
   assert.equal(model.seen.length, 1);
+});
+
+test("braucht keinen Anbieter, und ohne einen läuft auch nichts anderes", async (t) => {
+  const fake = await daemon(t, screen);
+  assert.deepEqual(await start(fake, "Scroll runter", { provider: undefined }).outcome, { done: true, text: "Nach unten gescrollt." });
+  assert.deepEqual(await start(fake, "press ctrl+t", { provider: undefined }).outcome, { done: true, text: "Pressed ctrl+t." });
+  // Whatever belongs to the model stops before a session, a picture or the question for consent.
+  const quiet = await daemon(t, screen);
+  for (const [task, scope] of [["Öffne den Rechner", "all"], ["copy", "scroll"]] as const) {
+    assert.equal(at_once(task, scope), null);
+    await assert.rejects(start(quiet, task, { provider: undefined, instant: scope }).outcome, /needs a model provider/);
+  }
+  assert.deepEqual(quiet.calls, []);
+  assert.ok(at_once("copy") && at_once("scroll down", "scroll"));
+});
+
+test("Rückfragen, Schutz, Not-Aus und Abbruch gelten auch ohne Anbieter", async (t) => {
+  for (const allowed of [true, false]) {
+    const fake = await daemon(t, { ...screen, "safety.confirm": () => ({ allowed, changed: false }) });
+    assert.equal((await start(fake, "press delete", { provider: undefined }).outcome).done, allowed);
+    assert.deepEqual(fake.calls.map(({ method }) => method), ["session.start", "safety.confirm", ...(allowed ? ["input.key"] : []), "session.stop"]);
+  }
+  const blocked = await daemon(t, { ...screen, "input.key": () => fail(BLOCKED, "Blocked by the hard guard") });
+  assert.deepEqual(await start(blocked, "einfügen", { provider: undefined }).outcome, { done: false, text: "Blocked by the hard guard" });
+  await assert.rejects(start(await daemon(t, { ...screen, "session.start": () => fail(KILLED, "locked") }), "enter", { provider: undefined }).outcome, { code: KILLED });
+  const stop = new AbortController(), cancelled = await daemon(t, screen);
+  stop.abort(new Error("cancelled"));
+  await assert.rejects(start(cancelled, "enter", { provider: undefined, signal: stop.signal }).outcome, /cancelled/);
+  assert.deepEqual(cancelled.calls, []);
 });
 
 test("wartet, bis das Fenster zur Seite gegangen ist, und achtet auf Pause und Abbruch", async (t) => {

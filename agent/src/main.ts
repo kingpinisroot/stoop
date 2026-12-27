@@ -19,6 +19,7 @@ import { kill, status, unlock, type Said } from "./control.ts";
 import { KILLED, RpcError, openDaemon, type Status } from "./daemon.ts";
 import { demo } from "./demo.ts";
 import { doctor, providers as list } from "./doctor.ts";
+import { at_once } from "./instant.ts";
 import { serve } from "./jobs.ts";
 import { run } from "./loop.ts";
 import { CONSENTS, Providers, SECRETS, STATE } from "./providers.ts";
@@ -51,8 +52,8 @@ function say({ text, code }: Said): number {
 }
 
 async function perform({ task, turbo, provider: wanted, access, monitor, window, yes }: Command): Promise<number> {
-  const stop = new AbortController();
-  const { choice, provider, log, write } = prepare(turbo || undefined, wanted);
+  const stop = new AbortController(), instant = is_interactive() ? "scroll" : "all";
+  const { choice, provider, log, write } = prepare(turbo || undefined, !!at_once(task, instant), wanted);
   const { daemon, close } = await open();
   const emergency = (cause: string) => {
     stop.abort(new Error(cause));
@@ -70,8 +71,8 @@ async function perform({ task, turbo, provider: wanted, access, monitor, window,
     write({ at: new Date().toISOString(), task, provider: choice, access });
     const outcome = await run({
       task, access, monitor, window, daemon, provider, signal: stop.signal, report: (step) => (write(step), print(step)),
-      instant: is_interactive() ? "scroll" : "all",
-      consent: () => check(consents, recipient(choice, provider), "Run stoop in a terminal to answer, or add --yes.", async ({ host }) => {
+      instant,
+      consent: (provider) => check(consents, recipient(choice, provider), "Run stoop in a terminal to answer, or add --yes.", async ({ host }) => {
         if (yes || !is_interactive()) return yes;
         console.log(`Every step sends a screenshot of your screen to the model provider: ${choice} at ${host}. Close what it should not see.`);
         const agreed = await ask(`Allow that for ${host} from now on?`, stop.signal);
@@ -101,9 +102,9 @@ async function perform({ task, turbo, provider: wanted, access, monitor, window,
   }
 }
 
-/** Model and protocol, the same in all modes. */
-function prepare(turbo?: boolean, wanted?: string) {
-  const { choice, provider } = providers.get(turbo === undefined ? undefined : turbo ? "turbo" : "", wanted);
+/** Model and protocol, the same in all modes. A command that runs at once needs no model, so then nobody asks for a key. */
+function prepare(turbo?: boolean, is_instant = false, wanted?: string) {
+  const { choice, provider } = is_instant ? { choice: "instant", provider: undefined } : providers.get(turbo === undefined ? undefined : turbo ? "turbo" : "", wanted);
   mkdirSync(STATE, { recursive: true, mode: 0o700 });
   const log = join(STATE, `agent-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
   const write = (entry: object) => appendFileSync(log, `${JSON.stringify(entry)}\n`, { mode: 0o600 });

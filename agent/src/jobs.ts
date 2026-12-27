@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import { check, ConsentNeeded, type Consents, type Recipient, recipient } from "./consent.ts";
 import { CANCELLED, KILLED, RpcError, type openDaemon } from "./daemon.ts";
+import { at_once } from "./instant.ts";
 import { Pause, run, type Options } from "./loop.ts";
 import { Marker } from "./marker.ts";
 import type { Provider } from "./provider.ts";
@@ -11,8 +12,9 @@ import type { Access } from "./tools.ts";
 export type Setup = {
   input: Readable;
   send: (event: object) => void;
-  /** The provider and a log file of its own for each task. */
-  prepare: (turbo?: boolean) => { choice: string; provider: Provider; write: (entry: object) => void };
+  /** The provider and a log file of its own for each task. A command that runs at once gets no provider, so it also works
+   * without any key. */
+  prepare: (turbo?: boolean, is_instant?: boolean) => { choice: string; provider?: Provider; write: (entry: object) => void };
   /** A new connection for each task: a cancel locks out every connection opened before it. */
   open: () => ReturnType<typeof openDaemon>;
   consents: Consents;
@@ -97,7 +99,7 @@ async function perform({ task, access, previous, turbo, consent, settle_ms }: Jo
   let close = () => {}, closed: Promise<unknown> | undefined;
   try {
     stop.signal.throwIfAborted();
-    const { choice, provider, write } = prepare(turbo);
+    const { choice, provider, write } = prepare(turbo, !!at_once(task));
     const opened = await open();
     close = opened.close;
     write({ at: new Date().toISOString(), task, access, previous, provider: choice });
@@ -105,7 +107,7 @@ async function perform({ task, access, previous, turbo, consent, settle_ms }: Jo
       const outcome = await run({
         task, access, previous, provider, daemon: opened.daemon, signal: stop.signal, pause, settle_ms, marker,
         // An answer only counts for the one it was about. The provider may have changed since the question.
-        consent: () => check(consents, recipient(choice, provider), UNASKED, (to) => yes || to.provider === consent?.provider && to.host === consent.host),
+        consent: (provider) => check(consents, recipient(choice, provider), UNASKED, (to) => yes || to.provider === consent?.provider && to.host === consent.host),
         phase: (phase) => send({ type: "phase", phase }),
         report: (step) => (write(step), send({ type: "step", ...step })),
         closing: (promise) => (closed = promise),
