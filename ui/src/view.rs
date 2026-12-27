@@ -8,6 +8,8 @@ use iced::{
 use crate::{
     agent::Access,
     app::{App, Disclosure, Kind, Message, Offer, Tab},
+    management::{Action as ModelAction, Entry, Item},
+    models::State,
     orb::{Icon, tone},
     providers::{Field, Key, Provider, Typed},
     settings::{Engine, Language},
@@ -50,7 +52,7 @@ fn control(app: &App) -> View<'_> {
         Space::new().height(12),
         match (&app.disclosure, &app.offer) {
             (Some(disclosure), _) => consent(disclosure, !app.is_locked()),
-            (None, Some(offer)) => download(offer),
+            (None, Some(offer)) => download(offer, !app.is_locked() && app.management.work.is_none()),
             (None, None) => ticker(app),
         },
         Space::new().height(12),
@@ -237,7 +239,11 @@ fn question(host: &str) -> String {
     format!("Every step sends a screenshot to {host}. Close what it should not see. Allow this from now on?")
 }
 
-fn download(offer: &Offer) -> View<'_> {
+fn download(offer: &Offer, enabled: bool) -> View<'_> {
+    let press = |label, yes, normal, color| {
+        let message = Message::Download(yes);
+        action(label, message.clone(), normal, color).on_press_maybe(enabled.then_some(message))
+    };
     let size = |bytes: u64| bytes / 1_000_000;
     let content = match offer.done {
         None => column![
@@ -247,13 +253,12 @@ fn download(offer: &Offer) -> View<'_> {
                 size(offer.total()).max(1)
             ))
             .size(SMALL),
-            row![action("Download", Message::Download(true), ACCENT, BASE), action("Not now", Message::Download(false), RAISED, TEXT)]
-                .spacing(8),
+            row![press("Download", true, ACCENT, BASE), press("Not now", false, RAISED, TEXT)].spacing(8),
         ],
         Some(done) => column![
             text(format!("Downloading {}: {} of {} MB", offer.models[0].name, size(done), size(offer.total()))).size(SMALL),
             progress_bar(0.0..=offer.total() as f32, done as f32).girth(6).style(theme::progress),
-            action("Cancel", Message::Download(false), RAISED, TEXT),
+            press("Cancel", false, RAISED, TEXT),
         ],
     };
     container(content.spacing(10)).padding(14).width(Length::Fill).height(TICKER).style(theme::card).into()
@@ -386,16 +391,20 @@ fn voice_line<'a>(app: &'a App, voice: &'static Voice) -> View<'a> {
         .style(theme::fill(if is_chosen { RAISED } else { Color::TRANSPARENT }, RAISED, TEXT, 9.0))
         .on_press_maybe(free.then_some(Message::Choose(voice)));
     // One download at a time
+    let can_change = free && app.management.work.is_none() && app.voices.fetch.is_none();
     let manage = if missing == 0 {
-        small_action("Remove", DANGER_TEXT, free.then_some(Message::Remove(voice)))
+        small_action("Remove", DANGER_TEXT, can_change.then_some(Message::Remove(voice)))
     } else {
-        small_action("Download", TEXT, (free && app.voices.fetch.is_none()).then_some(Message::Fetch(Some(voice))))
+        small_action("Download", TEXT, can_change.then_some(Message::Fetch(Some(voice))))
     };
     row![choose, preview(app, Sample::Voice(voice)), manage].spacing(6).align_y(Alignment::Center).into()
 }
 
 /// Everything here is locked while an agent runs, except silence.
 fn voices(app: &App) -> View<'_> {
+    if app.management.open {
+        return management(app);
+    }
     let (free, settings) = (!app.is_locked(), &app.settings);
     let small = |label| text(label).size(12).color(MUTED);
     let engine = |label, engine, there: bool| {
@@ -415,7 +424,12 @@ fn voices(app: &App) -> View<'_> {
         (Language::De, _) => "Every result is read with the German voice",
         (Language::En, _) => "Every result is read with the English voice",
     };
-    let mut list = column![small("Read results with"), card(engines.spacing(4)), card(languages.spacing(4)), small(about)].spacing(8);
+    let manage = button(text("Model management").size(12).font(BOLD))
+        .padding([0, 6])
+        .style(theme::fill(Color::TRANSPARENT, RAISED, ACCENT, 6.0))
+        .on_press_maybe(free.then_some(Message::Management(true)));
+    let head = row![small("Read results with").width(Length::Fill), manage].align_y(Alignment::Center);
+    let mut list = column![head, card(engines.spacing(4)), card(languages.spacing(4)), small(about)].spacing(8);
     for (title, language) in [("German voice", Language::De), ("English voice", Language::En)] {
         let lines: View = match settings.speech_engine {
             Engine::Piper => {
@@ -437,12 +451,108 @@ fn voices(app: &App) -> View<'_> {
     column![list, voices_status(app)].spacing(12).into()
 }
 
+fn management(app: &App) -> View<'_> {
+    let free = !app.is_locked();
+    let title = row![
+        text("Model management").font(BOLD).size(15).width(Length::Fill),
+        small_action("Back", TEXT, free.then_some(Message::Management(false))),
+    ]
+    .align_y(Alignment::Center);
+    let mut list = column![updates(app)].spacing(8);
+    let mut previous = "";
+    for entry in &app.management.entries {
+        let section = match entry.item {
+            Item::Speech(_) => "Speech recognition",
+            Item::Runtime => "Shared Piper runtime",
+            Item::Voice(voice) if voice.language == Language::De => "German voices",
+            Item::Voice(_) => "English voices",
+        };
+        if previous != section {
+            list = list.push(text(section).font(BOLD).size(SMALL).color(MUTED));
+            previous = section;
+        }
+        list = list.push(model_line(app, entry));
+    }
+    let list = scrollable(list.padding(Padding::ZERO.right(8)))
+        .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+        .height(Length::Fill)
+        .style(theme::scroll);
+    column![title, list, voices_status(app)].padding(Padding::ZERO.top(8)).spacing(10).into()
+}
+
+fn model_line<'a>(app: &App, entry: &Entry) -> View<'a> {
+    let (state, color) = match entry.state {
+        State::Verified if entry.item == Item::Runtime => ("Executable verified", GREEN),
+        State::Verified if entry.linked() => ("Verified (linked)", GREEN),
+        State::Installed if entry.linked() => ("Linked", TEXT),
+        State::Corrupted if entry.linked() => ("Corrupted (linked)", DANGER_TEXT),
+        State::Verified => ("Verified", GREEN),
+        State::Installed => ("Installed", TEXT),
+        State::Partial => ("Partial", AMBER),
+        State::Corrupted => ("Corrupted", DANGER_TEXT),
+        State::NotInstalled => ("Not installed", MUTED),
+    };
+    let about = column![
+        text(entry.item.name()).font(BOLD).size(SMALL),
+        text(format!("{state} · {} MB", megabytes(entry.bytes))).size(12).color(color),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    let mut line = row![about].spacing(4).align_y(Alignment::Center);
+    for (action, label, color) in [
+        (ModelAction::Verify, "Verify", TEXT),
+        (ModelAction::Download, if entry.state == State::Partial { "Resume" } else { "Download" }, ACCENT),
+        (ModelAction::Repair, "Repair", AMBER),
+        (ModelAction::Remove, "Remove", DANGER_TEXT),
+    ] {
+        if entry.allows(action) {
+            line = line.push(small_action(label, color, app.can_manage().then_some(Message::Manage(entry.item, action))));
+        }
+    }
+    container(line).padding([8, 10]).style(theme::card).into()
+}
+
+fn updates(app: &App) -> View<'_> {
+    let free = !app.is_locked();
+    let check = action("Check for updates", Message::CheckUpdates, RAISED, TEXT)
+        .on_press_maybe((free && !app.checking).then_some(Message::CheckUpdates));
+    let head = row![text(concat!("stoop v", env!("CARGO_PKG_VERSION"))).size(SMALL).font(BOLD).width(Length::Fill), check]
+        .align_y(Alignment::Center);
+    let mut card = column![head].spacing(6);
+    match &app.release {
+        Some(Ok(None)) => card = card.push(text(format!("Up to date (v{})", crate::update::CURRENT)).size(12).color(GREEN)),
+        Some(Ok(Some(release))) => {
+            let tag = release.tag_name.trim_start_matches('v');
+            let name = text(format!("Update available: v{tag}")).size(SMALL).color(ACCENT).width(Length::Fill);
+            let copy = small_action("Copy link", TEXT, free.then_some(Message::CopyRelease));
+            card = card
+                .push(row![name, copy].spacing(6).align_y(Alignment::Center))
+                .push(text(&release.html_url).size(12).color(MUTED).wrapping(text::Wrapping::Glyph));
+        }
+        Some(Err(why)) => card = card.push(text(why).size(12).color(DANGER_TEXT)),
+        None if app.checking => card = card.push(text("Checking GitHub…").size(12).color(MUTED)),
+        None => {}
+    }
+    container(card).padding(10).style(theme::card).into()
+}
+
 /// The line below the voices. While an agent works, nothing in it moves.
 fn voices_status(app: &App) -> View<'_> {
-    let (said, color) = match (&app.voices.fetch, &app.voices.feedback) {
+    let (said, color) = match (&app.voices.fetch, &app.voices.feedback, &app.management.work) {
         _ if app.is_down() => ("Locked by the kill switch", MUTED),
         _ if app.is_locked() => ("Locked while an agent is running", MUTED),
-        (Some(fetch), _) => {
+        (_, _, Some(work)) => {
+            let verb = match work.action {
+                ModelAction::Verify => "Verifying",
+                ModelAction::Download => "Downloading",
+                ModelAction::Repair => "Repairing",
+                ModelAction::Remove => "Removing",
+            };
+            let name = text(format!("{verb} {}…", work.item.name())).size(SMALL).width(Length::Fill);
+            let cancel = small_action("Cancel", TEXT, Some(Message::StopManaging));
+            return row![name, cancel].height(32).align_y(Alignment::Center).into();
+        }
+        (Some(fetch), _, _) => {
             let of = megabytes(fetch.total);
             let said = text(format!("Downloading {}: {} of {of} MB", fetch.voice.name, fetch.done / 1_000_000)).size(12);
             let bar = progress_bar(0.0..=fetch.total as f32, fetch.done as f32).girth(6).style(theme::progress);
@@ -450,8 +560,9 @@ fn voices_status(app: &App) -> View<'_> {
             let line = row![column![said, bar].spacing(6).width(Length::Fill), cancel].spacing(12).align_y(Alignment::Center);
             return container(line).height(32).align_y(Alignment::Center).into();
         }
-        (_, Some(Ok(done))) => (done.as_str(), GREEN),
-        (_, Some(Err(why))) => (why.as_str(), DANGER_TEXT),
+        (_, Some(Ok(done)), _) => (done.as_str(), GREEN),
+        (_, Some(Err(why)), _) => (why.as_str(), DANGER_TEXT),
+        _ if app.management.open => ("Verify works offline. Downloads and repairs use Hugging Face or GitHub.", MUTED),
         _ if app.settings.speech_engine == Engine::System => ("Spoken on this computer by Speech Dispatcher", MUTED),
         _ if !app.voices.has_program => {
             ("Spoken on this computer. The first download from huggingface.co and github.com includes Piper.", MUTED)
@@ -735,6 +846,117 @@ mod tests {
         let _ = app.update(Message::Agent(1, crate::agent::Event::End { result: crate::agent::Outcome::Done, text: "Done".into() }));
         assert!(!is_still(&app, "voice") && shows(&app, "Installed, 20 MB") && shows(&app, "Eva is ready."));
         assert!(!shows(&app, "Download") && app.voices.fetch.is_none());
+    }
+
+    #[test]
+    fn management_describes_the_runtime_check_and_keeps_linked_models_read_only() {
+        let (mut app, _daemon, _stage) = app_with_voices(PIPER, PLAYER);
+        let _ = app.update(Message::Management(true));
+        let runtime = app.management.entries.iter_mut().find(|e| e.item == Item::Runtime).unwrap();
+        runtime.state = State::Installed;
+        let mut verified = runtime.clone();
+        verified.state = State::Verified;
+        let _task = app.update(Message::Manage(Item::Runtime, ModelAction::Verify));
+        let id = app.management.work.as_ref().unwrap().id;
+        let _ = app.update(Message::Managed(id, Ok(verified.clone())));
+        assert!(shows(&app, "Piper executable verified."));
+        app.management.entries = vec![verified];
+        assert!(shows(&app, "Executable verified · 26 MB"));
+        let folder = crate::env::tests::Folder::create();
+        let model = crate::models::tests::speech_model(&folder);
+        std::fs::write(folder.0.join("target"), b"good").unwrap();
+        std::os::unix::fs::symlink("target", model.path()).unwrap();
+        app.management.entries = vec![Entry::inspect(Item::Speech(model), &[model.part()])];
+        for (state, label) in
+            [(State::Installed, "Linked"), (State::Verified, "Verified (linked)"), (State::Corrupted, "Corrupted (linked)")]
+        {
+            app.management.entries[0].state = state;
+            assert!(shows(&app, &format!("{label} · 1 MB")));
+            assert!(!shows(&app, "Repair") && !shows(&app, "Remove") && !shows(&app, "Download"));
+        }
+    }
+
+    #[test]
+    fn management_lists_every_model_and_locks_every_action_without_moving_the_kill_switch() {
+        for kill in [false, true] {
+            let (mut app, _daemon, _stage) = app_with_voices(PIPER, PLAYER);
+            let stop = place(&app, "Stop everything");
+            let open = clicks(&app, [("Model management", 0)]).remove(0);
+            let _ = app.update(open);
+            assert_eq!(place(&app, "Stop everything"), stop);
+            assert_eq!(app.management.entries.len(), crate::models::MODELS.len() + 2 + VOICES.len());
+            for entry in &app.management.entries {
+                assert!(shows(&app, entry.item.name()));
+            }
+            for (entry, state) in app.management.entries.iter_mut().zip([State::Installed, State::Partial, State::NotInstalled]) {
+                entry.state = state;
+            }
+            let buttons = ["Verify", "Repair", "Resume", "Remove", "Download", "Check for updates", "Back"];
+            let all = || buttons.map(|label| (label, 0));
+            assert_eq!(clicks(&app, all()).len(), buttons.len());
+            if kill {
+                let _ = app.update(Message::Kill);
+                assert_eq!(place(&app, "Locked").center_y(), stop.center_y());
+            } else {
+                start(&mut app, "Run");
+                assert_eq!(place(&app, "Stop everything"), stop);
+            }
+            assert!(clicks(&app, all()).is_empty());
+            for action in [ModelAction::Verify, ModelAction::Remove, ModelAction::Download, ModelAction::Repair] {
+                let _ = app.update(Message::Manage(app.management.entries[0].item, action));
+            }
+            let _ = app.update(Message::CheckUpdates);
+            assert!(app.management.work.is_none() && !app.checking);
+        }
+    }
+
+    #[test]
+    fn verification_repair_and_update_results_wait_for_the_last_frame_of_a_run() {
+        for action in [ModelAction::Verify, ModelAction::Repair] {
+            let (mut app, _daemon, stage) = app_with_voices(PIPER, PLAYER);
+            let item = Item::Voice(&VOICES[0]);
+            let parts = app.voices.speaker.piper.parts(&VOICES[0]);
+            if action == ModelAction::Verify {
+                for part in &parts {
+                    std::fs::File::create(&part.path).unwrap().set_len(part.bytes).unwrap();
+                }
+            }
+            let _ = app.update(Message::Management(true));
+            let _task = app.update(Message::Manage(item, action));
+            let id = app.management.work.as_ref().unwrap().id;
+            let _check = app.update(Message::CheckUpdates);
+            start(&mut app, "Run");
+            let frame = || stage.folder.0.join("management");
+            let unchanged = |app: &App| window(app).snapshot(&theme::theme()).unwrap().matches_image(frame()).unwrap();
+            assert!(unchanged(&app));
+            let mut entry = app.management.entries.iter().find(|e| e.item == item).unwrap().clone();
+            entry.state = State::Corrupted;
+            let _ = app.update(Message::Managed(id, Ok(entry)));
+            let _ = app.update(Message::Checked(Ok(None)));
+            let _ = app.update(Message::StopManaging);
+            assert!(unchanged(&app) && app.release.is_none() && app.management.work.is_some());
+            let _ = app.update(Message::Agent(1, crate::agent::Event::End { result: crate::agent::Outcome::Done, text: "Done".into() }));
+            assert!(!unchanged(&app) && app.management.work.is_none());
+            assert!(shows(&app, &format!("Up to date (v{})", crate::update::CURRENT)));
+            assert!(app.voices.feedback.as_ref().unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn control_download_does_not_move_during_a_run_even_when_it_ends() {
+        let (mut app, _daemon, folder) = app_with(KEYS);
+        let _ = app.update(Message::Tab(Tab::Control));
+        crate::app::tests::offer_vad(&mut app);
+        let _download = app.update(Message::Download(true));
+        start(&mut app, "Run");
+        let unchanged = |app: &App| window(app).snapshot(&theme::theme()).unwrap().matches_image(folder.0.join("control-stt")).unwrap();
+        assert!(unchanged(&app));
+        assert!(clicks(&app, [("Cancel", 0)]).is_empty());
+        let _ = app.update(Message::Progress(1, 1_000_000));
+        let _ = app.update(Message::Downloaded(1, Err("Network error".into())));
+        assert!(unchanged(&app) && app.offer.is_some());
+        let _ = app.update(Message::Agent(1, crate::agent::Event::End { result: crate::agent::Outcome::Done, text: "Done".into() }));
+        assert!(app.offer.is_none() && shows(&app, "Network error"));
     }
 
     #[test]

@@ -23,6 +23,7 @@ use tokio::task::spawn_blocking;
 use crate::{
     agent::{self, Access, Job, Outcome, Phase, Recipient},
     floating::{self, Answer, Look},
+    management::{Action as ModelAction, Entry, Item, Management},
     marker::{self, Target},
     models::{Model, Part, VAD},
     orb::{Mood, Orb},
@@ -30,7 +31,7 @@ use crate::{
     settings::{self, Engine, Language},
     shortcut,
     stoopd::{Status, Stoopd},
-    theme,
+    theme, update,
     view::view,
     voice::{
         self, Busy, Voice, piper,
@@ -102,6 +103,13 @@ pub enum Message {
     Clear(Field),
     /// Your answer to whether the model provider may get screenshots.
     Consent(bool),
+    Management(bool),
+    Manage(Item, ModelAction),
+    Managed(u64, Result<Entry, String>),
+    StopManaging,
+    CheckUpdates,
+    Checked(update::Outcome),
+    CopyRelease,
     Download(bool),
     /// Of this download, so many bytes are there.
     Progress(u64, u64),
@@ -180,6 +188,8 @@ pub struct Offer {
     /// Bytes, as soon as the download runs
     pub done: Option<u64>,
     go_on: Arc<AtomicBool>,
+    is_seen: Arc<AtomicBool>,
+    ended: Option<Result<(), String>>,
 }
 
 impl Offer {
@@ -208,6 +218,10 @@ pub struct App {
     pub tab: Tab,
     pub providers: Providers,
     pub voices: Voices,
+    pub management: Management,
+    pub checking: bool,
+    pub release: Option<update::Outcome>,
+    checked: Option<update::Outcome>,
     pub settings: settings::Settings,
     /// Whether Gemini does the tasks, no matter if because of the switch or as the configured provider
     pub turbo: bool,
@@ -325,10 +339,15 @@ fn connect(delay: Duration) -> Task<Message> {
 impl App {
     fn boot() -> (Self, Task<Message>) {
         let (mut app, voice) = Self::new(settings::Settings::load(), Backend::all(), Providers::new(settings::env_file()));
-        let floating = if app.settings.orb_hidden { Task::none() } else { app.float() };
-        let shortcut = if app.settings.no_shortcut { Task::none() } else { app.listen() };
-        let own = if app.voices.speaker.piper.has_own() { Task::none() } else { find_piper() };
-        (app, Task::batch([voice, connect(Duration::ZERO), ask_calm(), floating, shortcut, own]))
+        let desktop = if cfg!(test) { Task::none() } else { app.connect_desktop() };
+        (app, Task::batch([voice, desktop]))
+    }
+
+    fn connect_desktop(&mut self) -> Task<Message> {
+        let floating = if self.settings.orb_hidden { Task::none() } else { self.float() };
+        let shortcut = if self.settings.no_shortcut { Task::none() } else { self.listen() };
+        let own = if self.voices.speaker.piper.has_own() { Task::none() } else { find_piper() };
+        Task::batch([connect(Duration::ZERO), ask_calm(), floating, shortcut, own])
     }
 
     fn new(settings: settings::Settings, backends: Vec<Backend>, providers: Providers) -> (Self, Task<Message>) {
@@ -342,6 +361,10 @@ impl App {
             providers,
             can_speak: voices.speaker.can_speak(&settings),
             voices,
+            management: Management::default(),
+            checking: false,
+            release: None,
+            checked: None,
             settings,
             backends,
             backend,
@@ -418,6 +441,9 @@ impl App {
             self.stop_downloads();
         }
         self.settle();
+        if let Some(offer) = &self.offer {
+            offer.is_seen.store(self.tab == Tab::Control && !self.is_locked() && self.disclosure.is_none(), Ordering::Relaxed);
+        }
         if let Some(fetch) = &self.voices.fetch {
             fetch.is_seen.store(self.tab == Tab::Voice && !self.is_locked(), Ordering::Relaxed);
         }
@@ -569,12 +595,43 @@ impl App {
             // Silence is always allowed.
             Message::Preview(None) if self.sample().is_some() => self.hush(),
             Message::Preview(Some(sample)) if !self.is_locked() => return self.preview(sample),
-            Message::Fetch(Some(voice)) if !self.is_locked() && self.voices.fetch.is_none() => return self.fetch(voice),
-            Message::Fetch(None) if !self.is_locked() => self.voices.cancel(),
-            Message::Remove(voice) if !self.is_locked() => {
+            Message::Fetch(Some(voice)) if !self.is_locked() && self.voices.fetch.is_none() && self.management.work.is_none() => {
+                return self.fetch(voice);
+            }
+            Message::Fetch(None) if !self.is_locked() => {
+                self.voices.cancel();
+                self.voices.is_stale = true;
+            }
+            Message::Remove(voice) if !self.is_locked() && self.management.work.is_none() && self.voices.fetch.is_none() => {
                 self.hush();
                 self.voices.remove(voice);
                 self.can_speak = self.voices.speaker.can_speak(&self.settings);
+            }
+            Message::Management(open) if !self.is_locked() => {
+                self.management.open = open;
+                self.voices.is_stale = true;
+                self.voices.feedback = None;
+            }
+            Message::Manage(item, action) if self.can_manage() => return self.manage(item, action),
+            Message::StopManaging if !self.is_locked() => self.stop_managing(),
+            Message::Managed(id, result) => {
+                if let Some(work) = self.management.work.as_mut().filter(|w| w.id == id) {
+                    work.ended = Some(result);
+                }
+            }
+            Message::CheckUpdates if !self.is_locked() && !self.checking => {
+                self.checking = true;
+                self.release = None;
+                return Task::perform(
+                    async { spawn_blocking(update::check).await.unwrap_or_else(|e| Err(e.to_string())) },
+                    Message::Checked,
+                );
+            }
+            Message::Checked(result) if self.checking => self.checked = Some(result),
+            Message::CopyRelease if !self.is_locked() => {
+                if let Some(Ok(Some(release))) = &self.release {
+                    return iced::clipboard::write(release.html_url.clone());
+                }
             }
             Message::Draft(draft) if !self.is_locked() => self.draft = draft,
             // Without a daemon, the text stays in the field.
@@ -585,7 +642,13 @@ impl App {
                     return self.begin(task);
                 }
             }
-            Message::Access(_)
+            Message::Management(_)
+            | Message::Manage(..)
+            | Message::StopManaging
+            | Message::CheckUpdates
+            | Message::Checked(_)
+            | Message::CopyRelease
+            | Message::Access(_)
             | Message::HandsFree(_)
             | Message::Speak(_)
             | Message::Turbo(_)
@@ -623,21 +686,20 @@ impl App {
                 }
                 self.note = Some("Nothing was sent, and the task did not start.".into());
             }
-            Message::Download(yes) => return self.download(yes),
-            Message::Progress(id, done) => {
+            Message::Download(yes) if !self.is_locked() && self.management.work.is_none() => return self.download(yes),
+            Message::Download(_) => {}
+            Message::Progress(id, done) if !self.is_locked() => {
                 if let Some(offer) = self.offer.as_mut().filter(|offer| offer.id == id) {
                     offer.done = Some(done);
                 }
             }
-            Message::Downloaded(id, _) if self.offer.as_ref().is_none_or(|offer| offer.id != id) => {}
-            Message::Downloaded(_, result) => {
-                self.offer = None;
-                if result.is_ok() {
-                    self.voice.prepare();
+            Message::Downloaded(id, result) => {
+                if let Some(offer) = self.offer.as_mut().filter(|offer| offer.id == id) {
+                    offer.ended = Some(result);
                 }
-                self.note = result.err();
             }
-            Message::Fetching(id, done) => self.voices.progress(id, done),
+            Message::Fetching(id, done) if !self.is_locked() => self.voices.progress(id, done),
+            Message::Progress(..) | Message::Fetching(..) => {}
             Message::Fetched(id, result) => self.voices.end(id, result),
             Message::Found(program) => self.voices.found = program,
             Message::Marker(on) => {
@@ -773,6 +835,7 @@ impl App {
     /// What is already there stays for next time.
     fn stop_downloads(&mut self) {
         self.voices.cancel();
+        self.stop_managing();
         self.offer = None;
     }
 
@@ -995,7 +1058,8 @@ impl App {
         }
         if self.offer.is_none() {
             self.offers += 1;
-            self.offer = Some(Offer { id: self.offers, models: missing, done: None, go_on: Arc::default() });
+            self.offer =
+                Some(Offer { id: self.offers, models: missing, done: None, go_on: Arc::default(), is_seen: Arc::default(), ended: None });
         }
         false
     }
@@ -1086,8 +1150,107 @@ impl App {
 
     /// New voices only appear when no agent looks at the screen.
     fn settle(&mut self) {
-        if !self.is_locked() && self.voices.settle() {
+        if self.is_locked() {
+            return;
+        }
+        if let Some(result) = self.checked.take() {
+            self.release = Some(result);
+            self.checking = false;
+        }
+        // The orb can offer a model while management is already downloading it.
+        if let Some(offer) = &mut self.offer
+            && offer.ended.is_none()
+        {
+            if offer.done.is_none() {
+                offer.models.retain(|model| !model.exists());
+                if offer.models.is_empty() {
+                    self.offer = None;
+                }
+            } else if offer.models.iter().all(|model| model.exists()) {
+                // The last file can appear before the completion message.
+                offer.ended = Some(Ok(()));
+            }
+        }
+        if let Some(mut offer) = self.offer.take_if(|offer| offer.ended.is_some())
+            && let Some(result) = offer.ended.take()
+        {
+            if result.is_ok() {
+                self.voice.reload();
+                self.voice.prepare();
+            }
+            self.note = result.err();
+            self.voices.is_stale = true;
+        }
+        if let Some(mut work) = self.management.work.take_if(|work| work.ended.is_some())
+            && let Some(result) = work.ended.take()
+        {
+            self.voices.feedback = Some(match result {
+                Err(why) => Err(why),
+                Ok(entry) => {
+                    let state = entry.state;
+                    let linked = entry.linked();
+                    if state == crate::models::State::Verified
+                        && matches!(work.item, Item::Speech(_))
+                        && matches!(work.action, ModelAction::Download | ModelAction::Repair)
+                    {
+                        self.voice.reload();
+                    }
+                    if let Some(old) = self.management.entries.iter_mut().find(|e| e.item == work.item) {
+                        *old = entry;
+                    }
+                    let name = work.item.name();
+                    match state {
+                        crate::models::State::Verified if work.item == Item::Runtime => Ok("Piper executable verified.".into()),
+                        crate::models::State::Verified => Ok(format!("{name} verified.")),
+                        crate::models::State::NotInstalled if work.action == ModelAction::Remove => Ok(format!("{name} removed.")),
+                        _ if linked => Err(format!("{name} could not be verified. Check the linked file.")),
+                        _ => Err(format!("{name} could not be verified. Check the files or use Repair.")),
+                    }
+                }
+            });
+            self.voices.is_stale = true;
+        }
+        if self.voices.settle() {
             self.can_speak = self.voices.speaker.can_speak(&self.settings);
+            if self.management.open {
+                self.management.refresh(&self.voices.speaker.piper);
+            }
+        }
+    }
+
+    pub fn can_manage(&self) -> bool {
+        !self.is_locked()
+            && self.management.work.is_none()
+            && self.voices.fetch.is_none()
+            && self.offer.as_ref().is_none_or(|o| o.done.is_none())
+    }
+
+    fn manage(&mut self, item: Item, action: ModelAction) -> Task<Message> {
+        if item == Item::Runtime && !piper::IS_AVAILABLE && matches!(action, ModelAction::Download | ModelAction::Repair) {
+            self.voices.feedback = Some(Err("There is no Piper download for this processor.".into()));
+            return Task::none();
+        }
+        let Some(job) = self.management.begin(item, action, &self.voices.speaker.piper) else { return Task::none() };
+        let id = self.management.work.as_ref().unwrap().id;
+        self.voices.feedback = None;
+        if action != ModelAction::Verify {
+            self.hush();
+            if let Item::Speech(model) = item {
+                self.offer = None;
+                if self.hands_free && (model == &VAD || self.backend.as_ref().is_some_and(|b| b.id == model.id)) {
+                    self.hands_free(false);
+                }
+            }
+        }
+        Task::perform(async move { spawn_blocking(job).await.unwrap_or_else(|e| Err(e.to_string())) }, move |result| {
+            Message::Managed(id, result)
+        })
+    }
+
+    fn stop_managing(&mut self) {
+        if self.management.work.take_if(|work| work.ended.is_none()).is_some() {
+            self.voices.is_stale = true;
+            self.voices.feedback = Some(Ok("Stopped.".into()));
         }
     }
 
@@ -1186,6 +1349,7 @@ impl App {
     fn download(&mut self, yes: bool) -> Task<Message> {
         let Some(offer) = &mut self.offer else { return Task::none() };
         if !yes {
+            self.voices.is_stale = true;
             self.offer = None;
             return Task::none();
         }
@@ -1195,7 +1359,8 @@ impl App {
         offer.done = Some(0);
         offer.go_on.store(true, Ordering::Relaxed);
         let (id, parts) = (offer.id, offer.models.iter().map(|model| model.part()).collect());
-        let progress = move |done| Some(Message::Progress(id, done));
+        let is_seen = offer.is_seen.clone();
+        let progress = move |done| is_seen.load(Ordering::Relaxed).then_some(Message::Progress(id, done));
         fetch_all(parts, offer.go_on.clone(), progress, move |result| Message::Downloaded(id, result))
     }
 
@@ -2485,7 +2650,7 @@ pub mod tests {
         }
         let go_on = Arc::new(AtomicBool::new(true));
         app.offers = 1;
-        app.offer = Some(Offer { id: 1, models: vec![&VAD], done: Some(0), go_on: go_on.clone() });
+        app.offer = Some(Offer { id: 1, models: vec![&VAD], done: Some(0), go_on: go_on.clone(), is_seen: Arc::default(), ended: None });
         let start = Instant::now();
         let _ = app.update(Message::Kill);
         assert!(app.voices.fetch.is_none() && app.offer.is_none() && !go_on.load(Ordering::Relaxed));
@@ -2500,9 +2665,153 @@ pub mod tests {
         // What the daemon reports by itself counts just as much.
         let (mut app, mut daemon) = self::app();
         let go_on = Arc::new(AtomicBool::new(true));
-        app.offer = Some(Offer { id: 1, models: vec![&VAD], done: Some(0), go_on: go_on.clone() });
+        app.offer = Some(Offer { id: 1, models: vec![&VAD], done: Some(0), go_on: go_on.clone(), is_seen: Arc::default(), ended: None });
         state(&mut app, &mut daemon, "killed");
         assert!(app.offer.is_none() && !go_on.load(Ordering::Relaxed));
+    }
+
+    pub fn offer_vad(app: &mut App) {
+        app.offer = Some(Offer { id: 1, models: vec![&VAD], done: None, go_on: Arc::default(), is_seen: Arc::default(), ended: None });
+    }
+
+    #[test]
+    fn speech_installations_reload_the_engine_and_retire_late_offers() {
+        use crate::models::{State, tests::speech_model};
+
+        let (mut app, _daemon) = app();
+        let reloads = app.voice.track_reloads();
+        let _ = app.update(Message::Management(true));
+        for (action, state, expected) in [
+            (ModelAction::Download, State::NotInstalled, 1),
+            (ModelAction::Repair, State::Corrupted, 1),
+            (ModelAction::Verify, State::Installed, 0),
+        ] {
+            let folder = Folder::create();
+            let model = speech_model(&folder);
+            let item = Item::Speech(model);
+            let mut entry = Entry::inspect(item, &[model.part()]);
+            entry.state = state;
+            app.management.entries[0] = entry.clone();
+            let _task = app.update(Message::Manage(item, action));
+            let id = app.management.work.as_ref().unwrap().id;
+            // Pressing the orb after the job starts creates a new offer.
+            offer_vad(&mut app);
+            app.offer.as_mut().unwrap().models = vec![model];
+            app.settle();
+            assert!(app.offer.is_some());
+            std::fs::write(model.path(), b"good").unwrap();
+            entry.state = State::Verified;
+            let _ = app.update(Message::Managed(id, Ok(entry)));
+            assert!(app.offer.is_none());
+            assert_eq!(reloads(), expected);
+        }
+    }
+
+    #[test]
+    fn a_running_offer_waits_for_every_file_and_reloads_only_once() {
+        use crate::models::tests::speech_model;
+
+        let (mut app, _daemon) = app();
+        let reloads = app.voice.track_reloads();
+        let (first, last) = (Folder::create(), Folder::create());
+        let models = [speech_model(&first), speech_model(&last)];
+        offer_vad(&mut app);
+        app.offer.as_mut().unwrap().models = models.to_vec();
+        let _task = app.update(Message::Download(true));
+        std::fs::write(models[0].path(), b"good").unwrap();
+        app.settle();
+        assert_eq!(app.offer.as_ref().unwrap().models, models);
+        std::fs::write(models[1].path(), b"good").unwrap();
+        app.settle();
+        assert!(app.offer.is_none());
+        let _ = app.update(Message::Downloaded(1, Ok(())));
+        assert_eq!(reloads(), 1);
+    }
+
+    #[test]
+    fn speech_progress_stops_at_the_source_when_hidden_or_locked() {
+        let (mut app, _daemon) = app();
+        offer_vad(&mut app);
+        let _task = app.update(Message::Download(true));
+        let seen = app.offer.as_ref().unwrap().is_seen.clone();
+        assert!(seen.load(Ordering::Relaxed));
+        let _ = app.update(Message::Tab(Tab::Voice));
+        assert!(!seen.load(Ordering::Relaxed));
+        let _ = app.update(Message::Tab(Tab::Control));
+        start(&mut app, "Run");
+        assert!(!seen.load(Ordering::Relaxed));
+        let _ = app.update(Message::Download(false));
+        let _ = app.update(Message::Progress(1, 123));
+        assert_eq!(app.offer.as_ref().unwrap().done, Some(0));
+        end(&mut app, Outcome::Done, "Done");
+        assert!(seen.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn boot_never_checks_for_updates_and_a_click_sends_one_request() {
+        // Use a child process to avoid mutating the test runner's environment.
+        const CHILD: &str = "STOOP_TEST_RELEASE_CLICK";
+        if let Ok(click) = std::env::var(CHILD) {
+            let (mut app, startup) = App::boot();
+            // Poll startup too. Only the local voice stream remains open with desktop integration isolated.
+            let mut messages = into_stream(startup).unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(150), messages.next()).await.is_err());
+            let _ = app.update(Message::Tab(Tab::Voice));
+            let _ = app.update(Message::Management(true));
+            assert!(!app.checking && app.release.is_none());
+            if click == "yes" {
+                let task = app.update(Message::CheckUpdates);
+                assert!(app.checking && app.update(Message::CheckUpdates).units() == 0);
+                assert_eq!(finish(&mut app, task).await, 1);
+                assert!(!app.checking && matches!(app.release, Some(Ok(None))));
+            }
+            return;
+        }
+        let folder = Folder::create();
+        let server = Server::start(vec![("latest", update::tests::json(update::CURRENT))]);
+        let url = server.serve(VAD.part(), "latest", b"").url;
+        for (click, requests) in [("no", 0), ("yes", 1)] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::tests::boot_never_checks_for_updates_and_a_click_sends_one_request"])
+                .env_clear()
+                .env("HOME", &folder.0)
+                .env("STOOP_MODELS", &folder.0)
+                .env("STOOP_UPDATE_URL", &url)
+                .env(CHILD, click)
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+            assert_eq!(server.asked().len(), requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_is_cancellable_and_only_the_latest_attempt_counts() {
+        let (mut app, _daemon, _stage) = app_with_voices(PIPER, PLAYER);
+        let voice = &VOICES[2];
+        let item = Item::Voice(voice);
+        for part in app.voices.speaker.piper.parts(voice) {
+            std::fs::File::create(part.path).unwrap().set_len(part.bytes).unwrap();
+        }
+        let _ = app.update(Message::Management(true));
+        let verify = Message::Manage(item, ModelAction::Verify);
+        let first = app.update(verify.clone());
+        let id = app.management.work.as_ref().unwrap().id;
+        let _ = app.update(Message::StopManaging);
+        let second = app.update(verify.clone());
+        finish(&mut app, first).await;
+        assert_ne!(app.management.work.as_ref().unwrap().id, id);
+        finish(&mut app, second).await;
+        let state = |app: &App| app.management.entries.iter().find(|e| e.item == item).unwrap().state;
+        assert_eq!(state(&app), crate::models::State::Corrupted);
+        let _ = app.update(Message::Manage(item, ModelAction::Repair));
+        assert!(app.management.work.is_some());
+        let _ = app.update(Message::Kill);
+        assert!(app.management.work.is_none());
+        for message in [verify, Message::Manage(item, ModelAction::Repair), Message::CheckUpdates] {
+            assert_eq!(app.update(message).units(), 0);
+        }
+        assert!(!app.checking && app.management.work.is_none());
     }
 
     #[test]
@@ -2521,7 +2830,7 @@ pub mod tests {
         let fetch = app.voices.fetch.as_ref().unwrap();
         assert!(fetch.id != old && fetch.done == 0 && fetch.go_on.load(Ordering::Relaxed) && app.voices.feedback.is_none());
         // The models for speech recognition do the same.
-        app.offer = Some(Offer { id: 2, models: vec![&VAD], done: Some(0), go_on: Arc::default() });
+        app.offer = Some(Offer { id: 2, models: vec![&VAD], done: Some(0), go_on: Arc::default(), is_seen: Arc::default(), ended: None });
         app.note = Some("Unrelated".into());
         for message in [Message::Progress(1, 5), Message::Downloaded(1, Ok(())), Message::Downloaded(1, Err("late".into()))] {
             let _ = app.update(message);

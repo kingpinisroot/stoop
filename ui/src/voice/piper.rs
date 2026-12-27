@@ -33,6 +33,9 @@ const PROGRAM: (&str, u64, &str) = (
     "a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992",
 );
 
+/// The executable inside the pinned, checksum-verified Linux archive.
+pub const EXECUTABLE: (u64, &str) = (4_999_768, "12672a94ca6716e5a8f335cfa68bf43bd9a33284960e3f9d16b85090bf7aab6b");
+
 /// Whether [`PROGRAM`] runs on this processor.
 pub const IS_AVAILABLE: bool = cfg!(target_arch = "x86_64");
 
@@ -172,8 +175,7 @@ impl Piper {
         self.has_program() && self.files(voice).iter().all(|file| file.is_file())
     }
 
-    /// What has to be downloaded before this voice can speak, the small files first.
-    pub fn missing(&self, voice: &Voice) -> Vec<Part> {
+    pub fn parts(&self, voice: &Voice) -> [Part; 2] {
         let [model, config] = self.files(voice);
         let part = |extension, path, (bytes, sha256): (u64, &str)| Part {
             name: voice.name,
@@ -181,13 +183,21 @@ impl Piper {
             path,
             bytes,
             sha256: sha256.into(),
+            allow_link: false,
             is_archive: false,
         };
+        [part("onnx.json", config, voice.config), part("onnx", model, voice.model)]
+    }
+
+    pub fn runtime(&self) -> Part {
         let (url, bytes, sha256) = PROGRAM;
-        let program = Part { name: "Piper", url: url.into(), path: self.home.clone(), bytes, sha256: sha256.into(), is_archive: true };
-        let files = [part("onnx.json", config, voice.config), part("onnx", model, voice.model)];
-        let program = (!self.has_program()).then_some(program);
-        program.into_iter().chain(files.into_iter().filter(|part| !part.path.is_file())).collect()
+        Part { name: "Piper", url: url.into(), path: self.home.clone(), bytes, sha256: sha256.into(), allow_link: false, is_archive: true }
+    }
+
+    /// What has to be downloaded before this voice can speak, the small files first.
+    pub fn missing(&self, voice: &Voice) -> Vec<Part> {
+        let program = (!self.has_program()).then(|| self.runtime());
+        program.into_iter().chain(self.parts(voice).into_iter().filter(|part| !part.path.is_file())).collect()
     }
 
     /// Deletes the files of this voice, also those of an interrupted download.

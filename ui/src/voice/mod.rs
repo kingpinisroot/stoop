@@ -113,6 +113,7 @@ enum Input {
     Opened,
     Talk(bool),
     HandsFree(bool),
+    Reload,
     Prepare,
     /// Forget everything that was said up to here.
     Forget,
@@ -148,6 +149,18 @@ impl Voice {
 
     pub fn select(&self, backend: Option<Backend>, language: Language) {
         self.send(Input::Use(backend, language));
+    }
+
+    /// The files changed even if the selected backend stayed the same.
+    pub fn reload(&self) {
+        self.send(Input::Reload);
+    }
+
+    #[cfg(test)]
+    pub fn track_reloads(&mut self) -> impl Fn() -> usize + use<> {
+        let (inputs, receiver) = mpsc::channel();
+        self.inputs = inputs;
+        move || receiver.try_iter().filter(|input| matches!(input, Input::Reload)).count()
     }
 
     /// Loads the model before the first sentence. The first time, the graphics card needs a few seconds for that.
@@ -390,6 +403,12 @@ impl Engine {
                     self.prepare();
                 } else if self.talk.take().is_some() || self.opened.take().is_some() {
                     self.tell(Event::TalkOver(false));
+                }
+            }
+            Input::Reload => {
+                (self.speech, self.ears) = (None, None);
+                if self.hands_free || self.talk.is_some() {
+                    self.prepare();
                 }
             }
             Input::Prepare => self.prepare(),
@@ -758,6 +777,15 @@ mod tests {
         engine.ears = Some(Box::new(|frame: &[f32]| f32::from(frame[0] >= 1.0)));
         (engine.hands_free, engine.busy) = (true, busy);
         (engine, stream)
+    }
+
+    #[test]
+    fn reloading_discards_both_cached_models_even_when_the_backend_is_unchanged() {
+        let (mut engine, _stream) = engine(Busy::No, &[]);
+        engine.take(Input::HandsFree(false));
+        assert!(engine.speech.is_some() && engine.ears.is_some());
+        engine.take(Input::Reload);
+        assert!(engine.speech.is_none() && engine.ears.is_none());
     }
 
     fn feed(engine: &mut Engine, stream: &mut UnboundedReceiver<Event>, word: usize, frames: usize) -> Vec<Event> {

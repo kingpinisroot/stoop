@@ -95,6 +95,9 @@ impl Settings {
     }
 
     pub fn load() -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
         fs::read(path()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
     }
 
